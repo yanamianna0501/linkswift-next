@@ -1,0 +1,307 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://linkswift-next.invalid/protocol/v1.json",
+  "title": "LinkSwift protocol v1",
+  "oneOf": [
+    { "$ref": "#/$defs/Request" },
+    { "$ref": "#/$defs/Reply" },
+    { "$ref": "#/$defs/Event" }
+  ],
+  "$defs": {
+    "UUID": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "UInt": {
+      "description": "Canonical decimal string in the range 0 to 9223372036854775807.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6]|9223372036854775807)$"
+    },
+    "Sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "Provider": {
+      "enum": ["baidu", "aliyun", "mcloud", "tcloud", "xunlei", "guangya", "quark", "uc", "123pan", "mockdrive"]
+    },
+    "SafeCount": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "ErrorCode": {
+      "enum": [
+        "INVALID", "DENIED", "NOT_FOUND", "CONFLICT", "AUTH_EXPIRED", "SOURCE_CHANGED",
+        "RANGE_INVALID", "RETRY_EXHAUSTED", "IO", "HASH_MISMATCH"
+      ]
+    },
+    "Header": {
+      "type": "array",
+      "prefixItems": [
+        { "enum": ["user-agent", "referer", "authorization"] },
+        { "type": "string", "pattern": "^[^\\r\\n\\u0000]*$" }
+      ],
+      "minItems": 2,
+      "maxItems": 2,
+      "items": false
+    },
+    "Headers": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Header" },
+      "allOf": [
+        {
+          "contains": {
+            "type": "array",
+            "prefixItems": [{ "const": "user-agent" }, { "type": "string" }],
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "minContains": 0,
+          "maxContains": 1
+        },
+        {
+          "contains": {
+            "type": "array",
+            "prefixItems": [{ "const": "referer" }, { "type": "string" }],
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "minContains": 0,
+          "maxContains": 1
+        },
+        {
+          "contains": {
+            "type": "array",
+            "prefixItems": [{ "const": "authorization" }, { "type": "string" }],
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "minContains": 0,
+          "maxContains": 1
+        }
+      ]
+    },
+    "Cookie": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "pattern": "^[!#$%&'*+\\-.^_\u0060|~0-9A-Za-z]+$" },
+        "value": { "type": "string", "pattern": "^[\\u0021\\u0023-\\u002B\\u002D-\\u003A\\u003C-\\u005B\\u005D-\\u007E]*$" }
+      },
+      "required": ["name", "value"],
+      "additionalProperties": false
+    },
+    "Source": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "description": "Absolute HTTP(S) URL without embedded credentials. Receivers parse the URL before using it.",
+          "type": "string",
+          "pattern": "^[hH][tT][tT][pP][sS]?://[^/?#@\\\\\\u0000-\\u0020\\u007f]+(?:[/?#][^\\\\\\u0000-\\u0020\\u007f]*)?$"
+        },
+        "headers": { "$ref": "#/$defs/Headers" },
+        "cookies": { "type": "array", "items": { "$ref": "#/$defs/Cookie" } }
+      },
+      "required": ["url", "headers", "cookies"],
+      "additionalProperties": false
+    },
+    "SaveDir": {
+      "description": "Absolute POSIX, Windows drive, or UNC directory. The host checks that it is absolute on its platform.",
+      "type": "string",
+      "maxLength": 4096,
+      "pattern": "^(?:/(?![/\\\\])|[A-Za-z]:[/\\\\]|(?://|\\\\\\\\)[^/\\\\?:]+[/\\\\][^/\\\\?:]+(?:[/\\\\]|$))",
+      "not": {
+        "anyOf": [
+          { "pattern": "(?:^|[/\\\\])\\.{1,2}(?=[/\\\\]|$)" },
+          { "pattern": "^(?:[A-Za-z]:|//|\\\\\\\\)[\\s\\S]*[/\\\\]\\.{1,2} +(?=[/\\\\]|$)" },
+          { "pattern": "[\\r\\n\\u0000]" }
+        ]
+      }
+    },
+    "RelativePath": {
+      "description": "Portable directory components separated by slashes or backslashes.",
+      "type": "string",
+      "pattern": "^[^/\\\\]*[^/\\\\. ](?:[/\\\\][^/\\\\]*[^/\\\\. ])*(?![\\s\\S])",
+      "not": { "anyOf": [{ "pattern": "[<>:\"|?*\\u0000-\\u001f\\u007f-\\u009f]" }, { "pattern": "(?:^|[/\\\\])(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Nn][Ii][Nn]\\$|[Cc][Oo][Nn][Oo][Uu][Tt]\\$|(?:[Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9¹²³])(?: *\\.|(?=[/\\\\]|$))" }] }
+    },
+    "PickerText": { "type": "string", "not": { "pattern": "[\\u0000]" } },
+    "PickDirectoryRequest": {
+      "type": "object",
+      "properties": {
+        "v": { "const": 1 },
+        "id": { "$ref": "#/$defs/UUID" },
+        "op": { "const": "pick_directory" },
+        "initialDir": { "$ref": "#/$defs/PickerText" },
+        "title": { "$ref": "#/$defs/PickerText" }
+      },
+      "required": ["v", "id", "op"],
+      "additionalProperties": false
+    },
+    "PickDirectoryReply": {
+      "type": "object",
+      "properties": {
+        "v": { "const": 1 },
+        "id": { "$ref": "#/$defs/UUID" },
+        "ok": { "const": true },
+        "path": { "type": ["string", "null"], "minLength": 1 },
+        "cancelled": { "type": "boolean" }
+      },
+      "required": ["v", "id", "ok", "path", "cancelled"],
+      "additionalProperties": false,
+      "if": { "properties": { "cancelled": { "const": true } } },
+      "then": { "properties": { "path": { "type": "null" } } },
+      "else": { "properties": { "path": { "type": "string" } } }
+    },
+    "Spec": {
+      "type": "object",
+      "properties": {
+        "jobId": { "$ref": "#/$defs/UUID" },
+        "provider": { "$ref": "#/$defs/Provider" },
+        "fileId": { "type": "string" },
+        "fileName": { "type": "string" },
+        "expectedBytes": { "oneOf": [{ "$ref": "#/$defs/UInt" }, { "type": "null" }] },
+        "expectedSha256": { "oneOf": [{ "$ref": "#/$defs/Sha256" }, { "type": "null" }] },
+        "saveDir": { "$ref": "#/$defs/SaveDir" },
+        "relativePath": { "$ref": "#/$defs/RelativePath" }
+      },
+      "required": ["jobId", "provider", "fileId", "fileName", "expectedBytes", "expectedSha256"],
+      "additionalProperties": false
+    },
+    "Request": {
+      "type": "object",
+      "properties": {
+        "v": { "const": 1 },
+        "id": { "$ref": "#/$defs/UUID" }
+      },
+      "required": ["v", "id"],
+      "oneOf": [
+        {
+          "properties": {
+            "op": { "const": "submit" },
+            "spec": { "$ref": "#/$defs/Spec" },
+            "source": { "$ref": "#/$defs/Source" }
+          },
+          "required": ["op", "spec", "source"]
+        },
+        {
+          "properties": {
+            "op": { "enum": ["pause", "cancel", "get"] },
+            "jobId": { "$ref": "#/$defs/UUID" }
+          },
+          "required": ["op", "jobId"]
+        },
+        {
+          "properties": {
+            "op": { "const": "resume" },
+            "jobId": { "$ref": "#/$defs/UUID" },
+            "source": { "$ref": "#/$defs/Source" }
+          },
+          "required": ["op", "jobId", "source"]
+        },
+        {
+          "properties": {
+            "op": { "const": "subscribe" },
+            "jobId": { "$ref": "#/$defs/UUID" },
+            "afterSeq": { "$ref": "#/$defs/UInt" }
+          },
+          "required": ["op", "jobId", "afterSeq"]
+        },
+        {
+          "properties": {
+            "op": { "const": "chunks" },
+            "jobId": { "$ref": "#/$defs/UUID" },
+            "from": { "$ref": "#/$defs/SafeCount" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 256 }
+          },
+          "required": ["op", "jobId", "from", "limit"]
+        },
+        { "$ref": "#/$defs/PickDirectoryRequest" }
+      ],
+      "unevaluatedProperties": false
+    },
+    "Chunk": {
+      "type": "object",
+      "properties": {
+        "index": { "$ref": "#/$defs/SafeCount" },
+        "start": { "$ref": "#/$defs/UInt" },
+        "end": { "$ref": "#/$defs/UInt" },
+        "attempts": { "$ref": "#/$defs/SafeCount" },
+        "state": { "enum": ["pending", "in_flight", "committed"] }
+      },
+      "required": ["index", "start", "end", "attempts", "state"],
+      "additionalProperties": false
+    },
+    "ChunkCounts": {
+      "type": "object",
+      "properties": {
+        "pending": { "$ref": "#/$defs/SafeCount" },
+        "inFlight": { "$ref": "#/$defs/SafeCount" },
+        "committed": { "$ref": "#/$defs/SafeCount" }
+      },
+      "required": ["pending", "inFlight", "committed"],
+      "additionalProperties": false
+    },
+    "Snapshot": {
+      "type": "object",
+      "properties": {
+        "jobId": { "$ref": "#/$defs/UUID" },
+        "seq": { "$ref": "#/$defs/UInt" },
+        "phase": {
+          "enum": ["queued", "probing", "downloading", "paused", "needs_source", "verifying", "completed", "failed", "canceled"]
+        },
+        "mode": { "enum": ["unknown", "range", "stream"] },
+        "committedBytes": { "$ref": "#/$defs/UInt" },
+        "totalBytes": { "oneOf": [{ "$ref": "#/$defs/UInt" }, { "type": "null" }] },
+        "bytesPerSecond": { "type": "number", "minimum": 0 },
+        "etaSeconds": { "type": ["number", "null"], "minimum": 0 },
+        "chunkCounts": { "$ref": "#/$defs/ChunkCounts" },
+        "sha256": { "oneOf": [{ "$ref": "#/$defs/Sha256" }, { "type": "null" }] },
+        "error": { "oneOf": [{ "$ref": "#/$defs/ErrorCode" }, { "type": "null" }] },
+        "saveDir": { "$ref": "#/$defs/SaveDir" },
+        "relativePath": { "$ref": "#/$defs/RelativePath" }
+      },
+      "required": [
+        "jobId", "seq", "phase", "mode", "committedBytes", "totalBytes", "bytesPerSecond",
+        "etaSeconds", "chunkCounts", "sha256", "error"
+      ],
+      "additionalProperties": false
+    },
+    "Reply": {
+      "type": "object",
+      "properties": {
+        "v": { "const": 1 },
+        "id": { "$ref": "#/$defs/UUID" }
+      },
+      "required": ["v", "id"],
+      "oneOf": [
+        {
+          "properties": {
+            "ok": { "const": true },
+            "snapshot": { "$ref": "#/$defs/Snapshot" }
+          },
+          "required": ["ok", "snapshot"]
+        },
+        {
+          "properties": {
+            "ok": { "const": true },
+            "chunks": { "type": "array", "items": { "$ref": "#/$defs/Chunk" } },
+            "next": { "oneOf": [{ "$ref": "#/$defs/SafeCount" }, { "type": "null" }] }
+          },
+          "required": ["ok", "chunks", "next"]
+        },
+        { "$ref": "#/$defs/PickDirectoryReply" },
+        {
+          "properties": {
+            "ok": { "const": false },
+            "error": { "$ref": "#/$defs/ErrorCode" },
+            "message": { "type": "string", "minLength": 1 }
+          },
+          "required": ["ok", "error"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "Event": {
+      "type": "object",
+      "properties": {
+        "v": { "const": 1 },
+        "event": { "const": "progress" },
+        "snapshot": { "$ref": "#/$defs/Snapshot" }
+      },
+      "required": ["v", "event", "snapshot"],
+      "additionalProperties": false
+    }
+  }
+}

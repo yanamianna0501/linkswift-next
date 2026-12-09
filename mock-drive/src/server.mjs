@@ -1,0 +1,178 @@
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { faultModes, handleFile } from './faults.mjs';
+import { fixtureIds, getFixture } from './files.mjs';
+import { htmlHeaders, htmlType, redirect, send } from './http.mjs';
+import { oauth, sessionCookie } from './oauth.mjs';
+import { handleProviderApi, handleReplay, providers } from './providers.mjs';
+import { handleRpc, isRpcPath } from './rpc-stubs.mjs';
+
+export { faultModes, fixtureIds, getFixture, providers };
+
+const bindHost = '127.0.0.1';
+const uiDocument = (delay) => `<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LinkSwift 模拟网盘</title><link rel="stylesheet" href="/assets/drive.css"><script type="module" src="/assets/drive.mjs"></script></head>
+<body><header><nav aria-label="网盘导航"></nav><button id="fixture-theme" type="button" aria-pressed="false">深色模式</button></header>
+<main data-delay="${delay}"><p>正在加载文件…</p></main></body></html>`;
+
+function open(server, port) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, bindHost, () => {
+      server.off('error', reject);
+      resolve(`http://${bindHost}:${server.address().port}`);
+    });
+  });
+}
+
+function stop(server) {
+  return new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  });
+}
+
+function cors(request, response, context) {
+  const origin = request.headers.origin;
+  if (origin && (origin === context.origin || /^chrome-extension:\/\/[a-p]{32}$/.test(origin))) {
+    response.setHeader('access-control-allow-origin', origin);
+    response.setHeader('access-control-allow-credentials', 'true');
+    response.setHeader('vary', 'Origin');
+    response.setHeader('access-control-allow-methods', 'GET, HEAD, POST, OPTIONS');
+    if (request.headers['access-control-request-headers']) {
+      response.setHeader('access-control-allow-headers', request.headers['access-control-request-headers']);
+    }
+  }
+}
+
+async function route(request, response, context, cross) {
+  const origin = cross ? context.crossOrigin : context.origin;
+  const url = new URL(request.url, origin);
+  if (url.origin !== origin) return send(response, 400, 'Invalid request path');
+  cors(request, response, context);
+  if (request.method === 'OPTIONS') return send(response, 204);
+  const path = url.pathname;
+  context.records.requests.push({
+    cross, method: request.method, path, query: Object.fromEntries(url.searchParams), headers: { ...request.headers },
+  });
+  if (/^\/files\/[^/]+$/.test(path)) return handleFile(request, response, url, context, cross);
+  if (cross) return send(response, 404);
+  if (path === '/') return redirect(response, '/ui/mockdrive/home');
+  if (request.method === 'GET' && path === '/assets/drive.mjs') {
+    return send(response, 200, context.assets.script, 'text/javascript; charset=utf-8');
+  }
+  if (request.method === 'GET' && path === '/assets/drive.css') {
+    return send(response, 200, context.assets.style, 'text/css; charset=utf-8');
+  }
+
+  const nativeAliyun = /^\/drive(?:\/|$)|^\/s\/[^/]+(?:\/|$)/.test(path);
+  const uiProvider = nativeAliyun ? 'aliyun' : /^\/ui\/([^/]+)\/(?:home|share)\/?$/.exec(path)?.[1];
+  if (uiProvider && providers.includes(uiProvider) && request.method === 'GET') {
+    const headers = { ...htmlHeaders };
+    if (['mockdrive', 'quark', 'uc'].includes(uiProvider)) {
+      headers['set-cookie'] = sessionCookie;
+    } else if (uiProvider === 'mcloud') {
+      headers['set-cookie'] = 'authorization=fixture-mcloud; HttpOnly; SameSite=Strict; Path=/';
+    }
+    return send(response, 200, uiDocument(context.mountDelayMs), htmlType, headers);
+  }
+  if (path.startsWith('/oauth/')) return oauth(request, response, url, context);
+
+  const [, apiProvider, action] = /^\/api\/([^/]+)\/(files|resolve)$/.exec(path) ?? [];
+  if (apiProvider && providers.includes(apiProvider)) return handleProviderApi(request, response, url, context, apiProvider, action);
+  const [, replayProvider, replayPath] = /^\/replay\/([^/]+)(\/.*)$/.exec(path) ?? [];
+  if (providers.includes(replayProvider)) return handleReplay(request, response, url, context, replayProvider, replayPath);
+  if (isRpcPath(path)) return handleRpc(request, response, url, context.records.rpc);
+  return send(response, 404, 'Unknown route');
+}
+
+function listener(context, cross) {
+  return createServer((request, response) => {
+    void route(request, response, context, cross).catch((error) => {
+      if (response.writableEnded || response.destroyed) return;
+      if (response.headersSent) response.destroy();
+      else if (error instanceof RangeError) send(response, 413, 'Fixture request body too large');
+      else send(response, 400, 'Invalid fixture request');
+    });
+  });
+}
+
+export async function startMockDrive({ port = 0, crossPort = 0, mountDelayMs = 100, slowDelayMs = 22 } = {}) {
+  for (const number of [port, crossPort]) {
+    if (!Number.isInteger(number) || number < 0 || number > 65535) throw new RangeError('Invalid listener port');
+  }
+  for (const number of [mountDelayMs, slowDelayMs]) {
+    if (!Number.isInteger(number) || number < 0 || number > 60_000) throw new RangeError('Invalid fixture delay');
+  }
+  const [script, style] = await Promise.all([
+    readFile(new URL('./ui.mjs', import.meta.url), 'utf8'),
+    readFile(new URL('./ui.css', import.meta.url), 'utf8'),
+  ]);
+  /** @type {{
+   * requests: Array<{cross: boolean, method?: string, path: string, query: Record<string, string>, headers: object}>,
+   * rpc: Array<{method?: string, path: string, query: Record<string, string>, headers: object, body: unknown, raw: string}>,
+   * cross: Array<{id: string, method?: string, range?: string, cookie?: string, authorization?: string, referer?: string, headers: object}>,
+   * replay: Array<{provider: string, path: string, method?: string, headers: object, query: Record<string, string>, body: unknown}>,
+   * streams: {active: number, peak: number}
+   * }} */
+  const records = {
+    requests: [], rpc: [], cross: [], replay: [], streams: { active: 0, peak: 0 },
+  };
+  const context = {
+    records, assets: { script, style }, fileAttempts: new Map(), consents: new Map(), authCodes: new Map(),
+    mountDelayMs, slowDelayMs, origin: '', crossOrigin: '', aliyunFiles: new Map(),
+  };
+  const crossServer = listener(context, true);
+  const primaryServer = listener(context, false);
+  try {
+    context.crossOrigin = await open(crossServer, crossPort);
+    context.origin = await open(primaryServer, port);
+  } catch (error) {
+    await Promise.all([stop(primaryServer), stop(crossServer)]);
+    throw error;
+  }
+  let closing;
+  return {
+    origin: context.origin,
+    crossOrigin: context.crossOrigin,
+    records,
+    close() {
+      closing ??= Promise.all([stop(primaryServer), stop(crossServer)]).then(() => undefined);
+      return closing;
+    },
+  };
+}
+
+async function main() {
+  const { values } = parseArgs({
+    options: {
+      port: { type: 'string' },
+      'cross-port': { type: 'string' },
+      'mount-delay': { type: 'string' },
+      help: { type: 'boolean', short: 'h' },
+    },
+  });
+  if (values.help) {
+    process.stdout.write('Usage: node mock-drive/src/server.mjs [--port N] [--cross-port N] [--mount-delay MS]\n');
+    return;
+  }
+  const drive = await startMockDrive({
+    port: Number(values.port ?? 0), crossPort: Number(values['cross-port'] ?? 0),
+    mountDelayMs: Number(values['mount-delay'] ?? 100),
+  });
+  process.stdout.write(`MockDrive ${drive.origin}/ui/mockdrive/home\nRedirect companion ${drive.crossOrigin}\n`);
+  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => void drive.close());
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  try {
+    await main();
+  } catch (error) {
+    process.stderr.write(`MockDrive startup failed: ${error.message}\n`);
+    process.exitCode = 1;
+  }
+}

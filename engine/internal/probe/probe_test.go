@@ -1,0 +1,57 @@
+package probe
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/linkswift/linkswift-next/engine/internal/ipc"
+)
+
+func TestGet(t *testing.T) {
+	expected := ipc.UInt(3)
+	for _, tc := range []struct {
+		name                     string
+		status                   int
+		contentRange, etag, body string
+		expected                 *ipc.UInt
+		want                     Result
+		code                     string
+	}{
+		{name: "empty", status: 416, contentRange: "bytes */0", want: Result{Mode: "range", Size: 0}},
+		{name: "strong", status: 206, contentRange: "bytes 0-0/3", etag: `"identity"`, body: "a", expected: &expected, want: Result{Mode: "range", Size: 3, ETag: `"identity"`}},
+		{name: "weak", status: 206, contentRange: "bytes 0-0/3", etag: `W/"identity"`, body: "a", want: Result{Mode: "stream", Size: 3}},
+		{name: "ignored", status: 200, body: "abc", want: Result{Mode: "stream", Size: 3}},
+		{name: "malformed", status: 206, contentRange: "bytes 0-0/03", body: "a", code: "RANGE_INVALID"},
+		{name: "probe body too large", status: 206, contentRange: "bytes 0-0/3", body: "ab", code: "RANGE_INVALID"},
+		{name: "probe body too short", status: 206, contentRange: "bytes 0-0/3", code: "RANGE_INVALID"},
+		{name: "size mismatch", status: 206, contentRange: "bytes 0-0/4", body: "a", expected: &expected, code: "RANGE_INVALID"},
+		{name: "expired", status: 401, code: "AUTH_EXPIRED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.Header.Get("Range") != "bytes=0-0" || r.Header.Get("Accept-Encoding") != "identity" {
+					t.Error("incorrect probe request")
+				}
+				if tc.contentRange != "" {
+					w.Header().Set("Content-Range", tc.contentRange)
+				}
+				if tc.etag != "" {
+					w.Header().Set("ETag", tc.etag)
+				}
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer s.Close()
+			got, failure := Get(context.Background(), s.Client(), ipc.Source{URL: s.URL}, tc.expected)
+			if tc.code != "" {
+				if failure == nil || failure.Code != tc.code {
+					t.Fatalf("failure = %v, want %s", failure, tc.code)
+				}
+			} else if failure != nil || got != tc.want {
+				t.Fatalf("result = %+v, failure = %v, want %+v", got, failure, tc.want)
+			}
+		})
+	}
+}

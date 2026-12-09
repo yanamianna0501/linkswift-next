@@ -1,0 +1,271 @@
+import { isSha256 } from '@linkswift/protocol'
+import {
+  AdapterError, authHeader, downloadUrl, expirationMs, failure, hasAsciiWhitespaceOrControl,
+  id, isShare, parseRecord, post, record, resolveEach, shareId, str, success, uint,
+} from './common'
+import type { Adapter, AdapterContext, Selection, TempSaved } from './types'
+
+const canary = 'client=windows,app=adrive,version=v6.0.0'
+const saveFolder = 'LinkSwift转存' as const
+const maxDepth = 16
+const maxEntries = 512
+const maxPages = 256
+const blockedCodes = new Set(['forbidden', 'sharelinkdownloadnotallowed', 'filesharenotallowed', 'riskcontrol'])
+const reservedDevice = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/i
+
+interface CachedLink { url: string; expires: number }
+type Params = Record<string, unknown>
+
+function apiBase(page: URL) {
+  if (page.protocol === 'http:' && page.hostname === '127.0.0.1') return page.origin + '/replay/aliyun'
+  return page.hostname === 'aliyundrive.com' || page.hostname === 'www.aliyundrive.com'
+    ? 'https://api.aliyundrive.com' : 'https://api.alipan.com'
+}
+
+function pathSegment(name: string) {
+  // eslint-disable-next-line no-control-regex -- Match the portable components accepted by the engine.
+  const clean = name.toWellFormed().replace(/[/\\<>:"|?*\u0000-\u001f\u007f-\u009f]/g, '_').replace(/[ .]+$/, '') || '_'
+  return reservedDevice.test(clean.split('.', 1)[0]!.trimEnd()) ? '_' + clean : clean
+}
+
+function tokenValue(value: unknown) {
+  const token = str(value)
+  return token && !hasAsciiWhitespaceOrControl(token) ? token : undefined
+}
+
+function credentials(ctx: AdapterContext) {
+  const token = parseRecord(ctx.storage?.token)
+  const now = ctx.now ?? Date.now
+  const expiry = expirationMs(token.expire_time ?? token.expires_at)
+  const authorization = authHeader(token)
+  if (!authorization || (expiry && expiry <= now())) throw new AdapterError('AUTH_REQUIRED')
+  return { authorization, token }
+}
+
+class AliyunApiError extends AdapterError {
+  constructor(readonly status: number, readonly providerCode: string, code: AdapterError['code']) {
+    super(code)
+  }
+}
+
+async function aliyunRequest(ctx: AdapterContext, authorization: string, path: string, body: Params, shareToken?: string) {
+  const page = new URL(ctx.page)
+  page.hash = ''
+  const response = await ctx.request(new URL(apiBase(page) + path), post(body, {
+    Authorization: authorization,
+    'X-Canary': canary,
+    Origin: page.origin,
+    Referer: shareToken ? page.href : page.origin + '/',
+    ...(shareToken ? { 'x-share-token': shareToken } : {}),
+  }))
+  const result = record(await response.json().catch(() => null))
+  const code = (str(result.code) ?? str(result.error_code) ?? str(result.error) ?? '').toLowerCase()
+  if (response.ok && (!code || code === 'success')) return result
+  const reason = code + ' ' + (str(result.message) ?? '')
+  const auth = response.status === 401 || /unauthenticated|unauthorized|invalid.?credentials/i.test(reason) ||
+    /(?:token|auth).*(?:missing|invalid|expired|empty|not.?found|denied|mismatch)|(?:missing|invalid|expired|empty).*(?:token|auth)/i.test(reason)
+  const directShare = path === '/v2/file/get_share_link_download_url'
+  throw new AliyunApiError(response.status, code, auth ? 'AUTH_REQUIRED' :
+    directShare && (response.status === 403 || blockedCodes.has(code)) ? 'SHARE_SAVE_REQUIRED' :
+      response.status === 404 ? 'NOT_FOUND' : response.status === 429 ? 'QUOTA' : 'PROVIDER_ERROR')
+}
+
+type RequestApi = (path: string, body: Params, shareToken?: string) => Promise<Params>
+type Share = { shareId: string; token: string }
+type ListBudget = { pages: number; entries: number }
+
+async function* children(request: RequestApi, parent: string, driveId: string | undefined, budget: ListBudget, share?: Share) {
+  const markers = new Set<string>()
+  let marker: string | undefined
+  do {
+    if (++budget.pages > maxPages) throw new AdapterError('QUOTA')
+    const result = await request(share ? '/adrive/v2/file/list_by_share' : '/adrive/v3/file/list', {
+      parent_file_id: parent, limit: 100, ...(marker ? { marker } : {}),
+      ...(share ? { share_id: share.shareId } : { drive_id: driveId }),
+    }, share?.token)
+    if (!Array.isArray(result.items)) throw new AdapterError('PROVIDER_ERROR')
+    budget.entries += result.items.length
+    if (budget.entries > maxEntries) throw new AdapterError('QUOTA')
+    yield* result.items.map(record)
+    marker = str(result.next_marker)
+    if (marker && markers.has(marker)) throw new AdapterError('PROVIDER_ERROR')
+    if (marker) markers.add(marker)
+  } while (marker)
+}
+
+async function expandFolder(
+  root: Selection, request: RequestApi, driveId: string | undefined, budget: ListBudget, share?: Share,
+) {
+  const output: Selection[] = []
+  const visited = new Set([root.id])
+  const pending = [{ id: root.id, path: pathSegment(root.name), depth: 1 }]
+  for (const folder of pending) {
+    for await (const item of children(request, folder.id, driveId, budget, share)) {
+      const fileId = id(item.file_id ?? item.fileId)
+      const name = str(item.name ?? item.file_name ?? item.fileName)
+      if (!fileId || !name || visited.has(fileId)) continue
+      visited.add(fileId)
+      if (item.type === 'folder' || item.isFolder === true) {
+        if (folder.depth >= maxDepth) throw new AdapterError('QUOTA')
+        pending.push({ id: fileId, path: folder.path + '/' + pathSegment(name), depth: folder.depth + 1 })
+      } else {
+        output.push({
+          id: fileId, name, size: uint(item.size), relativePath: folder.path,
+          sha256: isSha256(item.sha256) ? item.sha256 : null,
+          meta: share ? { shareId: share.shareId } : { driveId },
+        })
+      }
+    }
+  }
+  return output
+}
+
+function personalDrive(file: Selection, ctx: AdapterContext, token: Params) {
+  const explicit = id(file.meta?.driveId ?? file.meta?.drive_id)
+  if (explicit) return explicit
+  const routeDrive = (ctx.page.pathname + '/' + ctx.page.hash.slice(1))
+    .match(/(?:^|\/)(backup|resource)(?:\/|$)/)?.[1]
+  const projected = id(ctx.share?.driveId)
+  return projected ?? id(token[(routeDrive ?? 'default') + '_drive_id'])
+}
+
+function saveToDrive(request: RequestApi, driveId: string, share: Share) {
+  const folders = new Map<string, Promise<string>>()
+  function ensureFolder(parent: string, name: string) {
+    const key = JSON.stringify([parent, name])
+    const existing = folders.get(key)
+    if (existing) return existing
+    const pending = (async () => {
+      try {
+        const created = await request('/adrive/v2/file/createWithFolders', {
+          drive_id: driveId, parent_file_id: parent, name, type: 'folder', check_name_mode: 'refuse',
+        })
+        const fileId = id(created.file_id)
+        if (fileId && created.exist !== true && (created.type === undefined || created.type === 'folder')) return fileId
+      } catch (error) {
+        if (!(error instanceof AliyunApiError) ||
+          (error.status !== 409 && !/alreadyexist|nameconflict/.test(error.providerCode))) throw error
+      }
+      for await (const item of children(request, parent, driveId, { pages: 0, entries: 0 })) {
+        const fileId = id(item.file_id)
+        if (item.name === name && item.type === 'folder' && fileId) return fileId
+      }
+      throw new AdapterError('PROVIDER_ERROR')
+    })().catch((error: unknown) => {
+      folders.delete(key)
+      throw error
+    })
+    folders.set(key, pending)
+    return pending
+  }
+  return async (file: Selection): Promise<TempSaved> => {
+    let parent = await ensureFolder('root', saveFolder)
+    for (const segment of file.relativePath?.split('/') ?? []) {
+      parent = await ensureFolder(parent, pathSegment(segment))
+    }
+    const copied = await request('/adrive/v2/file/copy', {
+      share_id: share.shareId, file_id: file.id, to_drive_id: driveId, to_parent_file_id: parent, auto_rename: true,
+    }, share.token)
+    const fileId = id(copied.file_id)
+    if (!fileId || fileId === file.id) throw new AdapterError('PROVIDER_ERROR')
+    return { driveId, fileId, name: str(copied.name) ?? file.name, folderName: saveFolder }
+  }
+}
+
+export function createAliyunAdapter(): Adapter {
+  const cache = new Map<string, CachedLink>()
+  return {
+    capabilities: { share: true, refresh: true },
+    async resolve(files, ctx) {
+      try {
+        const { authorization, token } = credentials(ctx)
+        const request: RequestApi = (path, body, shareToken) => aliyunRequest(ctx, authorization, path, body, shareToken)
+        const shareMode = isShare(ctx)
+        const shareKey = shareId(ctx)
+        const shareToken = tokenValue(ctx.share?.shareToken)
+        const shareExpiry = expirationMs(ctx.share?.shareTokenExpiry)
+        const now = ctx.now ?? Date.now
+        const share = shareKey && shareToken && (!shareExpiry || shareExpiry > now())
+          ? { shareId: shareKey, token: shareToken } : undefined
+        let save: Promise<ReturnType<typeof saveToDrive>> | undefined
+        const saveFile = (file: Selection, shared: Share) => {
+          save ??= (async () => {
+            const driveId = id(token.default_drive_id) ?? id((await request('/v2/user/get', {})).default_drive_id)
+            if (!driveId) throw new AdapterError('INVALID_SELECTION')
+            return saveToDrive(request, driveId, shared)
+          })()
+          return save.then(transfer => transfer(file))
+        }
+
+        for (const [key, link] of cache) {
+          if (link.expires <= now()) cache.delete(key)
+        }
+        async function download(file: Selection, driveId?: string, shared?: Share) {
+          const fileId = file.tempSaved?.fileId ?? file.id
+          const key = JSON.stringify([apiBase(ctx.page), authorization, driveId, shared?.shareId, shared?.token, fileId])
+          const cached = cache.get(key)
+          const headers: [['referer', string]] = [['referer', ctx.page.origin + '/']]
+          if (!ctx.refresh && cached && cached.expires > now()) return success(file, new URL(cached.url), headers)
+          if (ctx.refresh) cache.delete(key)
+          const response = shared
+            ? await request('/v2/file/get_share_link_download_url', { share_id: shared.shareId, file_id: fileId }, shared.token)
+            : await request('/v2/file/get_download_url', { drive_id: driveId, file_id: fileId })
+          if ((response.file_id !== undefined && id(response.file_id) !== fileId) ||
+            (driveId && response.drive_id !== undefined && id(response.drive_id) !== driveId) ||
+            (shared && response.share_id !== undefined && id(response.share_id) !== shared.shareId)) {
+            throw new AdapterError('PROVIDER_ERROR')
+          }
+          const url = downloadUrl(response.url ?? response.download_url)
+          if (!url) throw new AdapterError('PROVIDER_ERROR')
+          const expires = expirationMs(response.expiration ?? response.expires_at ?? response.expiresAtMs)
+          if (expires > now()) cache.set(key, { url: url.href, expires })
+          return success(file, url, headers)
+        }
+
+        const budget = { pages: 0, entries: 0 }
+        const queue: (Selection | ReturnType<typeof failure>)[] = []
+        for (const file of files) {
+          const driveId = shareMode ? undefined : personalDrive(file, ctx, token)
+          if (!file.tempSaved && (shareMode ? !share : !driveId)) {
+            queue.push(failure(file, shareMode && shareKey ? 'AUTH_REQUIRED' : 'INVALID_SELECTION'))
+          } else if (file.folder) {
+            try {
+              const expanded = await expandFolder(file, request, driveId, budget, shareMode ? share : undefined)
+              queue.push(...(expanded.length ? expanded : [failure(file, 'NOT_FOUND')]))
+            } catch (error) { queue.push(failure(file, error)) }
+          } else queue.push(file)
+        }
+        const results = await resolveEach(queue.filter((item): item is Selection => !('source' in item)), async file => {
+          if (file.tempSaved) return download(file, file.tempSaved.driveId)
+          if (!shareMode) return download(file, personalDrive(file, ctx, token))
+          if (!share) return failure(file, 'AUTH_REQUIRED')
+          try {
+            return await download(file, undefined, share)
+          } catch (error) {
+            if (!(error instanceof AdapterError) || error.code !== 'SHARE_SAVE_REQUIRED' || !ctx.saveShareToDrive) throw error
+          }
+          const saved = { ...file, tempSaved: await saveFile(file, share) }
+          try { return await download(saved, saved.tempSaved.driveId) }
+          catch (error) { return failure(saved, error) }
+        }, 3, 1000)
+        let offset = 0
+        return queue.map((item) => 'source' in item ? item : results[offset++]!)
+      } catch (error) {
+        return files.map(file => failure(file, error))
+      }
+    },
+    async cleanupTempFiles(files, ctx) {
+      const { authorization } = credentials(ctx)
+      for (const { driveId, fileId } of files) {
+        try {
+          await aliyunRequest(ctx, authorization, '/v2/recyclebin/trash', { drive_id: driveId, file_id: fileId })
+        } catch (error) {
+          if (!(error instanceof AliyunApiError) || (error.status !== 404 && !error.providerCode.includes('notfound'))) throw error
+        }
+        cache.delete(JSON.stringify([apiBase(ctx.page), authorization, driveId, undefined, undefined, fileId]))
+      }
+    },
+  }
+}
+
+export const aliyun = createAliyunAdapter()

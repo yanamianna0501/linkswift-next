@@ -1,0 +1,151 @@
+package queue
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/linkswift/linkswift-next/engine/internal/fetch"
+	"github.com/linkswift/linkswift-next/engine/internal/policy"
+)
+
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case item := <-ch:
+		return item
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for scheduled work")
+		var empty T
+		return empty
+	}
+}
+
+func TestSchedulerCeilings(t *testing.T) {
+	s := newScheduler()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	jobs, origins := map[string]int{}, map[string]int{}
+	var total int
+	arrived := make(chan struct{}, 64)
+	var wg sync.WaitGroup
+	for job := range 9 {
+		for call := range 6 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				id, origin := fmt.Sprint(job), fmt.Sprint(job%3)
+				s.do(ctx, id, origin, func() {
+					mu.Lock()
+					total++
+					jobs[id]++
+					origins[origin]++
+					if total > globalLimit || jobs[id] > jobLimit || origins[origin] > policy.PerOrigin {
+						t.Errorf("limits exceeded at job %d call %d: global=%d, origin=%d, job=%d",
+							job, call, total, origins[origin], jobs[id])
+					}
+					mu.Unlock()
+					arrived <- struct{}{}
+					<-ctx.Done()
+					mu.Lock()
+					total--
+					jobs[id]--
+					origins[origin]--
+					mu.Unlock()
+				})
+			}()
+		}
+	}
+	for range globalLimit {
+		receive(t, arrived)
+	}
+	cancel()
+	wg.Wait()
+	if s.active != 0 || s.ready.Len() != 0 {
+		t.Fatalf("cancellation leaked scheduler entries: active %d, ready %d", s.active, s.ready.Len())
+	}
+}
+
+func TestSchedulerRoundRobin(t *testing.T) {
+	s := newScheduler()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan string, globalLimit)
+	release := make(chan struct{})
+	for i := range globalLimit {
+		go s.do(ctx, fmt.Sprint(i), "", func() {
+			started <- "block"
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		})
+	}
+	for range globalLimit {
+		receive(t, started)
+	}
+	for i, id := range []string{"A", "A", "B", "C"} {
+		go s.do(ctx, id, "", func() {
+			started <- id
+			<-ctx.Done()
+		})
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			s.mu.Lock()
+			queued := 0
+			for _, e := range s.pending {
+				queued += len(e.Value.(*readyJob).attempts)
+			}
+			s.mu.Unlock()
+			if queued == i+1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("scheduler did not queue work")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	for _, want := range []string{"A", "B", "C", "A"} {
+		select {
+		case release <- struct{}{}:
+		case <-time.After(4 * time.Second):
+			t.Fatal("could not release a blocking attempt")
+		}
+		if got := receive(t, started); got != want {
+			t.Fatalf("schedule ran %s, want %s", got, want)
+		}
+	}
+}
+
+func TestRetryBackoffReleasesJobSlotsAndCancels(t *testing.T) {
+	e := &Engine{slots: newScheduler()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	attempts := make(chan struct{}, 2*jobLimit)
+	done := make(chan *fetch.Failure, jobLimit)
+	for range jobLimit {
+		go func() {
+			done <- e.retry(ctx, "same-job", "same-origin", func() *fetch.Failure {
+				attempts <- struct{}{}
+				return &fetch.Failure{Code: "RETRY_EXHAUSTED", Retry: true, After: time.Hour}
+			})
+		}()
+	}
+	for range jobLimit {
+		receive(t, attempts)
+	}
+	fresh := make(chan struct{})
+	go e.slots.do(ctx, "same-job", "same-origin", func() { close(fresh) })
+	receive(t, fresh)
+	cancel()
+	for range jobLimit {
+		receive(t, done)
+	}
+	if len(attempts) != 0 {
+		t.Fatal("a retry ran during Retry-After")
+	}
+}

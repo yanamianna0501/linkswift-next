@@ -1,0 +1,117 @@
+package queue
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/linkswift/linkswift-next/engine/internal/checkpoint"
+	"github.com/linkswift/linkswift-next/engine/internal/ipc"
+	"github.com/linkswift/linkswift-next/engine/internal/verify"
+)
+
+const partsDirectory = ".linkswift-parts"
+
+func resolveSaveDir(dir string) (string, error) {
+	if !filepath.IsAbs(dir) || !ipc.ValidSaveDir(dir) {
+		return "", errors.New("invalid download directory")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	dir, err := filepath.EvalSymlinks(dir)
+	if err == nil && !ipc.ValidSaveDir(dir) {
+		err = errors.New("invalid resolved download directory")
+	}
+	return dir, err
+}
+
+// checkedSubdirs walks each component so staging and final subdirectories
+// cannot redirect downloads through a symlink or Windows junction.
+func checkedSubdirs(root string, parts []string, create bool) (string, error) {
+	check := func(dir string) error {
+		info, err := os.Lstat(dir)
+		if err == nil && !info.IsDir() {
+			err = errors.New("invalid download subdirectory")
+		}
+		return err
+	}
+	if err := check(root); err != nil {
+		return "", err
+	}
+	for _, part := range parts {
+		dir := filepath.Join(root, part)
+		if create {
+			if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
+				return "", err
+			}
+		}
+		if err := check(dir); err != nil {
+			return "", err
+		}
+		if create {
+			if err := checkpoint.SyncDir(root); err != nil {
+				return "", err
+			}
+		}
+		root = dir
+	}
+	return root, nil
+}
+
+func destinationDir(root, relative string, create bool) (string, error) {
+	var parts []string
+	if relative != "" {
+		parts = strings.Split(strings.ReplaceAll(relative, `\`, "/"), "/")
+		if strings.EqualFold(parts[0], partsDirectory) {
+			return "", errors.New("destination overlaps the staging directory")
+		}
+	}
+	return checkedSubdirs(root, parts, create)
+}
+
+func (e *Engine) stagingDir(root string, create bool) (string, error) {
+	return checkedSubdirs(root, []string{partsDirectory, e.stateKey}, create)
+}
+
+func (e *Engine) partPath(record *checkpoint.Record, create bool) (string, error) {
+	staging, err := e.stagingDir(record.SaveDir, create)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(staging, record.Spec.JobID+".part"), nil
+}
+
+func (e *Engine) removePart(record *checkpoint.Record) error {
+	part, err := e.partPath(record, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return checkpoint.RemovePart(part)
+}
+
+func (e *Engine) recoverPublication(record *checkpoint.Record) (bool, error) {
+	part, err := e.partPath(record, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	dir, err := destinationDir(record.SaveDir, record.Spec.RelativePath, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !verify.Linked(part, filepath.Join(dir, record.PublishName)) {
+		return false, nil
+	}
+	return true, checkpoint.SyncDir(dir)
+}

@@ -1,0 +1,128 @@
+[
+  {
+    "name": "submit",
+    "kind": "request",
+    "valid": true,
+    "file": "submit.bin"
+  },
+  {
+    "name": "subscribe",
+    "kind": "request",
+    "valid": true,
+    "file": "subscribe.bin"
+  },
+  {
+    "name": "snapshot-reply",
+    "kind": "reply",
+    "valid": true,
+    "file": "snapshot-reply.bin"
+  },
+  {
+    "name": "chunks-reply",
+    "kind": "reply",
+    "valid": true,
+    "file": "chunks-reply.bin"
+  },
+  {
+    "name": "error-reply",
+    "kind": "reply",
+    "valid": true,
+    "file": "error-reply.bin"
+  },
+  {
+    "name": "progress",
+    "kind": "event",
+    "valid": true,
+    "file": "progress.bin"
+  },
+  {
+    "name": "unknown-field",
+    "kind": "request",
+    "valid": false,
+    "file": "unknown-field.bin"
+  },
+  {
+    "name": "unknown-version",
+    "kind": "request",
+    "valid": false,
+    "file": "unknown-version.bin"
+  },
+  {
+    "name": "event-with-source",
+    "kind": "event",
+    "valid": false,
+    "file": "event-with-source.bin"
+  },
+  {
+    "name": "incomplete-prefix",
+    "kind": "request",
+    "valid": false,
+    "file": "incomplete-prefix.bin"
+  },
+  {
+    "name": "zero-length",
+    "kind": "request",
+    "valid": false,
+    "file": "zero-length.bin"
+  },
+  {
+    "name": "above-max-length",
+    "kind": "request",
+    "valid": false,
+    "file": "above-max-length.bin"
+  },
+  {
+    "name": "big-endian-prefix",
+    "kind": "request",
+    "valid": false,
+    "file": "big-endian-prefix.bin"
+  },
+  {
+    "name": "incomplete-body",
+    "kind": "request",
+    "valid": false,
+    "file": "incomplete-body.bin"
+  },
+  {
+    "name": "trailing-bytes",
+    "kind": "request",
+    "valid": false,
+    "file": "trailing-bytes.bin"
+  },
+  {
+    "name": "malformed-json",
+    "kind": "request",
+    "valid": false,
+    "file": "malformed-json.bin"
+  },
+  {
+    "name": "invalid-utf8",
+    "kind": "request",
+    "valid": false,
+    "file": "invalid-utf8.bin"
+  },
+  {
+    "name": "pick-directory",
+    "kind": "request",
+    "valid": true,
+    "file": "pick-directory.bin"
+  },
+  {
+    "name": "pick-directory-selected",
+    "kind": "reply",
+    "valid": true,
+    "file": "pick-directory-selected.bin"
+  },
+  {
+    "name": "pick-directory-cancelled",
+    "kind": "reply",
+    "valid": true,
+    "file": "pick-directory-cancelled.bin"
+  },
+  {
+    "name": "pick-directory-error",
+    "kind": "reply",
+    "valid": true,
+    "file": "pick-directory-error.bin"
+  }
+]

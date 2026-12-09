@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "LinkSwift Next（课堂版）",
+  "description": "解析网盘选中文件并协同本地引擎管理下载。",
+  "version": "0.1.0",
+  "minimum_chrome_version": "128",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAi5HOBB7A9QycZzK4eP15+hB2hOJNBenRJRkQ+HXSPmnDbcHgj3lEe27tvDgjavJhq1thw/59w4X70zX0j9d9vRJYHB9vW/QSQ+UvsCICPW+E/4KXEOxJDvZNCevzHS1Hcfi/usEU9wtARMWaNxRsdPMRHi6yDqst1Wv05k+iwfEpbkEJ08AV2HCoq4dytQycD0QwQLvNLv4JFb0lMfcrSDuYdIpR9Hiwq2eQRbZOmWN5MSYKKaGjl5bYZcr268EatAx1zTvQKiyeBSu7XUgvKc8+xxW/CEhPd2874muEk7ugn5IZuKVudwTH5GHaYFT0f7XkYXtUF6oKSeHhIkVOJwIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "cookies",
+    "storage",
+    "sidePanel",
+    "scripting",
+    "declarativeNetRequestWithHostAccess"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src http://127.0.0.1:* ws://127.0.0.1:*"
+  },
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}

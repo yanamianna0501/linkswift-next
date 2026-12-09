@@ -1,0 +1,224 @@
+import { isProvider, isSnapshot, isUUID } from '@linkswift/protocol';
+import type { Event, Request, Source, Spec, Snapshot } from '@linkswift/protocol';
+import type { Selection, TempSaved } from '../adapters';
+import type { PublicJob } from '../shared/messages';
+import { detectRoute } from '../shared/routes';
+import type { Route } from '../shared/routes';
+import { object } from './settings';
+import type { Transport } from './transport';
+
+const key = 'linkswift.jobs';
+const terminal = new Set(['completed', 'failed', 'canceled']);
+const requestId = () => crypto.randomUUID();
+
+type StoredJob = {
+  spec: Spec;
+  snapshot: Snapshot | null;
+  providerTab: number;
+  origin: string;
+  path: string;
+  mode: Route['mode'];
+  fileMeta: Record<string, unknown>;
+  tempSaved?: TempSaved;
+};
+type Job = StoredJob & { problem?: PublicJob['problem']; subscribed: boolean; retryAt?: number };
+type Body = Request extends infer Msg ? Msg extends Request ? Omit<Msg, 'v' | 'id'> : never : never;
+
+export class JobQueue {
+  private rows = new Map<string, Job>();
+  private submitting = new Map<string, Promise<boolean>>();
+  private ready = this.restore();
+  private persistence: Promise<unknown> = Promise.resolve();
+  private reconnect: Promise<void> | null = null;
+
+  constructor(
+    private readonly transport: () => Promise<Transport>,
+    private readonly refresh: (route: Route, tabId: number, file: Selection) => Promise<Source | null>,
+  ) {}
+
+  private async restore() {
+    const data = (await chrome.storage.session.get(key))[key];
+    if (!Array.isArray(data)) return;
+    for (const entry of data) {
+      const row = object(entry);
+      const spec = object(row.spec);
+      if (!isUUID(spec.jobId) || !isProvider(spec.provider) || typeof spec.fileName !== 'string' ||
+        typeof spec.fileId !== 'string' || !Number.isSafeInteger(row.providerTab) ||
+        typeof row.origin !== 'string' || typeof row.path !== 'string' ||
+        (row.mode !== 'home' && row.mode !== 'share')) continue;
+      this.rows.set(spec.jobId, {
+        ...row as StoredJob, snapshot: isSnapshot(row.snapshot) ? row.snapshot : null, subscribed: false,
+      });
+    }
+  }
+
+  private persist() {
+    this.persistence = this.persistence.catch(() => undefined).then(() => {
+      const data = [...this.rows.values()].map(({ spec, snapshot, mode, origin, path, providerTab, fileMeta, tempSaved }) =>
+        ({ spec, snapshot, mode, origin, path, providerTab, fileMeta, tempSaved }));
+      return chrome.storage.session.set({ [key]: data });
+    });
+    return this.persistence;
+  }
+
+  private async send(body: Body) {
+    return (await this.transport()).send({ v: 1, id: requestId(), ...body });
+  }
+
+  private snapshot(job: Job, value: Snapshot) {
+    if (value.jobId !== job.spec.jobId || (job.snapshot && BigInt(value.seq) <= BigInt(job.snapshot.seq))) return false;
+    job.snapshot = value;
+    delete job.problem;
+    return true;
+  }
+
+  async event(event: Event) {
+    await this.ready;
+    const job = this.rows.get(event.snapshot.jobId);
+    if (job && this.snapshot(job, event.snapshot)) await this.persist();
+  }
+
+  disconnected() {
+    for (const job of this.rows.values()) {
+      job.subscribed = false;
+      if (!job.snapshot || !terminal.has(job.snapshot.phase)) {
+        job.problem = 'offline';
+        job.retryAt = Date.now() + 1000;
+      }
+    }
+  }
+
+  private async subscribe(job: Job) {
+    if (job.subscribed || (job.retryAt ?? 0) > Date.now() ||
+        (job.snapshot && terminal.has(job.snapshot.phase))) return;
+    job.subscribed = true;
+    try {
+      const reply = await this.send({ op: 'subscribe', jobId: job.spec.jobId, afterSeq: job.snapshot?.seq ?? '0' });
+      if (reply.ok && 'snapshot' in reply) {
+        delete job.problem;
+        delete job.retryAt;
+        if (this.snapshot(job, reply.snapshot)) await this.persist();
+      } else {
+        job.subscribed = false;
+        job.problem = 'engine';
+        job.retryAt = Date.now() + 5000;
+      }
+    } catch {
+      job.subscribed = false;
+      job.problem = 'offline';
+      job.retryAt = Date.now() + 2500;
+    }
+  }
+
+  async list(): Promise<PublicJob[]> {
+    await this.ready;
+    if (!this.reconnect) {
+      this.reconnect = Promise.all([...this.rows.values()].filter((job) => job.snapshot)
+        .map((job) => this.subscribe(job))).then(() => undefined).finally(() => { this.reconnect = null; });
+    }
+    return [...this.rows.values()].reverse().map((job) => ({
+      id: job.spec.jobId, provider: job.spec.provider, name: job.spec.fileName,
+      snapshot: job.snapshot, problem: job.problem,
+      saveDir: job.spec.saveDir ?? job.snapshot?.saveDir,
+      relativePath: job.spec.relativePath ?? job.snapshot?.relativePath,
+    }));
+  }
+
+  submit(route: Route, tabId: number, rowId: string, file: Selection, source: Source, saveDir?: string): Promise<boolean> {
+    const current = this.submitting.get(rowId);
+    if (current) return current;
+    const submission = this.submitJob(route, tabId, rowId, file, source, saveDir)
+      .finally(() => this.submitting.delete(rowId));
+    this.submitting.set(rowId, submission);
+    return submission;
+  }
+
+  private async submitJob(
+    route: Route, tabId: number, rowId: string, file: Selection, source: Source, saveDir?: string,
+  ): Promise<boolean> {
+    await this.ready;
+    const existing = this.rows.get(rowId);
+    if (existing?.snapshot) return true;
+    const spec: Spec = {
+      jobId: rowId, provider: route.provider, fileId: file.id, fileName: file.name,
+      expectedBytes: file.size, expectedSha256: file.sha256 ?? null,
+      ...(saveDir ? { saveDir } : {}),
+      ...(file.relativePath ? { relativePath: file.relativePath } : {}),
+    };
+    const fileMeta = Object.fromEntries(['driveId', 'drive_id', 'contentID', 'contentSuffix', 'shareId', 'FileId',
+      'S3KeyFlag', 'Etag', 'Type', 'ShareKey', 'resType', 'kind'].flatMap((key) => {
+      const field = file.meta?.[key];
+      return ['string', 'number', 'boolean'].includes(typeof field) ? [[key, field]] : [];
+    }));
+    const job = existing ?? {
+      spec, providerTab: tabId, mode: route.mode, origin: route.page.origin, path: route.page.pathname,
+      fileMeta, tempSaved: file.tempSaved, snapshot: null, subscribed: false,
+    };
+    this.rows.set(rowId, job);
+    await this.persist();
+    try {
+      const reply = await this.send({ op: 'submit', spec: job.spec, source });
+      if (reply.ok && 'snapshot' in reply && this.snapshot(job, reply.snapshot)) {
+        await this.persist();
+        void this.subscribe(job);
+        return true;
+      }
+      if (job.snapshot) return true;
+      job.problem = 'engine';
+    } catch {
+      job.problem = 'offline';
+    }
+    return false;
+  }
+
+  async control(jobId: string, action: 'pause' | 'resume' | 'cancel') {
+    await this.ready;
+    await this.submitting.get(jobId);
+    const job = this.rows.get(jobId);
+    if (!job) return false;
+    try {
+      let reply;
+      if (action === 'resume') {
+        const tab = await chrome.tabs.get(job.providerTab);
+        const route = tab.url ? detectRoute(tab.url) : null;
+        if (!route || route.provider !== job.spec.provider || route.page.origin !== job.origin ||
+          (job.mode === 'share' && route.page.pathname !== job.path) || route.mode !== job.mode) {
+          job.problem = 'source';
+          return false;
+        }
+        const { fileId: id, fileName: name, expectedBytes: size, expectedSha256: sha256 } = job.spec;
+        const file = {
+          id, name, size, sha256, meta: job.fileMeta, relativePath: job.spec.relativePath, tempSaved: job.tempSaved,
+        };
+        const source = await this.refresh(route, job.providerTab, file);
+        if (!source) {
+          job.problem = 'source';
+          return false;
+        }
+        if (!job.snapshot) return await this.submit(route, job.providerTab, jobId, file, source);
+        reply = await this.send({ op: 'resume', jobId, source });
+      } else if (action === 'cancel' && !job.snapshot) {
+        this.rows.delete(jobId);
+        await this.persist();
+        return true;
+      } else {
+        reply = await this.send({ op: action, jobId });
+      }
+      if (reply.ok && 'snapshot' in reply) {
+        if (this.snapshot(job, reply.snapshot)) await this.persist();
+        return true;
+      }
+      job.problem = 'engine';
+    } catch {
+      job.problem = 'offline';
+    }
+    return false;
+  }
+
+  async chunks(jobId: string, from: number) {
+    await this.ready;
+    if (!this.rows.has(jobId)) return null;
+    const reply = await this.send({ op: 'chunks', jobId, from, limit: 50 });
+    return reply.ok && 'chunks' in reply ? { chunks: reply.chunks, next: reply.next } : null;
+  }
+}

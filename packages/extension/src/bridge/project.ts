@@ -1,0 +1,307 @@
+import type { Provider } from '@linkswift/protocol';
+
+export type ProjectionOptions = {
+  href: string;
+  provider: Provider;
+  classroom: boolean;
+  selection: boolean;
+};
+
+export type Projection = {
+  files: unknown[];
+  storage: Record<string, string>;
+  share: Record<string, unknown>;
+};
+
+// Chrome serializes this function to run in MAIN. Keep all dependencies inside it.
+export function projectPage(options: ProjectionOptions): Projection | null {
+  // The sender URL can omit the fragment on hash-routed pages.
+  if (location.href.split('#', 1)[0] !== options.href.split('#', 1)[0]) return null;
+  const { provider } = options;
+  type Bag = Record<string, unknown>;
+  const record = (value: unknown): Bag => value && typeof value === 'object' ? value as Bag : {};
+  const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
+  const scalar = (value: unknown) => typeof value === 'string' || typeof value === 'boolean' ||
+    (typeof value === 'number' && Number.isFinite(value));
+  const fields = (value: unknown, allowed: readonly string[]) => {
+    const source = record(value);
+    const result: Bag = {};
+    for (const key of allowed) {
+      const item = source[key];
+      if (scalar(item) && (typeof item !== 'string' || item.length <= 8192)) result[key] = item;
+    }
+    return result;
+  };
+  const vue = (selector: string) => record(record(document.querySelector(selector)).__vue__);
+  const react = (selector: string, ...keySets: string[][]) => {
+    const findProps = (source: unknown) => {
+      const value = record(source);
+      return keySets.some((keys) => keys.every((key) => value[key] !== undefined)) ? value : null;
+    };
+    for (const match of document.querySelectorAll(selector)) {
+      let node: Element | null = match;
+      for (let depth = 0; node && depth < 4; depth++, node = node.parentElement) {
+        const own = record(node);
+        const ownKeys = Object.keys(own);
+        const key = ownKeys.find((name) => /^__react(?:Fiber|InternalInstance)\$/.test(name));
+        let fiber = key ? record(own[key]) : {};
+        const legacy = record(record(fiber._currentElement)._owner);
+        const legacyProps = findProps(record(legacy._instance).props);
+        if (legacyProps) return legacyProps;
+        for (let level = 0; level < 16 && Object.keys(fiber).length; level++) {
+          const props = findProps(fiber.pendingProps) ?? findProps(fiber.memoizedProps) ??
+            findProps(record(fiber.stateNode).props);
+          if (props) return props;
+          fiber = record(fiber.return);
+        }
+        const propKey = ownKeys.find((name) => name.startsWith('__reactProps$'));
+        const ownProps = propKey ? findProps(own[propKey]) : null;
+        if (ownProps) return ownProps;
+      }
+    }
+    return {};
+  };
+  const matches = (rows: unknown, keys: unknown, column: string) => {
+    const selected = new Set((typeof keys === 'string' ? keys.split(',') : list(keys)).map(String));
+    return list(rows).filter((row) => selected.has(String(record(row)[column])));
+  };
+  const storage: Record<string, string> = {};
+  const exact: Record<string, string[]> = {
+    aliyun: ['token'],
+    tcloud: ['accessToken'],
+    xunlei: ['deviceid'],
+    guangya: ['deviceid'],
+    '123pan': ['authorToken', 'LoginUuid'],
+    mockdrive: ['mock_access_token'],
+  };
+  const storageKeys = new Set(exact[provider] ?? []);
+  if (provider === 'xunlei' || provider === 'guangya') {
+    for (let i = 0; i < Math.min(localStorage.length, 1000); i++) {
+      const key = localStorage.key(i);
+      if (key && /^credentials_[\w-]+$|^captcha_[\w-]+$/.test(key)) storageKeys.add(key);
+    }
+  }
+  for (const key of storageKeys) {
+    const value = localStorage.getItem(key) ?? (provider === 'aliyun' ? sessionStorage.getItem(key) : null);
+    if (value !== null && value.length <= 16384) storage[key] = value;
+  }
+
+  const shareFields = [
+    'pwd_id', 'surl', 'bdstoken', 'uk', 'shareId', 'code', 'jsToken', 'sekey', 'sign', 'timestamp', 'stoken',
+    'primaryid', 'baiduid', 'shareToken', 'shareTokenExpiry', 'driveId',
+  ];
+  const metadata = [
+    'path', 'drive_id', 'driveId', 'contentID', 'contentSuffix', 'downloadUrl', 'shareId', 'kind',
+    'resType', 'FileId', 'share_fid_token', 'shareFidToken', 'stoken', 'S3KeyFlag', 's3keyFlag', 'Etag', 'etag',
+    'Type', 'ShareKey',
+  ];
+  const aliyunShare: Bag = {};
+  if (provider === 'aliyun') {
+    const shareId = /^\/s\/([^/]+)/.exec(location.pathname)?.[1] ??
+      (options.classroom && /^\/ui\/aliyun\/share\/?$/.test(location.pathname) ? 'fixtureShare' : undefined);
+    if (shareId) {
+      aliyunShare.shareId = shareId;
+      const readToken = (raw: string | null, scoped: boolean) => {
+        if (!raw || raw.length > 16384) return;
+        let parsed: unknown;
+        try { parsed = JSON.parse(raw); }
+        catch { parsed = raw; }
+        const stored = record(parsed);
+        const match = stored[shareId] ?? record(stored.tokens)[shareId];
+        const entry = record(match ?? parsed);
+        const bound = entry.share_id ?? entry.shareId;
+        if (bound !== undefined && bound !== shareId) return;
+        const token = entry.share_token ?? entry.shareToken ?? entry.token ??
+          (typeof match === 'string' ? match : typeof parsed === 'string' ? parsed : undefined);
+        if (typeof token !== 'string' || !token || token.length > 8192 || (/\s/.test(token) || token.includes('\0'))) return;
+        const expiry = entry.expire_time ?? entry.expires_at ?? entry.expiration ?? entry.expiresAtMs ?? entry.expireTime;
+        return { token, expiry, scoped: scoped || Boolean(match) || bound === shareId };
+      };
+      const bases = ['shareToken', 'share_token', 'shareTokenInfo', 'share_token_info'];
+      const candidates = [sessionStorage, localStorage].flatMap((store) => bases.flatMap((base) => [
+        ...['_', ':', '-'].map((separator) => readToken(store.getItem(base + separator + shareId), true)),
+        readToken(store.getItem(base), false),
+      ])).filter((candidate) => candidate !== undefined);
+      const current = candidates.find((candidate) => candidate.scoped) ?? candidates[0];
+      if (current) {
+        aliyunShare.shareToken = current.token;
+        aliyunShare.shareTokenExpiry = current.expiry;
+      }
+    }
+  }
+  if (options.classroom) {
+    const fixture = vue('[data-fixture-selection]');
+    return {
+      storage,
+      share: fields({ ...record(fixture.share), ...aliyunShare }, shareFields),
+      files: options.selection ? list(fixture.selection).slice(0, 256).map((file) => ({
+        ...fields(file, ['id', 'name', 'size', 'sha256', 'folder']),
+        meta: fields(record(file).meta, metadata),
+      })) : [],
+    };
+  }
+
+  const global = record(window);
+  const share: Bag = { ...aliyunShare };
+  let rows: unknown[] = [];
+  if (provider === 'baidu') {
+    const locals = record(global.locals);
+    const context = record(global.yunData ?? locals);
+    let dump: Bag = {};
+    if (/^\/(?:s|share|embed|aipan)\//.test(location.pathname) && typeof locals.dump === 'function') {
+      try { dump = record(locals.dump()); } catch { /* The share runtime may still be loading. */ }
+    }
+    Object.assign(share, fields(context, shareFields), fields(global, shareFields));
+    share.shareId ??= record(dump.shareid).value ?? context.shareid ?? context.SHARE_ID;
+    share.uk ??= record(dump.share_uk).value ?? context.share_uk ?? context.SHARE_UK;
+    share.bdstoken ??= record(dump.bdstoken).value;
+    const cache = record(record(record(global.cache).list).config);
+    share.sekey ??= global.currentSekey ?? record(cache.params).sekey;
+    if (options.selection) {
+      const core = vue('.wp-s-core-pan');
+      const files = vue('.file-list');
+      const source = vue('.list-view, .module-share-file-list');
+      rows = [source.selectedList, core.selectedList, list(files.allFileList).filter((row) => record(row).selected)]
+        .map(list).find((set) => set.length > 0) ?? [];
+      const root = document.querySelector('#app');
+      if (/^\/(?:s|share|embed|aipan)\//.test(location.pathname) && root) {
+        const nodes = [root, ...Array.from(root.querySelectorAll('*')).slice(0, 4096)];
+        let single: unknown;
+        for (const node of nodes) {
+          const host = record(node);
+          const component = record(host.__vueParentComponent ?? host.__vue__);
+          const type = record(component.type);
+          const name = type.name ?? type.__name ?? record(component.$options).name;
+          const props = record(component.props ?? component.$props);
+          if (name === 'ListView') {
+            const files = list(record(props.files).value ?? props.files);
+            if (typeof props.isSelected === 'function') {
+              const isSelected = props.isSelected;
+              rows = files.filter((file) => {
+                const id = record(file).fs_id;
+                try { return isSelected(file) || isSelected(String(id)) || isSelected(id); }
+                catch { return false; }
+              });
+              break;
+            }
+          }
+          if (name === 'ShareHeader' && record(props.context).pageKind === 'single') {
+            const source = record(props.context).files;
+            single = list(record(source).value ?? source)[0] ?? single;
+          }
+          if (['DocViewer', 'FileInfoPreview', 'PicturePreview', 'AudioPreview', 'VideoPreview'].includes(String(name))) {
+            single ??= props.file;
+          }
+        }
+        if (rows.length === 0 && single) rows = [single];
+      }
+      if (rows.length === 0 && !/^\/(?:s|share|embed|aipan)\//.test(location.pathname) &&
+          typeof global.require === 'function') {
+        try {
+          const system = record(global.require('system-core:context/context.js'));
+          const fileList = record(record(system.instanceForSystem).list);
+          if (typeof fileList.getSelected === 'function') rows = list(fileList.getSelected());
+        } catch { /* Modern pages expose the selection through Vue. */ }
+      }
+      if (rows.length === 0) {
+        const single = record(context.file ?? list(context.FILEINFO)[0]);
+        if (single.fs_id !== undefined) rows = [single];
+      }
+    }
+  } else if (provider === 'aliyun') {
+    const selector = '[class*="node-list-table-view--"], [class*="node-list-grid-view--"], [class*="node-list--"], [class^="banner--"]';
+    const state = react(selector, ['dataSource', 'selectedKeys'], ['dataSource', 'selectedRowKeys'],
+      ['items', 'selectedKeys'], ['files', 'selectedKeys'], ['selectedItems']);
+    const view = react(selector, ['driveId'], ['drive_id']);
+    const drive = state.driveId ?? state.drive_id ?? view.driveId ?? view.drive_id;
+    if (typeof drive === 'string') share.driveId = drive;
+    if (options.selection) {
+      const selected = state.selectedKeys ?? state.selectedRowKeys;
+      const keys = new Set((selected instanceof Set ? Array.from(selected) :
+        typeof selected === 'string' ? selected.split(',') : list(selected)).map(String));
+      rows = list(state.dataSource ?? state.items ?? state.files).filter((item) => {
+        const file = record(item);
+        return keys.has(String(file.fileId ?? file.file_id ?? file.id));
+      });
+      if (!rows.length) rows = list(state.selectedItems);
+      if (!rows.length && share.shareId) {
+        const banner = react('[class^="banner--"]', ['file'], ['fileInfo']);
+        const single = record(banner.file ?? banner.fileInfo);
+        if (single.fileId ?? single.file_id) rows = [single];
+      }
+    }
+  } else if (provider === 'mcloud' && options.selection) {
+    rows = list(vue('.main_file_list').selectList).map((row) => record(row).item);
+    if (rows.length === 0) {
+      const home = vue('.home-page');
+      const watchers = record(home._computedWatchers);
+      const files = list(record(watchers.fileList).value);
+      const dirs = list(record(watchers.dirList).value);
+      rows = [...list(home.selectedFile).map((index) => files[Number(index)]),
+        ...list(home.selectedDir).map((index) => ({ ...record(dirs[Number(index)]), folder: true }))];
+    }
+  } else if (provider === 'tcloud') {
+    const fileList = vue('.c-file-list');
+    const info = vue('.info-detail');
+    const detail = info.fileDetail;
+    if (/^\/web\/share(?:\/|$)/.test(location.pathname)) {
+      const content = vue('.share-content');
+      share.shareId = [content.shareId, record(content.shareInfo).shareId, fileList.shareId,
+        info.shareId, record(detail).shareId, global.shareId]
+        .find((value) => typeof value === 'string' && value.length > 0 || typeof value === 'number' && Number.isSafeInteger(value));
+    }
+    if (options.selection) {
+      rows = list(fileList.selectedList);
+      if (!rows.length && detail) rows = [detail];
+    }
+  } else if (provider === 'xunlei' && options.selection) {
+    for (const node of document.querySelectorAll('[class*="SourceListItem__item--"]')) {
+      const state = record(record(node).__vue__);
+      if (list(state.selected).map(String).includes(String(record(state.info).id))) rows.push(state.info);
+    }
+  } else if (provider === 'guangya') {
+    const input = document.querySelector<HTMLInputElement>('input.ant-input[type=text]:not([placeholder*="搜索"])');
+    if (input?.value.trim()) share.code = input.value.trim();
+    if (options.selection) rows = list(record(react('.swangpan-file-list__root[data-ui="file-list"]', ['model']).model).items)
+      .filter((row) => record(row).selected === true).map((row) => record(row).record);
+  } else if (provider === 'quark' || provider === 'uc') {
+    const state = react('.file-list', ['list', 'selectedRowKeys']);
+    const fact = record(global.factStat);
+    const stoken = state.stoken ?? react('.file-list', ['stoken']).stoken;
+    share.stoken = stoken;
+    share.pwd_id = record(record(fact.ut).baseParams).pwd_id ?? record(record(fact.wa).customStatParams).pwd_id;
+    if (options.selection) rows = matches(state.list, state.selectedRowKeys, 'fid')
+      .map((row) => ({ ...record(row), stoken: stoken ?? '' }));
+  } else if (provider === '123pan' && options.selection) {
+    const state = react('.ant-table-wrapper, .tiled-list, .file-list, .single-file-sharing-container-content, .custom-table-wrapper, [class^="mfy_h-table-module__shell__"]',
+      ['dataSource'], ['loadedFileList'], ['files'], ['file']);
+    const set = state.dataSource ?? state.loadedFileList ?? state.files;
+    const selected = new Set(matches(set, record(state.rowSelection).selectedRowKeys, 'FileId'));
+    rows = list(set).filter((row) => selected.has(row) || record(row).checked === true);
+    const single = record(state.file);
+    if (single.S3KeyFlag ?? single.s3keyFlag) rows.push(state.file);
+  }
+  return {
+    files: rows.slice(0, 256).map((item) => {
+      const row = record(item);
+      const id = row.fs_id ?? row.fileId ?? row.file_id ?? row.contentID ?? row.fid ?? row.FileId ?? row.resId ?? row.id;
+      const name = row.server_filename ?? row.filename ?? row.fileName ?? row.contentName ??
+        row.file_name ?? row.FileName ?? row.resName ?? row.coName ?? row.caName ?? row.name;
+      const size = row.size ?? row.contentSize ?? row.Size ?? row.fileSize ?? row.file_size ?? row.coSize;
+      const mcloudFolder = provider === 'mcloud' &&
+        (row.dirEtag !== undefined || (row.caName !== undefined && row.coName === undefined));
+      return {
+        id: typeof id === 'number' && Number.isSafeInteger(id) ? String(id) : id,
+        name,
+        sha256: provider === 'aliyun' ? row.sha256 : undefined,
+        size: typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? String(size) : size ?? null,
+        folder: row.folder === true || row.isdir === 1 || row.isdir === '1' || row.isFolder === true ||
+          row.type === 'folder' || row.kind === 'drive#folder' || row.resType === 2 || row.Type === 1 ||
+          row.file === false || mcloudFolder,
+        meta: fields(row, metadata),
+      };
+    }).map((row) => ({ ...fields(row, ['id', 'name', 'size', 'sha256', 'folder']), meta: row.meta })),
+    storage,
+    share: fields(share, shareFields),
+  };
+}

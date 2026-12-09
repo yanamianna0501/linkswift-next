@@ -1,0 +1,114 @@
+{
+  "manifest_version": 3,
+  "name": "LinkSwift Next",
+  "description": "解析网盘选中文件并协同本地引擎管理下载。",
+  "version": "0.1.0",
+  "minimum_chrome_version": "128",
+  "permissions": [
+    "nativeMessaging",
+    "cookies",
+    "storage",
+    "sidePanel",
+    "scripting",
+    "declarativeNetRequestWithHostAccess"
+  ],
+  "host_permissions": [
+    "https://pan.baidu.com/*",
+    "https://yun.baidu.com/*",
+    "https://aliyundrive.com/*",
+    "https://www.aliyundrive.com/*",
+    "https://alipan.com/*",
+    "https://www.alipan.com/*",
+    "https://yun.139.com/*",
+    "https://caiyun.139.com/*",
+    "https://cloud.189.cn/*",
+    "https://pan.xunlei.com/*",
+    "https://www.guangyapan.com/*",
+    "https://pan.quark.cn/*",
+    "https://drive.uc.cn/*",
+    "https://123pan.com/*",
+    "https://www.123pan.com/*",
+    "https://123pan.cn/*",
+    "https://www.123pan.cn/*",
+    "https://123684.com/*",
+    "https://www.123684.com/*",
+    "https://123865.com/*",
+    "https://www.123865.com/*",
+    "https://123952.com/*",
+    "https://www.123952.com/*",
+    "https://123912.com/*",
+    "https://www.123912.com/*",
+    "https://api.aliyundrive.com/*",
+    "https://api.alipan.com/*",
+    "https://personal-kd-njs.yun.139.com/*",
+    "https://api.cloud.189.cn/*",
+    "https://api-pan.xunlei.com/*",
+    "https://xluser-ssl.xunlei.com/*",
+    "https://api.guangyapan.com/*",
+    "https://drive-pc.quark.cn/*",
+    "https://drive-social-api.quark.cn/*",
+    "https://pc-api.uc.cn/*",
+    "https://api.123pan.cn/*",
+    "https://openapi.baidu.com/*"
+  ],
+  "optional_host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://pan.baidu.com/*",
+        "https://yun.baidu.com/*",
+        "https://aliyundrive.com/*",
+        "https://www.aliyundrive.com/*",
+        "https://alipan.com/*",
+        "https://www.alipan.com/*",
+        "https://yun.139.com/*",
+        "https://caiyun.139.com/*",
+        "https://cloud.189.cn/*",
+        "https://pan.xunlei.com/*",
+        "https://www.guangyapan.com/*",
+        "https://pan.quark.cn/*",
+        "https://drive.uc.cn/*",
+        "https://123pan.com/*",
+        "https://www.123pan.com/*",
+        "https://123pan.cn/*",
+        "https://www.123pan.cn/*",
+        "https://123684.com/*",
+        "https://www.123684.com/*",
+        "https://123865.com/*",
+        "https://www.123865.com/*",
+        "https://123952.com/*",
+        "https://www.123952.com/*",
+        "https://123912.com/*",
+        "https://www.123912.com/*",
+        "https://openapi.baidu.com/oauth/2.0/login_success*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}

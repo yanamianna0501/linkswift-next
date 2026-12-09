@@ -1,0 +1,7 @@
+**
+!engine/
+!engine/go.mod
+!engine/cmd/
+!engine/cmd/**
+!engine/internal/
+!engine/internal/**

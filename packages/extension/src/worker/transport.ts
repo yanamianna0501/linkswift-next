@@ -1,0 +1,206 @@
+import { isEvent, isReply, isRequest, isSaveDir, MAX_FRAME_BYTES } from '@linkswift/protocol';
+import type { Event, Reply, Request } from '@linkswift/protocol';
+import { loopback } from '../shared/routes';
+
+export interface Transport {
+  send(request: Request): Promise<Reply>;
+  close(): void;
+}
+
+export async function pickDirectory(transport: Transport, initialDir: unknown) {
+  const reply = await transport.send({
+    v: 1, id: crypto.randomUUID(), op: 'pick_directory', title: '选择下载目录',
+    ...(isSaveDir(initialDir) ? { initialDir } : {}),
+  });
+  if (!reply.ok || !('path' in reply) || (!reply.cancelled && !isSaveDir(reply.path))) {
+    throw new Error('Native folder picker unavailable');
+  }
+  return reply.cancelled ? { path: null, cancelled: true } as const : { path: reply.path, cancelled: false } as const;
+}
+
+type Pending = { resolve: (reply: Reply) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
+const timeoutMs = 10_000;
+const pickerTimeoutMs = 5 * 60_000;
+
+export class NativeTransport implements Transport {
+  private port: chrome.runtime.Port | null = null;
+  private pending = new Map<string, Pending>();
+
+  constructor(
+    private readonly connect: () => chrome.runtime.Port,
+    private readonly update: (event: Event) => void,
+    private readonly disconnected: () => void = () => undefined,
+  ) {}
+
+  private open() {
+    if (this.port) return this.port;
+    const port = this.connect();
+    this.port = port;
+    port.onMessage.addListener((value: unknown) => {
+      if (this.port !== port) return;
+      if (isEvent(value)) this.update(value);
+      else if (isReply(value)) {
+        const entry = this.pending.get(value.id);
+        if (!entry) return;
+        this.pending.delete(value.id);
+        clearTimeout(entry.timer);
+        entry.resolve(value);
+      } else this.close();
+    });
+    port.onDisconnect.addListener(() => {
+      // Report the failure generically. Chrome's error may contain native paths.
+      void chrome.runtime.lastError;
+      if (this.port !== port) return;
+      this.port = null;
+      this.rejectPending();
+      this.disconnected();
+    });
+    return port;
+  }
+
+  async send(request: Request): Promise<Reply> {
+    validateRequest(request);
+    const port = this.open();
+    return new Promise((resolve, reject) => {
+      if (this.pending.has(request.id)) return reject(new Error('Duplicate request'));
+      const timer = setTimeout(() => {
+        this.pending.delete(request.id);
+        reject(new Error('Native host timed out'));
+      }, request.op === 'pick_directory' ? pickerTimeoutMs : timeoutMs);
+      this.pending.set(request.id, { resolve, reject, timer });
+      try {
+        port.postMessage(request); // Chrome adds the native framing.
+      } catch {
+        this.close();
+      }
+    });
+  }
+
+  private rejectPending() {
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('Native host disconnected'));
+    }
+    this.pending.clear();
+  }
+
+  close() {
+    const port = this.port;
+    this.port = null;
+    port?.disconnect();
+    this.rejectPending();
+    if (port) this.disconnected();
+  }
+}
+
+function validateRequest(request: Request) {
+  if (!isRequest(request) || new TextEncoder().encode(JSON.stringify(request)).length > MAX_FRAME_BYTES) {
+    throw new Error('Invalid IPC request');
+  }
+}
+function parse(text: string): unknown {
+  if (text.length > MAX_FRAME_BYTES || new TextEncoder().encode(text).length > MAX_FRAME_BYTES) {
+    throw new Error('Invalid IPC response');
+  }
+  return JSON.parse(text) as unknown;
+}
+
+export class DebugTransport implements Transport {
+  private readonly origin: string;
+  private socket: WebSocket | null = null;
+  private subscriptions = new Map<string, Pending>();
+
+  constructor(origin: string, private readonly token: string, private readonly update: (event: Event) => void) {
+    const url = loopback(origin);
+    if (!url || url.origin !== origin || !/^[\x21-\x7e]{16,512}$/.test(token)) throw new Error('Invalid debug settings');
+    this.origin = origin;
+  }
+
+  async send(request: Request): Promise<Reply> {
+    validateRequest(request);
+    if (request.op === 'subscribe') return this.subscribe(request);
+    const response = await fetch(this.origin + '/v1/rpc', {
+      method: 'POST', credentials: 'omit', redirect: 'error',
+      signal: AbortSignal.timeout(request.op === 'pick_directory' ? pickerTimeoutMs : timeoutMs),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.token}` },
+      body: JSON.stringify(request),
+    });
+    if (!response.ok || !response.body) throw new Error('Debug host rejected the request');
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let size = 0;
+    let text = '';
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > MAX_FRAME_BYTES) throw new Error('Invalid IPC response');
+        text += decoder.decode(value, { stream: true });
+      }
+    } finally {
+      await reader.cancel();
+      reader.releaseLock();
+    }
+    const reply = parse(text + decoder.decode());
+    if (!isReply(reply) || reply.id !== request.id) throw new Error('Invalid debug reply');
+    return reply;
+  }
+
+  private open(): WebSocket {
+    if (this.socket && this.socket.readyState <= WebSocket.OPEN) return this.socket;
+    const socket = new WebSocket(this.origin.replace(/^http:/, 'ws:') + '/v1/events');
+    this.socket = socket;
+    socket.addEventListener('open', () => {
+      if (socket === this.socket) socket.send(JSON.stringify({ type: 'auth', token: this.token }));
+    }, { once: true });
+    socket.addEventListener('message', (message) => {
+      if (socket !== this.socket) return;
+      try {
+        if (typeof message.data !== 'string') throw new Error('Invalid event');
+        const value = parse(message.data);
+        if (isEvent(value)) this.update(value);
+        else if (isReply(value)) {
+          const entry = this.subscriptions.get(value.id);
+          if (!entry) return;
+          clearTimeout(entry.timer);
+          this.subscriptions.delete(value.id);
+          entry.resolve(value);
+        } else throw new Error('Invalid event');
+      } catch {
+        this.close();
+      }
+    });
+    socket.addEventListener('close', () => {
+      if (socket === this.socket) this.close();
+    }, { once: true });
+    return socket;
+  }
+
+  private subscribe(request: Request): Promise<Reply> {
+    const socket = this.open();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.subscriptions.delete(request.id);
+        reject(new Error('Debug host timed out'));
+      }, timeoutMs);
+      this.subscriptions.set(request.id, { resolve, reject, timer });
+      const send = () => {
+        if (this.subscriptions.has(request.id)) socket.send(JSON.stringify(request));
+      };
+      if (socket.readyState === WebSocket.OPEN) send();
+      else socket.addEventListener('open', send, { once: true });
+    });
+  }
+
+  close() {
+    const socket = this.socket;
+    this.socket = null;
+    socket?.close();
+    for (const entry of this.subscriptions.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('Debug host disconnected'));
+    }
+    this.subscriptions.clear();
+  }
+}

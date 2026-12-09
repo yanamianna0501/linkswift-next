@@ -1,0 +1,24 @@
+import { detectRoute, loopback, profile, safeUrl } from '../shared/routes';
+import type { Profile, Route } from '../shared/routes';
+
+export function contentSender(sender: chrome.runtime.MessageSender, extensionId: string, mode: Profile = profile): Route | null {
+  if (sender.id !== extensionId || sender.frameId !== 0 || sender.tab?.id === undefined ||
+      (sender.documentLifecycle && sender.documentLifecycle !== 'active') || !sender.url) return null;
+  const route = detectRoute(sender.url, mode);
+  if (!route || (sender.origin && sender.origin !== route.page.origin)) return null;
+  return route;
+}
+
+export function uiSender(sender: chrome.runtime.MessageSender, extensionId: string): boolean {
+  return sender.id === extensionId && (sender.frameId === undefined || sender.frameId === 0) &&
+    [`chrome-extension://${extensionId}/popup.html`, `chrome-extension://${extensionId}/sidepanel.html`].includes(sender.url ?? '');
+}
+
+export function oauthSender(sender: chrome.runtime.MessageSender, extensionId: string, mode: Profile = profile): URL | null {
+  if (sender.id !== extensionId || sender.frameId !== 0 || sender.tab?.id === undefined ||
+      (sender.documentLifecycle && sender.documentLifecycle !== 'active') || !sender.url) return null;
+  const url = mode === 'classroom' ? loopback(sender.url) : safeUrl(sender.url);
+  if (!url || (sender.origin && sender.origin !== url.origin)) return null;
+  return (mode === 'classroom' ? url.pathname === '/oauth/callback' :
+    url.origin === 'https://openapi.baidu.com' && url.pathname === '/oauth/2.0/login_success') ? url : null;
+}

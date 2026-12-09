@@ -1,0 +1,18 @@
+{
+  "name": "@linkswift/extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-or-later",
+  "scripts": { "build": "node scripts/build.mjs" },
+  "dependencies": {
+    "@linkswift/protocol": "0.1.0",
+    "js-md5": "^0.8.3"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "@types/chrome": "^0.1.0",
+    "playwright": "1.65.2",
+    "vite": "^8.0.0"
+  }
+}

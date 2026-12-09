@@ -1,0 +1,2212 @@
+[
+  {
+    "name": "submit",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "期末报告😀.bin",
+        "expectedBytes": "1000",
+        "expectedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "source": {
+        "url": "http://127.0.0.1:4179/files/classroom?case=range",
+        "headers": [
+          [
+            "user-agent",
+            "LinkSwift classroom fixture"
+          ],
+          [
+            "referer",
+            "http://127.0.0.1:4179/ui/mockdrive/home"
+          ],
+          [
+            "authorization",
+            "Bearer synthetic-example"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "mock_session",
+            "value": "classroom"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "submit-unknown-size-and-digest",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "期末报告😀.bin",
+        "expectedBytes": null,
+        "expectedSha256": null
+      },
+      "source": {
+        "url": "http://127.0.0.1:4179/files/classroom?case=range",
+        "headers": [
+          [
+            "user-agent",
+            "LinkSwift classroom fixture"
+          ],
+          [
+            "referer",
+            "http://127.0.0.1:4179/ui/mockdrive/home"
+          ],
+          [
+            "authorization",
+            "Bearer synthetic-example"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "mock_session",
+            "value": "classroom"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "pause",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "pause",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9"
+    }
+  },
+  {
+    "name": "cancel",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "cancel",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9"
+    }
+  },
+  {
+    "name": "get",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "get",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9"
+    }
+  },
+  {
+    "name": "resume",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "resume",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "source": {
+        "url": "https://example.invalid/files/new",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "subscribe",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "subscribe",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "afterSeq": "9223372036854775807"
+    }
+  },
+  {
+    "name": "subscribe-from-zero",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "subscribe",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "afterSeq": "0"
+    }
+  },
+  {
+    "name": "chunks",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "chunks",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "from": 9007199254740991,
+      "limit": 256
+    }
+  },
+  {
+    "name": "chunks-from-zero",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "chunks",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "from": 0,
+      "limit": 1
+    }
+  },
+  {
+    "name": "snapshot-reply",
+    "kind": "reply",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "snapshot": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "seq": "61",
+        "phase": "downloading",
+        "mode": "range",
+        "committedBytes": "512",
+        "totalBytes": "1000",
+        "bytesPerSecond": 2.5,
+        "etaSeconds": 195.2,
+        "chunkCounts": {
+          "pending": 0,
+          "inFlight": 1,
+          "committed": 1
+        },
+        "sha256": null,
+        "error": null
+      }
+    }
+  },
+  {
+    "name": "chunks-reply",
+    "kind": "reply",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "chunks": [
+        {
+          "index": 0,
+          "start": "0",
+          "end": "511",
+          "attempts": 1,
+          "state": "committed"
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "name": "second-chunks-page",
+    "kind": "reply",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "chunks": [
+        {
+          "index": 0,
+          "start": "0",
+          "end": "511",
+          "attempts": 1,
+          "state": "committed"
+        }
+      ],
+      "next": 1
+    }
+  },
+  {
+    "name": "error-reply",
+    "kind": "reply",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": false,
+      "error": "AUTH_EXPIRED"
+    }
+  },
+  {
+    "name": "progress",
+    "kind": "event",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "event": "progress",
+      "snapshot": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "seq": "61",
+        "phase": "downloading",
+        "mode": "range",
+        "committedBytes": "512",
+        "totalBytes": "1000",
+        "bytesPerSecond": 2.5,
+        "etaSeconds": 195.2,
+        "chunkCounts": {
+          "pending": 0,
+          "inFlight": 1,
+          "committed": 1
+        },
+        "sha256": null,
+        "error": null
+      }
+    }
+  },
+  {
+    "name": "completed-progress",
+    "kind": "event",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "event": "progress",
+      "snapshot": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "seq": "62",
+        "phase": "completed",
+        "mode": "range",
+        "committedBytes": "1000",
+        "totalBytes": "1000",
+        "bytesPerSecond": 0,
+        "etaSeconds": null,
+        "chunkCounts": {
+          "pending": 0,
+          "inFlight": 0,
+          "committed": 2
+        },
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "error": null
+      }
+    }
+  },
+  {
+    "name": "unknown-field",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "get",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "destination": "unexpected"
+    }
+  },
+  {
+    "name": "unknown-version",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 2,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "get",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9"
+    }
+  },
+  {
+    "name": "unknown-operation",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "delete",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9"
+    }
+  },
+  {
+    "name": "noncanonical-uuid",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "BE80EF74-3591-4235-B9B5-8AF5E295DBD0",
+      "op": "get",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9"
+    }
+  },
+  {
+    "name": "missing-job-id",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "get"
+    }
+  },
+  {
+    "name": "unknown-provider",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "other",
+        "fileId": "classroom",
+        "fileName": "期末报告😀.bin",
+        "expectedBytes": "1000",
+        "expectedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "source": {
+        "url": "http://127.0.0.1:4179/files/classroom?case=range",
+        "headers": [
+          [
+            "user-agent",
+            "LinkSwift classroom fixture"
+          ],
+          [
+            "referer",
+            "http://127.0.0.1:4179/ui/mockdrive/home"
+          ],
+          [
+            "authorization",
+            "Bearer synthetic-example"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "mock_session",
+            "value": "classroom"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "noncanonical-sha256",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "期末报告😀.bin",
+        "expectedBytes": "1000",
+        "expectedSha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "source": {
+        "url": "http://127.0.0.1:4179/files/classroom?case=range",
+        "headers": [
+          [
+            "user-agent",
+            "LinkSwift classroom fixture"
+          ],
+          [
+            "referer",
+            "http://127.0.0.1:4179/ui/mockdrive/home"
+          ],
+          [
+            "authorization",
+            "Bearer synthetic-example"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "mock_session",
+            "value": "classroom"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "unsigned-overflow",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "期末报告😀.bin",
+        "expectedBytes": "9223372036854775808",
+        "expectedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "source": {
+        "url": "http://127.0.0.1:4179/files/classroom?case=range",
+        "headers": [
+          [
+            "user-agent",
+            "LinkSwift classroom fixture"
+          ],
+          [
+            "referer",
+            "http://127.0.0.1:4179/ui/mockdrive/home"
+          ],
+          [
+            "authorization",
+            "Bearer synthetic-example"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "mock_session",
+            "value": "classroom"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "unsigned-leading-zero",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "subscribe",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "afterSeq": "01"
+    }
+  },
+  {
+    "name": "unsigned-as-number",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "subscribe",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "afterSeq": 0
+    }
+  },
+  {
+    "name": "unsigned-negative",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "subscribe",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "afterSeq": "-1"
+    }
+  },
+  {
+    "name": "unsafe-index",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "chunks",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "from": 9007199254740992,
+      "limit": 256
+    }
+  },
+  {
+    "name": "fractional-index",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "chunks",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "from": 1.5,
+      "limit": 256
+    }
+  },
+  {
+    "name": "zero-limit",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "chunks",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "from": 9007199254740991,
+      "limit": 0
+    }
+  },
+  {
+    "name": "over-limit",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "chunks",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "from": 9007199254740991,
+      "limit": 257
+    }
+  },
+  {
+    "name": "duplicate-header",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "期末报告😀.bin",
+        "expectedBytes": "1000",
+        "expectedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "source": {
+        "url": "http://127.0.0.1:4179/files/classroom?case=range",
+        "headers": [
+          [
+            "referer",
+            "a"
+          ],
+          [
+            "referer",
+            "b"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "mock_session",
+            "value": "classroom"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "forbidden-header",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "期末报告😀.bin",
+        "expectedBytes": "1000",
+        "expectedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "source": {
+        "url": "http://127.0.0.1:4179/files/classroom?case=range",
+        "headers": [
+          [
+            "range",
+            "bytes=0-100"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "mock_session",
+            "value": "classroom"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "newline-in-header",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "期末报告😀.bin",
+        "expectedBytes": "1000",
+        "expectedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "source": {
+        "url": "http://127.0.0.1:4179/files/classroom?case=range",
+        "headers": [
+          [
+            "authorization",
+            "Bearer a\r\nnext: b"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "mock_session",
+            "value": "classroom"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "null-in-header",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "期末报告😀.bin",
+        "expectedBytes": "1000",
+        "expectedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "source": {
+        "url": "http://127.0.0.1:4179/files/classroom?case=range",
+        "headers": [
+          [
+            "user-agent",
+            "a\u0000b"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "mock_session",
+            "value": "classroom"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "bad-cookie-name",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "期末报告😀.bin",
+        "expectedBytes": "1000",
+        "expectedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "source": {
+        "url": "http://127.0.0.1:4179/files/classroom?case=range",
+        "headers": [
+          [
+            "user-agent",
+            "LinkSwift classroom fixture"
+          ],
+          [
+            "referer",
+            "http://127.0.0.1:4179/ui/mockdrive/home"
+          ],
+          [
+            "authorization",
+            "Bearer synthetic-example"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "bad name",
+            "value": ""
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "bad-cookie-value",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "期末报告😀.bin",
+        "expectedBytes": "1000",
+        "expectedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "source": {
+        "url": "http://127.0.0.1:4179/files/classroom?case=range",
+        "headers": [
+          [
+            "user-agent",
+            "LinkSwift classroom fixture"
+          ],
+          [
+            "referer",
+            "http://127.0.0.1:4179/ui/mockdrive/home"
+          ],
+          [
+            "authorization",
+            "Bearer synthetic-example"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "mock_session",
+            "value": "classroom;other=1"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "source-credentials-in-url",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "期末报告😀.bin",
+        "expectedBytes": "1000",
+        "expectedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "source": {
+        "url": "https://user:pass@example.invalid/file",
+        "headers": [
+          [
+            "user-agent",
+            "LinkSwift classroom fixture"
+          ],
+          [
+            "referer",
+            "http://127.0.0.1:4179/ui/mockdrive/home"
+          ],
+          [
+            "authorization",
+            "Bearer synthetic-example"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "mock_session",
+            "value": "classroom"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "non-http-url",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "期末报告😀.bin",
+        "expectedBytes": "1000",
+        "expectedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "source": {
+        "url": "file:///tmp/example",
+        "headers": [
+          [
+            "user-agent",
+            "LinkSwift classroom fixture"
+          ],
+          [
+            "referer",
+            "http://127.0.0.1:4179/ui/mockdrive/home"
+          ],
+          [
+            "authorization",
+            "Bearer synthetic-example"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "mock_session",
+            "value": "classroom"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "null-source",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "resume",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+      "source": null
+    }
+  },
+  {
+    "name": "reply-with-two-result-shapes",
+    "kind": "reply",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "snapshot": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "seq": "61",
+        "phase": "downloading",
+        "mode": "range",
+        "committedBytes": "512",
+        "totalBytes": "1000",
+        "bytesPerSecond": 2.5,
+        "etaSeconds": 195.2,
+        "chunkCounts": {
+          "pending": 0,
+          "inFlight": 1,
+          "committed": 1
+        },
+        "sha256": null,
+        "error": null
+      },
+      "chunks": [],
+      "next": null
+    }
+  },
+  {
+    "name": "reply-unknown-error",
+    "kind": "reply",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": false,
+      "error": "UNKNOWN"
+    }
+  },
+  {
+    "name": "reply-chunk-unsafe-index",
+    "kind": "reply",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "chunks": [
+        {
+          "index": 9007199254740992,
+          "start": "0",
+          "end": "511",
+          "attempts": 1,
+          "state": "committed"
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "name": "reply-chunk-negative-attempts",
+    "kind": "reply",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "chunks": [
+        {
+          "index": 0,
+          "start": "0",
+          "end": "511",
+          "attempts": -1,
+          "state": "committed"
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "name": "reply-with-source",
+    "kind": "reply",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "snapshot": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "seq": "61",
+        "phase": "downloading",
+        "mode": "range",
+        "committedBytes": "512",
+        "totalBytes": "1000",
+        "bytesPerSecond": 2.5,
+        "etaSeconds": 195.2,
+        "chunkCounts": {
+          "pending": 0,
+          "inFlight": 1,
+          "committed": 1
+        },
+        "sha256": null,
+        "error": null
+      },
+      "source": {
+        "url": "http://127.0.0.1:4179/files/classroom?case=range",
+        "headers": [
+          [
+            "user-agent",
+            "LinkSwift classroom fixture"
+          ],
+          [
+            "referer",
+            "http://127.0.0.1:4179/ui/mockdrive/home"
+          ],
+          [
+            "authorization",
+            "Bearer synthetic-example"
+          ]
+        ],
+        "cookies": [
+          {
+            "name": "mock_session",
+            "value": "classroom"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "event-with-id",
+    "kind": "event",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "event": "progress",
+      "snapshot": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "seq": "61",
+        "phase": "downloading",
+        "mode": "range",
+        "committedBytes": "512",
+        "totalBytes": "1000",
+        "bytesPerSecond": 2.5,
+        "etaSeconds": 195.2,
+        "chunkCounts": {
+          "pending": 0,
+          "inFlight": 1,
+          "committed": 1
+        },
+        "sha256": null,
+        "error": null
+      },
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0"
+    }
+  },
+  {
+    "name": "event-with-source",
+    "kind": "event",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "event": "progress",
+      "snapshot": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "seq": "61",
+        "phase": "downloading",
+        "mode": "range",
+        "committedBytes": "512",
+        "totalBytes": "1000",
+        "bytesPerSecond": 2.5,
+        "etaSeconds": 195.2,
+        "chunkCounts": {
+          "pending": 0,
+          "inFlight": 1,
+          "committed": 1
+        },
+        "sha256": null,
+        "error": null,
+        "source": {
+          "url": "http://127.0.0.1:4179/files/classroom?case=range",
+          "headers": [
+            [
+              "user-agent",
+              "LinkSwift classroom fixture"
+            ],
+            [
+              "referer",
+              "http://127.0.0.1:4179/ui/mockdrive/home"
+            ],
+            [
+              "authorization",
+              "Bearer synthetic-example"
+            ]
+          ],
+          "cookies": [
+            {
+              "name": "mock_session",
+              "value": "classroom"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "event-unknown-phase",
+    "kind": "event",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "event": "progress",
+      "snapshot": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "seq": "61",
+        "phase": "starting",
+        "mode": "range",
+        "committedBytes": "512",
+        "totalBytes": "1000",
+        "bytesPerSecond": 2.5,
+        "etaSeconds": 195.2,
+        "chunkCounts": {
+          "pending": 0,
+          "inFlight": 1,
+          "committed": 1
+        },
+        "sha256": null,
+        "error": null
+      }
+    }
+  },
+  {
+    "name": "event-negative-count",
+    "kind": "event",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "event": "progress",
+      "snapshot": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "seq": "61",
+        "phase": "downloading",
+        "mode": "range",
+        "committedBytes": "512",
+        "totalBytes": "1000",
+        "bytesPerSecond": 2.5,
+        "etaSeconds": 195.2,
+        "chunkCounts": {
+          "pending": 0,
+          "inFlight": 1,
+          "committed": -1
+        },
+        "sha256": null,
+        "error": null
+      }
+    }
+  },
+  {
+    "name": "array-envelope",
+    "kind": "request",
+    "valid": false,
+    "value": [
+      {
+        "v": 1,
+        "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+        "op": "get",
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9"
+      }
+    ]
+  },
+  {
+    "name": "pick-directory",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "pick_directory",
+      "initialDir": "/Users/example/Downloads",
+      "title": "Choose “Course”"
+    }
+  },
+  {
+    "name": "pick-directory-default",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "pick_directory"
+    }
+  },
+  {
+    "name": "pick-directory-empty-options",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "pick_directory",
+      "initialDir": "",
+      "title": ""
+    }
+  },
+  {
+    "name": "pick-directory-unknown-field",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "pick_directory",
+      "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9"
+    }
+  },
+  {
+    "name": "pick-directory-null-option",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "pick_directory",
+      "initialDir": null
+    }
+  },
+  {
+    "name": "pick-directory-nul-title",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "pick_directory",
+      "title": "invalid\u0000title"
+    }
+  },
+  {
+    "name": "pick-directory-selected",
+    "kind": "reply",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "path": "/Users/example/Downloads",
+      "cancelled": false
+    }
+  },
+  {
+    "name": "pick-directory-cancelled",
+    "kind": "reply",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "path": null,
+      "cancelled": true
+    }
+  },
+  {
+    "name": "pick-directory-error",
+    "kind": "reply",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": false,
+      "error": "IO",
+      "message": "No folder dialog tool found"
+    }
+  },
+  {
+    "name": "pick-directory-empty-selection",
+    "kind": "reply",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "path": "",
+      "cancelled": false
+    }
+  },
+  {
+    "name": "pick-directory-cancelled-with-path",
+    "kind": "reply",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "path": "/tmp",
+      "cancelled": true
+    }
+  },
+  {
+    "name": "pick-directory-selected-with-null",
+    "kind": "reply",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "path": null,
+      "cancelled": false
+    }
+  },
+  {
+    "name": "pick-directory-missing-path",
+    "kind": "reply",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "cancelled": true
+    }
+  },
+  {
+    "name": "pick-directory-extraneous-selection",
+    "kind": "reply",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "path": null,
+      "cancelled": true,
+      "message": "unexpected"
+    }
+  },
+  {
+    "name": "pick-directory-invalid-error-message",
+    "kind": "reply",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": false,
+      "error": "IO",
+      "message": null
+    }
+  },
+  {
+    "name": "submit-posix-directories",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "/mnt/media",
+        "relativePath": "Course/Week1"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-drive-directories",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "D:\\Downloads",
+        "relativePath": "Course\\Week1"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-unc-directory",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "\\\\server\\share"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-only-relative-path",
+    "kind": "request",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "Course/.resources/COM10"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-save-dir-relative",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "Downloads"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-save-dir-drive-relative",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "C:Downloads"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-save-dir-single-backslash",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "\\Downloads"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-save-dir-unc-without-share",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "\\\\server"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-save-dir-device-path",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "\\\\?\\C:\\Downloads"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-save-dir-parent",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "/tmp/../Downloads"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-save-dir-win-parent",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "C:\\Temp\\..\\Downloads"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-save-dir-win-parent-alias",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "C:\\Temp\\.. \\Downloads"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-save-dir-cr",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "/tmp/\rtest"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-save-dir-lf",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "/tmp/test\n"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-save-dir-nul",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": "/tmp/\u0000test"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-save-dir-null",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "saveDir": null
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-empty",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": ""
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-rooted",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "/Course"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-backslash-rooted",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "\\Course"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-parent",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "Course/../Week1"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-dot",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "Course/./Week1"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-embedded-drive",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "Course/D:Week1"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-unc",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "\\\\server\\share"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-empty-component",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "Course//Week1"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-trailing-separator",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "Course/"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-trailing-dot",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "Course./Week1"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-trailing-space",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "Course/Week1 "
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-ascii-control",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "Course/Week\t1"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-unicode-control",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "Course/Week1"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-device",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "Course/nUl.txt"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-numbered-device",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "lPt² /Week1"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-device-before-extension",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "Course/COM1 .zip"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-console-device",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": "Course/conout$"
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "submit-relative-path-null",
+    "kind": "request",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "op": "submit",
+      "spec": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "provider": "mockdrive",
+        "fileId": "classroom",
+        "fileName": "file.bin",
+        "expectedBytes": null,
+        "expectedSha256": null,
+        "relativePath": null
+      },
+      "source": {
+        "url": "https://example.test/file",
+        "headers": [],
+        "cookies": []
+      }
+    }
+  },
+  {
+    "name": "snapshot-job-directories",
+    "kind": "reply",
+    "valid": true,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "snapshot": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "seq": "61",
+        "phase": "downloading",
+        "mode": "range",
+        "committedBytes": "512",
+        "totalBytes": "1000",
+        "bytesPerSecond": 2.5,
+        "etaSeconds": 195.2,
+        "chunkCounts": {
+          "pending": 0,
+          "inFlight": 1,
+          "committed": 1
+        },
+        "sha256": null,
+        "error": null,
+        "saveDir": "/mnt/media",
+        "relativePath": "Course/Week1"
+      }
+    }
+  },
+  {
+    "name": "snapshot-invalid-job-directory",
+    "kind": "reply",
+    "valid": false,
+    "value": {
+      "v": 1,
+      "id": "be80ef74-3591-4235-b9b5-8af5e295dbd0",
+      "ok": true,
+      "snapshot": {
+        "jobId": "e74381f7-1d14-49bc-bc52-a22eb377d0d9",
+        "seq": "61",
+        "phase": "downloading",
+        "mode": "range",
+        "committedBytes": "512",
+        "totalBytes": "1000",
+        "bytesPerSecond": 2.5,
+        "etaSeconds": 195.2,
+        "chunkCounts": {
+          "pending": 0,
+          "inFlight": 1,
+          "committed": 1
+        },
+        "sha256": null,
+        "error": null,
+        "relativePath": "../outside"
+      }
+    }
+  }
+]
