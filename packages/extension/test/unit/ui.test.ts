@@ -260,6 +260,49 @@ describe('extension tabs and downloads', () => {
     button('关闭', dialog).click();
     expect(dialog.open).toBe(false);
   });
+
+  it('shows a loading skeleton before the first queue poll and recovers from poll failures', async () => {
+    const firstPoll = Promise.withResolvers<ReplyData>();
+    let polls = 0;
+    await mount((message) => {
+      if (message.type !== 'queue') return { ok: true };
+      polls++;
+      if (polls === 1) return firstPoll.promise;
+      return { ok: true, jobs: [] };
+    });
+    expect(get<HTMLElement>('.queue-skeleton').hidden).toBe(false);
+    expect(get<HTMLElement>('.empty').hidden).toBe(true);
+
+    firstPoll.resolve({ ok: false, error: '队列读取超时。' });
+    await vi.waitFor(() => expect(get('.banner').textContent).toBe('队列读取超时。'));
+    expect(get<HTMLElement>('.queue-skeleton').hidden).toBe(true);
+    expect(get<HTMLElement>('.empty').hidden).toBe(false);
+  });
+
+  it('offers direct retry inside the chunk dialog after a fetch error', async () => {
+    let attempts = 0;
+    await mount((message) => {
+      if (message.type === 'queue') return { ok: true, jobs: [job] };
+      if (message.type === 'chunks') {
+        attempts++;
+        return attempts === 1
+          ? { ok: false, error: '读取分片失败。' }
+          : { ok: true, next: null, chunks: [{ index: 0, start: '0', end: '99', state: 'committed', attempts: 0 }] };
+      }
+      return { ok: true };
+    });
+    await vi.waitFor(() => expect(get('article h3').textContent).toBe(filename));
+    const dialog = get<HTMLDialogElement>('dialog');
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+    button('分片详情').click();
+    await vi.waitFor(() => expect(get('dialog p').textContent).toBe('读取分片失败。'));
+    const retry = button('重试', dialog);
+    expect(retry.hidden).toBe(false);
+    retry.click();
+    await vi.waitFor(() => expect(get('dialog li').textContent).toBe('#0 · 0–99 · 已完成 · 已重试 0 次'));
+    expect(retry.hidden).toBe(true);
+  });
 });
 
 describe('settings', () => {
@@ -481,5 +524,30 @@ describe('settings', () => {
     expect(send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'settings.update', patch: expect.objectContaining({ persistRpcSecrets: false }),
     }));
+  });
+
+  it('tracks unsaved state and marks and focuses invalid fields on submit', async () => {
+    await mount();
+    await openSettings();
+    const dirty = get<HTMLElement>('.dirty-badge');
+    expect(dirty.hidden).toBe(true);
+
+    const engineDir = input('默认下载目录');
+    engineDir.value = 'relative/path';
+    engineDir.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(dirty.hidden).toBe(false);
+
+    submit();
+    expect(get('.save-feedback').textContent).toBe('请输入有效的绝对下载目录。');
+    expect(engineDir.getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(engineDir);
+
+    engineDir.value = '/tmp/valid-dir';
+    engineDir.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(engineDir.getAttribute('aria-invalid')).toBeNull();
+
+    submit();
+    await vi.waitFor(() => expect(get('.save-feedback').textContent).toBe('设置已保存。'));
+    expect(dirty.hidden).toBe(true);
   });
 });

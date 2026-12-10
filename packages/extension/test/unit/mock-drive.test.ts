@@ -74,6 +74,13 @@ describe('MockDrive fixtures', () => {
     expect(denied.headers.get('set-cookie')).toBeNull()
     expect(new URL(denied.headers.get('location')!).hash).toBe('#state=fixture-state&error=access_denied')
     expect((await fetch(authorize + '&redirect_uri=https://example.test/')).status).toBe(400)
+
+    const completedCallback = await fetch(drive.origin + '/oauth/callback')
+    expect(await completedCallback.text()).toContain('Authorization completed')
+    const deniedCallback = await fetch(drive.origin + '/oauth/callback?error=access_denied')
+    const deniedBody = await deniedCallback.text()
+    expect(deniedBody).toContain('Authorization denied')
+    expect(deniedBody).toContain('/assets/drive.css')
   })
 
   it('scopes resolved MockDrive URLs to matching UA, Referer, Bearer and HttpOnly cookie', async () => {

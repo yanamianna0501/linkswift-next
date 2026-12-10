@@ -11,6 +11,26 @@ type EngineGuide = ReturnType<typeof engineInstallGuide>;
 type Send = (message: UIMessage) => Promise<ReplyData>;
 export type SettingsPanel = HTMLElement & { onlinkswiftDirectory?: (update: SettingsDirectoryUpdate) => void };
 
+const svgNamespace = 'http://www.w3.org/2000/svg';
+function groupIcon(paths: string[]) {
+  const svg = document.createElementNS(svgNamespace, 'svg');
+  svg.setAttribute('width', '15');
+  svg.setAttribute('height', '15');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.85');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of paths) {
+    const path = document.createElementNS(svgNamespace, 'path');
+    path.setAttribute('d', d);
+    svg.append(path);
+  }
+  return svg;
+}
+
 function field(label: string, value: string, type = 'text') {
   const node = document.createElement('input');
   node.type = type;
@@ -41,18 +61,18 @@ function labeled<T extends HTMLInputElement | HTMLSelectElement>(text: string, n
   return { node, wrapper };
 }
 
-function group(title: string) {
+function group(title: string, iconPaths: string[]) {
   const section = document.createElement('section');
   section.className = 'settings-group';
   const heading = document.createElement('h2');
-  heading.textContent = title;
+  heading.append(groupIcon(iconPaths), title);
   section.append(heading);
   return section;
 }
 
-function note(text: string) {
+function note(text: string, callout = false) {
   const node = document.createElement('p');
-  node.className = 'settings-note';
+  node.className = callout ? 'settings-note settings-callout' : 'settings-note';
   node.textContent = text;
   return node;
 }
@@ -90,11 +110,11 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   let settings = initial;
   const form = document.createElement('form');
   const controls = document.createElement('fieldset');
-  const routing = group('下载方式');
+  const routing = group('下载方式', ['M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2', 'M7 11l5 5 5-5', 'M12 4v12']);
   const mode = select('下载模式', modeLabels, settings.downloadMode);
   const external = select('自动模式的外部下载器', externalLabels, settings.externalDownloader);
   routing.append(mode.wrapper, external.wrapper,
-    note('自动模式优先使用已配置的外部下载器。未配置外部下载器时，使用已连接的 Go 引擎，或复制直链。'));
+    note('自动模式优先使用已配置的外部下载器。未配置外部下载器时，使用已连接的 Go 引擎，或复制直链。', true));
 
   function directory(label: string, value: string, target: DirectoryTarget) {
     const control = directoryControl(document, label, value, settings.recentDirs, async (initialDir) => {
@@ -107,28 +127,32 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     });
     return control;
   }
-  const engine = group('Go 下载引擎');
+  const engine = group('Go 下载引擎', ['M13 2L4 14h7l-1 8 10-12h-7l0-8z']);
   const engineDir = directory('默认下载目录', settings.engine.downloadDir, 'engine');
   engineDir.input.placeholder = '留空使用宿主默认目录';
   engine.append(guide.status, guide.panel, engineDir.wrapper);
 
-  const rpc = group('外部下载器 RPC');
+  const rpc = group('外部下载器 RPC', ['M12 22v-5', 'M9 8V2', 'M15 8V2', 'M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z']);
   const rpcTarget = select('RPC 下载器', rpcNames,
     settings.externalDownloader === 'none' ? 'aria2' : settings.externalDownloader);
   rpc.append(rpcTarget.wrapper);
   const drafts = rpcExporters.map((target) => {
     const current = settings.rpc[target];
     const endpoint = field('本地 RPC 接口地址', current.endpoint);
+    endpoint.node.spellcheck = false;
     const dir = target === 'idm' ? null : directory('下载保存目录', current.directory, `rpc.${target}`);
     const username = field('比特彗星用户名', current.username);
+    username.node.spellcheck = false;
     const secret = field(target === 'idm' ? 'IDM Client ID' : '导出器密钥', '', 'password');
     const region = document.createElement('div');
     region.className = 'settings-fields';
-    region.append(endpoint.wrapper, dir?.wrapper ?? note(idmDirectoryNotice), secret.wrapper);
+    region.append(endpoint.wrapper, dir?.wrapper ?? note(idmDirectoryNotice, true), secret.wrapper);
     if (target === 'bitcomet') region.append(username.wrapper);
     if (target === 'motrix') {
-      region.append(note('Motrix 默认监听 16800 端口，RPC 密钥可在 Motrix 设置中查看；测试连接或推送前请先启动 Motrix。'));
+      region.append(note('Motrix 默认监听 16800 端口，RPC 密钥可在 Motrix 设置中查看；测试连接或推送前请先启动 Motrix。', true));
     }
+    const testRow = document.createElement('div');
+    testRow.className = 'rpc-test-row';
     const test = document.createElement('button');
     test.type = 'button';
     test.textContent = '测试连接';
@@ -137,9 +161,11 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     test.onclick = async () => {
       test.disabled = true;
       connection.textContent = '检测中…';
+      delete connection.dataset.tone;
       try {
         if (profile === 'live' && !await chrome.permissions.request({ origins: ['http://127.0.0.1/*'] })) {
           connection.textContent = '请授予本地回环地址（127.0.0.1）访问权限。';
+          connection.dataset.tone = 'error';
           return;
         }
         const result = await send({ type: 'rpc.test', target, draft: {
@@ -156,7 +182,8 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
         test.disabled = false;
       }
     };
-    region.append(test, connection);
+    testRow.append(test, connection);
+    region.append(testRow);
     rpc.append(region);
     return { target, region, endpoint: endpoint.node, dir, username: username.node, secret: secret.node };
   });
@@ -171,10 +198,16 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     updateRecent(recentDirs);
     if (target === 'engine') {
       settings.engine.downloadDir = engineDir.input.value = path;
+      clearInvalid(engineDir.input);
+      syncDirty();
       return;
     }
     const draft = drafts.find((item) => target === 'rpc.' + item.target);
-    if (draft?.dir) settings.rpc[draft.target].directory = draft.dir.input.value = path;
+    if (draft?.dir) {
+      settings.rpc[draft.target].directory = draft.dir.input.value = path;
+      clearInvalid(draft.dir.input);
+      syncDirty();
+    }
   }
   panel.onlinkswiftDirectory = applyPickedDirectory;
   function showRpcTarget() {
@@ -182,21 +215,24 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   }
   rpcTarget.node.onchange = showRpcTarget;
   external.node.onchange = () => {
-    if (external.node.value === 'none') return;
-    rpcTarget.node.value = external.node.value;
-    showRpcTarget();
+    if (external.node.value !== 'none') {
+      rpcTarget.node.value = external.node.value;
+      showRpcTarget();
+    }
+    syncDirty();
   };
   showRpcTarget();
 
-  const cli = group('命令行导出');
+  const cli = group('命令行导出', ['M4 17l6-6-6-6', 'M12 19h8']);
   const cliShell = select('终端类型', { bash: 'Bash', powershell: 'PowerShell' }, settings.cli.shell);
   const cliTool = select('生成命令', { curl: 'curl', aria2c: 'aria2c' }, settings.cli.tool);
   cli.append(cliShell.wrapper, cliTool.wrapper);
 
-  const advanced = group('高级与调试');
+  const advanced = group('高级与调试', ['M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z']);
   const forward = select('导出请求头与凭据', credentialLabels, settings.forwardCredentials);
   const debug = checkbox('启用本地回环调试通道', settings.debug.enabled);
   const debugOrigin = field('调试服务地址', settings.debug.origin, 'url');
+  debugOrigin.node.spellcheck = false;
   const debugKey = field('调试会话密钥', '', 'password');
   const debugFields = document.createElement('div');
   debugFields.className = 'settings-fields';
@@ -205,11 +241,15 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     debugFields.hidden = !debug.node.checked;
     debugOrigin.node.disabled = debugKey.node.disabled = !debug.node.checked;
   }
-  debug.node.onchange = showDebugFields;
+  debug.node.onchange = () => {
+    showDebugFields();
+    syncDirty();
+  };
   showDebugFields();
   advanced.append(forward.wrapper, debug.wrapper, debugFields);
   const baiduId = field('自定义百度网盘 Client ID（可选）', settings.baiduClientId);
   baiduId.node.placeholder = '留空使用内置默认值';
+  baiduId.node.spellcheck = false;
   if (profile === 'live') advanced.append(baiduId.wrapper);
 
   const footer = document.createElement('div');
@@ -218,13 +258,68 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   save.className = 'accent-button';
   save.type = 'submit';
   save.textContent = '保存设置';
+  const dirtyBadge = document.createElement('span');
+  dirtyBadge.className = 'dirty-badge';
+  dirtyBadge.textContent = '未保存更改';
+  dirtyBadge.hidden = true;
   const feedback = document.createElement('p');
   feedback.className = 'save-feedback';
   feedback.setAttribute('role', 'status');
-  footer.append(save, feedback);
-  controls.append(routing, rpc, engine, cli, advanced, footer);
-  form.append(controls);
+  footer.append(save, dirtyBadge, feedback);
+  controls.append(routing, rpc, engine, cli, advanced);
+  form.append(controls, footer);
   state.replaceWith(form);
+
+  function clearInvalid(inputNode?: HTMLInputElement) {
+    if (inputNode) {
+      inputNode.removeAttribute('aria-invalid');
+      return;
+    }
+    for (const node of form.querySelectorAll('[aria-invalid="true"]')) node.removeAttribute('aria-invalid');
+  }
+
+  function focusInvalid(inputNode: HTMLInputElement, targetRpc?: string) {
+    if (targetRpc && rpcTarget.node.value !== targetRpc) {
+      rpcTarget.node.value = targetRpc;
+      showRpcTarget();
+    }
+    inputNode.setAttribute('aria-invalid', 'true');
+    inputNode.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+    inputNode.focus();
+  }
+
+  function hasUnsavedChanges(): boolean {
+    if (mode.node.value !== settings.downloadMode) return true;
+    if (external.node.value !== settings.externalDownloader) return true;
+    if (forward.node.value !== settings.forwardCredentials) return true;
+    if (persistSecrets.node.checked !== settings.persistRpcSecrets) return true;
+    if (cliShell.node.value !== settings.cli.shell || cliTool.node.value !== settings.cli.tool) return true;
+    if (debug.node.checked !== settings.debug.enabled) return true;
+    if (debug.node.checked && (debugOrigin.node.value !== settings.debug.origin || debugKey.node.value !== '')) return true;
+    if (engineDir.input.value !== settings.engine.downloadDir) return true;
+    if (profile === 'live' && baiduId.node.value.trim() !== settings.baiduClientId) return true;
+    for (const draft of drafts) {
+      const current = settings.rpc[draft.target];
+      if (draft.endpoint.value !== current.endpoint) return true;
+      if (draft.username.value !== current.username) return true;
+      if (draft.dir && draft.dir.input.value !== current.directory) return true;
+      if (draft.secret.value !== '') return true;
+    }
+    return false;
+  }
+
+  function syncDirty() {
+    dirtyBadge.hidden = !hasUnsavedChanges();
+  }
+
+  form.addEventListener('input', (event) => {
+    if (event.target instanceof HTMLInputElement) clearInvalid(event.target);
+    syncDirty();
+  });
+  form.addEventListener('change', (event) => {
+    if (event.target === rpcTarget.node) return;
+    syncDirty();
+  });
 
   function report(text: string, tone = '') {
     feedback.textContent = text;
@@ -237,11 +332,13 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   };
 
   async function saveSettings() {
+    clearInvalid();
     const target = external.node.value as ExternalDownloader;
     const idmDraft = drafts.find(({ target }) => target === 'idm')!;
     const idmSecret = target === 'idm' && idmDraft.secret.value ? idmDraft.secret.value : undefined;
     if (idmSecret !== undefined && !validIdmClientId(idmSecret)) {
       report('请输入有效的 IDM Client ID（仅限字母、数字、下划线和连字符）。', 'error');
+      focusInvalid(idmDraft.secret, 'idm');
       return;
     }
     const patch: SettingsPatch = {
@@ -271,10 +368,23 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     if (Object.keys(rpcPatch).length) patch.rpc = rpcPatch;
     if (invalidDirectoryPatch(patch)) {
       report('请输入有效的绝对下载目录。', 'error');
+      if (patch.engine && invalidDirectoryPatch({ engine: patch.engine })) {
+        focusInvalid(engineDir.input);
+      } else {
+        for (const draft of drafts) {
+          const changed = rpcPatch[draft.target];
+          if (changed?.directory !== undefined && draft.dir && invalidDirectoryPatch({ rpc: { [draft.target]: changed } })) {
+            focusInvalid(draft.dir.input, draft.target);
+            break;
+          }
+        }
+      }
       return;
     }
 
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     controls.disabled = true;
+    save.disabled = true;
     report('正在保存…');
     const debugKeyValue = debug.node.checked ? debugKey.node.value : '';
     let saveError = '无法保存设置。';
@@ -291,9 +401,27 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
       });
       if (!result.ok) {
         report(result.error, 'error');
+        if (result.error.includes('IDM Client ID')) focusInvalid(idmDraft.secret, 'idm');
         return;
       }
-      if (result.settings) settings = result.settings;
+      if (result.settings) {
+        settings = result.settings;
+      } else {
+        settings = {
+          ...settings,
+          downloadMode: patch.downloadMode ?? settings.downloadMode,
+          externalDownloader: patch.externalDownloader ?? settings.externalDownloader,
+          forwardCredentials: patch.forwardCredentials ?? settings.forwardCredentials,
+          persistRpcSecrets: patch.persistRpcSecrets ?? settings.persistRpcSecrets,
+          cli: { ...settings.cli, ...patch.cli },
+          debug: patch.debug ? { ...settings.debug, ...patch.debug } : settings.debug,
+          engine: patch.engine ? { ...settings.engine, ...patch.engine } : settings.engine,
+          baiduClientId: patch.baiduClientId ?? settings.baiduClientId,
+          rpc: Object.fromEntries(rpcExporters.map((key) => [
+            key, { ...settings.rpc[key], ...patch.rpc?.[key] },
+          ])) as Settings['rpc'],
+        };
+      }
       if (idmSecret) idmDraft.secret.value = '';
       for (const draft of drafts) {
         if (!draft.secret.value) continue;
@@ -303,6 +431,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
         });
         if (!saved.ok) {
           report(saveError + saved.error, 'error');
+          syncDirty();
           return;
         }
         draft.secret.value = '';
@@ -312,6 +441,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
         const saved = await send({ type: 'settings.update', patch: {}, secret: { key: 'debug', value: debugKeyValue } });
         if (!saved.ok) {
           report(saveError + saved.error, 'error');
+          syncDirty();
           return;
         }
         debugKey.node.value = '';
@@ -327,11 +457,14 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
         debugOrigin.node.value = settings.debug.origin;
         baiduId.node.value = settings.baiduClientId;
       }
+      syncDirty();
       report('设置已保存。', 'success');
     } catch {
       report(saveError, 'error');
     } finally {
       controls.disabled = false;
+      save.disabled = false;
+      if (active?.isConnected && document.activeElement === document.body) active.focus();
     }
   }
 }

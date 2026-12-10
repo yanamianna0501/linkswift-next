@@ -38,6 +38,7 @@ const seeds = {
   '123pan': { authorToken: 'fixture-123pan', LoginUuid: 'fixture-uuid' },
 };
 
+const themeStorageKey = 'linkswift.mockdrive.theme';
 const root = document.querySelector('main');
 const nav = document.querySelector('nav');
 const darkMode = document.querySelector('#fixture-theme');
@@ -48,6 +49,28 @@ function node(tag, text, classes) {
   if (text) element.textContent = text;
   if (classes) element.className = classes;
   return element;
+}
+
+const svgNamespace = 'http://www.w3.org/2000/svg';
+function entryIcon(isFolder) {
+  const wrapper = node('span', '', 'fixture-icon');
+  wrapper.setAttribute('aria-hidden', 'true');
+  const svg = document.createElementNS(svgNamespace, 'svg');
+  svg.setAttribute('width', '15');
+  svg.setAttribute('height', '15');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.85');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  const path = document.createElementNS(svgNamespace, 'path');
+  path.setAttribute('d', isFolder
+    ? 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'
+    : 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5');
+  svg.append(path);
+  wrapper.append(svg);
+  return wrapper;
 }
 
 function fileRecord(file) {
@@ -65,37 +88,38 @@ function fileRecord(file) {
   };
 }
 
-function button(icon, classes) {
+function button(icon, classes, label) {
   const item = node('button', '', 'ant-btn ' + classes);
   item.type = 'button';
   const wrapper = node('span', '', 'ant-btn-icon');
+  wrapper.setAttribute('aria-hidden', 'true');
   wrapper.append(node('span', '', icon));
-  item.append(wrapper);
+  item.append(wrapper, node('span', label));
   return item;
 }
 
 function createToolbar(provider, share) {
   const toolbar = node('div', '', mountClasses[provider][Number(share)]);
   toolbar.dataset.linkswiftMount = '';
-  const wrapper = node('div');
+  const wrapper = node('div', '', 'drive-toolbar-row');
   switch (provider) {
     case 'baidu':
       if (share) {
-        wrapper.className = 'module-share-top-bar';
+        wrapper.className = 'module-share-top-bar drive-toolbar-row';
         toolbar.append(node('button', '分享', 'g-dropdown-button tools-more'));
       }
       break;
     case 'aliyun':
-      wrapper.className = share ? 'banner--fixture' : 'header--fixture';
+      wrapper.className = (share ? 'banner--fixture' : 'header--fixture') + ' drive-toolbar-row';
       break;
     case 'guangya': {
       const app = node('div');
       app.id = 'app';
       const inner = node('div');
-      if (share) toolbar.append(button('swangpan-icon-download', 'ant-btn-lg'));
+      if (share) toolbar.append(button('swangpan-icon-download', 'ant-btn-lg', '下载'));
       else toolbar.append(
-        button('swangpan-icon-upload', 'ant-btn-primary ant-btn-color-primary'),
-        button('swangpan-icon-addfolder', 'ant-btn-default ant-btn-color-default'),
+        button('swangpan-icon-upload', 'ant-btn-primary ant-btn-color-primary', '上传'),
+        button('swangpan-icon-addfolder', 'ant-btn-default ant-btn-color-default', '新建文件夹'),
       );
       inner.append(toolbar);
       app.append(inner);
@@ -105,10 +129,10 @@ function createToolbar(provider, share) {
     }
     case 'quark':
     case 'uc':
-      if (!share) wrapper.className = 'btn-operate';
+      if (!share) wrapper.className = 'btn-operate drive-toolbar-row';
       break;
     case '123pan':
-      if (!share) wrapper.className = 'home-operator';
+      if (!share) wrapper.className = 'home-operator drive-toolbar-row';
       break;
     default:
       break;
@@ -117,32 +141,42 @@ function createToolbar(provider, share) {
   return wrapper;
 }
 
+let navSelect = null;
+const navLinks = new Map();
+let currentView = 'home';
+
 function populateNav(provider, current, native, shareId) {
-  const all = Object.keys(labels).map((id) => {
-    const option = node('option', labels[id]);
-    option.value = id;
-    return option;
-  });
-  const select = node('select');
-  select.setAttribute('aria-label', '模拟网盘');
-  select.append(...all);
-  select.value = provider;
-  select.addEventListener('change', () => {
-    history.pushState(null, '', '/ui/' + select.value + '/' + current + location.search);
-    void mount();
-  });
-  const links = [['home', '首页'], ['share', '分享页']].map(([route, label]) => {
-    const link = node('a', label);
+  currentView = current;
+  if (!navSelect) {
+    navSelect = node('select');
+    navSelect.setAttribute('aria-label', '模拟网盘');
+    for (const id of Object.keys(labels)) {
+      const option = node('option', labels[id]);
+      option.value = id;
+      navSelect.append(option);
+    }
+    navSelect.addEventListener('change', () => {
+      history.pushState(null, '', '/ui/' + navSelect.value + '/' + currentView + location.search);
+      void mount();
+    });
+    const links = [['home', '首页'], ['share', '分享页']].map(([route, label]) => {
+      const link = node('a', label);
+      link.dataset.fixtureRoute = route;
+      navLinks.set(route, link);
+      return link;
+    });
+    nav.replaceChildren(navSelect, ...links);
+  }
+  if (navSelect.value !== provider) navSelect.value = provider;
+  for (const [route, link] of navLinks) {
     const path = native ? (route === 'home' ? '/drive' : '/s/' + shareId) : '/ui/' + provider + '/' + route;
     link.href = path + location.search;
-    link.dataset.fixtureRoute = route;
     if (route === current) link.setAttribute('aria-current', 'page');
-    return link;
-  });
-  nav.replaceChildren(select, ...links);
+    else link.removeAttribute('aria-current');
+  }
 }
 
-function createList(files, provider, share, shareId, projectionOnly) {
+function createList(files, provider, share, shareId, projectionOnly, onSelectionChange) {
   const container = node('section', '', [
     'file-list', 'fixture-files', 'main_file_list', 'c-file-list', 'ant-table-wrapper', 'swangpan-file-list__root',
   ].join(' '));
@@ -183,6 +217,7 @@ function createList(files, provider, share, shareId, projectionOnly) {
     for (const [index, row] of rows.entries()) {
       row.__vue__ = { info: records[index], selected: [...checked] };
     }
+    onSelectionChange(checked.size);
   }
 
   for (const file of files) {
@@ -200,10 +235,10 @@ function createList(files, provider, share, shareId, projectionOnly) {
     select.addEventListener('change', () => {
       if (select.checked) checked.add(file.id);
       else checked.delete(file.id);
-      if (!projectionOnly) row.dataset.selected = String(select.checked);
+      row.dataset.selected = String(select.checked);
       publishSelection();
     });
-    row.append(select, node('span', file.name));
+    row.append(select, entryIcon(Boolean(file.folder)), node('span', file.name, 'fixture-name'));
     if (file.size !== null) {
       const size = Number(file.size);
       const sizeLabel = size >= 1024 * 1024 ? (size / (1024 * 1024)).toFixed(1) + ' MiB' :
@@ -223,6 +258,21 @@ function createList(files, provider, share, shareId, projectionOnly) {
   return container;
 }
 
+function stateBox(text, tone = '', retry) {
+  const box = node('div', '', 'drive-state');
+  if (tone) box.dataset.tone = tone;
+  const message = node('p', text);
+  message.setAttribute('role', 'status');
+  box.append(message);
+  if (retry) {
+    const action = node('button', '重试');
+    action.type = 'button';
+    action.addEventListener('click', retry);
+    box.append(action);
+  }
+  return box;
+}
+
 async function mount() {
   const mountId = ++revision;
   const nativeShare = /^\/s\/([^/]+)/.exec(location.pathname)?.[1];
@@ -240,7 +290,7 @@ async function mount() {
     localStorage.setItem(key, value);
   }
   populateNav(provider, view, native, shareId);
-  root.replaceChildren(node('p', '正在加载文件…'));
+  root.replaceChildren(stateBox('正在加载文件…'));
   const pause = Number(root.dataset.delay);
   await new Promise((resolve) => setTimeout(resolve, pause));
   try {
@@ -248,14 +298,47 @@ async function mount() {
     if (!response.ok) throw new Error('Fixture unavailable');
     const { files } = await response.json();
     if (mountId !== revision) return;
+    const headerRow = node('div', '', 'drive-heading');
     const heading = node('h1', labels[provider] + (share ? ' · 分享文件' : ' · 我的文件'));
+    const selectionBadge = node('span', '', 'selection-badge');
+    selectionBadge.hidden = true;
+    selectionBadge.setAttribute('role', 'status');
+    headerRow.append(heading, selectionBadge);
+
     const driveKind = /^\/drive\/(?:file\/)?(backup|resource)(?:\/|$)/.exec(location.pathname)?.[1];
     if (driveKind) for (const file of files) file.meta.driveId = 'classroom-' + driveKind;
-    const list = createList(files, provider, share, shareId, projectionOnly);
-    root.replaceChildren(heading, createToolbar(provider, share), list);
+    const toolbar = createToolbar(provider, share);
+    if (!files.length) {
+      root.replaceChildren(headerRow, toolbar, stateBox('当前目录暂无文件。'));
+      return;
+    }
+    const list = createList(files, provider, share, shareId, projectionOnly, (count) => {
+      selectionBadge.hidden = count === 0;
+      selectionBadge.textContent = count ? `已选 ${count} 项` : '';
+    });
+    root.replaceChildren(headerRow, toolbar, list);
   } catch {
-    if (mountId === revision) root.replaceChildren(node('p', '无法加载模拟文件。'));
+    if (mountId === revision) root.replaceChildren(stateBox('无法加载模拟文件。', 'error', () => void mount()));
   }
+}
+
+function applyTheme(dark, persist = false) {
+  document.documentElement.classList.toggle('dark', dark);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  darkMode.setAttribute('aria-pressed', String(dark));
+  if (persist) {
+    try {
+      localStorage.setItem(themeStorageKey, dark ? 'dark' : 'light');
+    } catch {
+      // Ignore storage errors in restricted contexts.
+    }
+  }
+}
+
+try {
+  if (localStorage.getItem(themeStorageKey) === 'dark') applyTheme(true);
+} catch {
+  // Ignore storage errors in restricted contexts.
 }
 
 nav.addEventListener('click', (event) => {
@@ -266,9 +349,7 @@ nav.addEventListener('click', (event) => {
   void mount();
 });
 darkMode.addEventListener('click', () => {
-  const dark = document.documentElement.classList.toggle('dark');
-  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-  darkMode.setAttribute('aria-pressed', String(dark));
+  applyTheme(!document.documentElement.classList.contains('dark'), true);
 });
 window.addEventListener('popstate', () => void mount());
 void mount();

@@ -63,6 +63,7 @@ export function engineInstallGuide(doc: Document, probe: () => Promise<ReplyData
   const commands = doc.createElement('div');
   commands.className = 'engine-commands';
   const copyState = doc.createElement('span');
+  copyState.className = 'engine-copy-state';
   copyState.setAttribute('role', 'status');
 
   for (const [label, command] of installCommands(extensionId, platform)) {
@@ -79,20 +80,32 @@ export function engineInstallGuide(doc: Document, probe: () => Promise<ReplyData
     copy.onclick = async () => {
       try {
         await doc.defaultView!.navigator.clipboard.writeText(command);
+        copyState.dataset.tone = 'success';
         copyState.textContent = '已复制命令。';
       } catch {
-        copyState.textContent = '无法访问剪贴板，请手动复制命令。';
+        const selection = doc.getSelection?.();
+        if (selection && doc.createRange) {
+          const range = doc.createRange();
+          range.selectNodeContents(code);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+        copyState.dataset.tone = 'error';
+        copyState.textContent = '无法访问剪贴板，已选中上方命令，请手动复制。';
       }
     };
     row.append(name, code, copy);
     commands.append(row);
   }
 
+  const actions = doc.createElement('div');
+  actions.className = 'engine-actions';
   const recheck = doc.createElement('button');
   recheck.type = 'button';
   recheck.textContent = '重新检测连接';
   recheck.onclick = () => void check();
-  panel.append(summary, instructions, idInfo, commands, recheck, copyState);
+  actions.append(recheck, copyState);
+  panel.append(summary, instructions, idInfo, commands, actions);
 
   function showStatus(connected: boolean, detail?: string) {
     status.textContent = connected ? '下载引擎已连接' : '下载引擎未连接' + (detail ? ' · ' + detail : '');
@@ -103,7 +116,7 @@ export function engineInstallGuide(doc: Document, probe: () => Promise<ReplyData
     if (recheck.disabled) return;
     recheck.disabled = true;
     status.textContent = '正在检测下载引擎…';
-    delete status.dataset.tone;
+    status.dataset.tone = 'loading';
     try {
       const result = await probe();
       showStatus(result.ok && result.engine?.connected === true, result.ok ? result.engine?.error : result.error);

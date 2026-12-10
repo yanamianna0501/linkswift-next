@@ -11,6 +11,7 @@ export function observeRoutes(
   let stopMount: (() => void) | undefined;
   let unmount: (() => void) | undefined;
   let mountedAt: Element | undefined;
+  let mountedHost: Element | null = null;
   const CheckObserver = view.document.defaultView?.MutationObserver ?? MutationObserver;
   const observer = new CheckObserver(check);
 
@@ -19,19 +20,27 @@ export function observeRoutes(
     unmount?.();
     stopMount = unmount = undefined;
     mountedAt = undefined;
+    mountedHost = null;
+  }
+
+  function isMountedConnected() {
+    if (!mountedAt) return true;
+    if (!mountedAt.isConnected) return false;
+    return mountedHost ? mountedHost.isConnected : true;
   }
 
   function check() {
-    if (view.location.href === href && (!mountedAt || mountedAt.isConnected)) return;
+    if (view.location.href === href && isMountedConnected()) return;
     disposeRoute();
     href = view.location.href;
     const route = detectRoute(href, profile);
     if (!route) return;
     stopMount = watchPersistent(view.document, route.mount, (anchor) => {
-      if (mountedAt?.isConnected) return;
+      if (mountedAt?.isConnected && (!mountedHost || mountedHost.isConnected)) return;
       unmount?.();
       mountedAt = anchor;
       unmount = mount(anchor, route);
+      mountedHost = anchor.querySelector('linkswift-toolbar');
     }, { attributes: true });
   }
 

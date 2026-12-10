@@ -45,6 +45,26 @@ const element = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string): 
   return node;
 };
 
+const svgNamespace = 'http://www.w3.org/2000/svg';
+function svgIcon(paths: string[], size = 14) {
+  const svg = document.createElementNS(svgNamespace, 'svg');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.85');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of paths) {
+    const path = document.createElementNS(svgNamespace, 'path');
+    path.setAttribute('d', d);
+    svg.append(path);
+  }
+  return svg;
+}
+
 const send = (message: UIMessage): Promise<ReplyData> => chrome.runtime.sendMessage(message);
 const action = (label: string, run: () => void) => {
   const node = element('button', label);
@@ -53,9 +73,43 @@ const action = (label: string, run: () => void) => {
   return node;
 };
 
+const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+function formatBytes(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let unit = 0;
+  let scaled = value;
+  while (scaled >= 1024 && unit < units.length - 1) {
+    scaled /= 1024;
+    unit++;
+  }
+  return `${unit === 0 ? Math.round(scaled) : numberFormat.format(scaled)} ${units[unit]}`;
+}
+function formatSpeed(bytesPerSecond: number): string {
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return '0 KiB/s';
+  const kib = bytesPerSecond / 1024;
+  return kib >= 1024 ? `${numberFormat.format(kib / 1024)} MiB/s` : `${numberFormat.format(kib)} KiB/s`;
+}
+function formatEta(etaSeconds: number): string {
+  const total = Math.max(1, Math.ceil(etaSeconds));
+  if (total < 60) return `剩余 ${total} 秒`;
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  if (minutes < 60) return seconds ? `剩余 ${minutes} 分 ${seconds} 秒` : `剩余 ${minutes} 分`;
+  const hours = Math.floor(minutes / 60);
+  const remMinutes = minutes % 60;
+  return remMinutes ? `剩余 ${hours} 小时 ${remMinutes} 分` : `剩余 ${hours} 小时`;
+}
+
 const status = element('p');
 status.className = 'banner';
 status.setAttribute('role', 'status');
+let pollError = '';
+let actionError = '';
+function syncBanner() {
+  status.textContent = actionError || pollError;
+}
+
 const header = element('header');
 const brand = element('div');
 brand.className = 'brand';
@@ -70,8 +124,12 @@ if (document.body.classList.contains('popup')) {
   let windowId: number | undefined;
   const open = action('打开侧边栏', () => {
     if (windowId === undefined) return;
-    void chrome.sidePanel.open({ windowId }).catch(() => { status.textContent = '无法打开侧边栏。'; });
+    void chrome.sidePanel.open({ windowId }).catch(() => {
+      actionError = '无法打开侧边栏。';
+      syncBanner();
+    });
   });
+  open.prepend(svgIcon(['M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z', 'M14 3v18']));
   open.disabled = true;
   void chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
     windowId = tab?.windowId;
@@ -137,24 +195,41 @@ activateTab(new URLSearchParams(location.search).get('tab') === 'settings' || lo
 
 const jobList = element('div');
 jobList.className = 'jobs';
-queue.append(jobList);
+
+const skeleton = element('div');
+skeleton.className = 'queue-skeleton';
+skeleton.setAttribute('aria-hidden', 'true');
+for (let i = 0; i < 2; i++) {
+  const card = element('div');
+  card.className = 'skeleton-card';
+  const titleBar = element('div');
+  titleBar.className = 'skeleton-bar title';
+  const trackBar = element('div');
+  trackBar.className = 'skeleton-bar track';
+  const metaBar = element('div');
+  metaBar.className = 'skeleton-bar meta';
+  card.append(titleBar, trackBar, metaBar);
+  skeleton.append(card);
+}
+
 const empty = element('div');
 empty.className = 'empty';
-const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+empty.hidden = true;
+const svg = document.createElementNS(svgNamespace, 'svg');
 svg.setAttribute('viewBox', '0 0 24 24');
 svg.setAttribute('aria-hidden', 'true');
-const path = document.createElementNS(svg.namespaceURI, 'path');
+const path = document.createElementNS(svgNamespace, 'path');
 path.setAttribute('d', 'M12 3v12m-4-4 4 4 4-4M5 15v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4');
 svg.append(path);
 empty.append(svg, element('h2', '当前队列为空'), element('p', '在网盘页面勾选文件，然后点击 LinkSwift 添加下载。'));
-queue.append(empty);
+queue.append(skeleton, jobList, empty);
 app.append(header, nav, status, queue, settings);
 
 const history = new Map<string, ReturnType<typeof createJob>>();
-const bytes = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 const terminal = new Set<Phase>(['completed', 'failed', 'canceled']);
 const pausable = new Set<Phase>(['queued', 'probing', 'downloading']);
 type Command = 'pause' | 'resume' | 'cancel';
+type ControlKey = Command | 'details';
 
 function createJob(job: PublicJob) {
   const node = element('article');
@@ -173,30 +248,83 @@ function createJob(job: PublicJob) {
   const directory = element('div');
   directory.className = 'job-directory';
   const pending = new Set<Command>();
+  const buttons = new Map<ControlKey, HTMLButtonElement>();
   node.append(heading, directory, progress, metrics, controls);
-  return { node, job, controls, directory, metrics, progress, state, pending };
+  return { node, job, controls, directory, metrics, progress, state, pending, buttons };
 }
 
 function renderControls(item: ReturnType<typeof createJob>) {
-  const { job, controls, pending } = item;
+  const { job, controls, pending, buttons } = item;
   const phase = job.snapshot?.phase;
-  function command(label: string, ongoing: string, name: Command) {
-    const button = action(pending.has(name) ? ongoing : label, () => void control(item, name));
-    button.disabled = pending.size > 0;
-    return button;
+  const focused = document.activeElement instanceof HTMLButtonElement && controls.contains(document.activeElement)
+    ? document.activeElement
+    : null;
+  const focusedKey = focused ? ([...buttons.entries()].find(([, btn]) => btn === focused)?.[0] ?? null) : null;
+
+  const desired: { key: ControlKey; label: string; className?: string; disabled: boolean; run: () => void }[] = [];
+  if (phase && pausable.has(phase)) {
+    desired.push({
+      key: 'pause',
+      label: pending.has('pause') ? '正在暂停…' : '暂停',
+      disabled: pending.size > 0,
+      run: () => void control(item, 'pause'),
+    });
   }
-  controls.replaceChildren();
-  if (phase && pausable.has(phase)) controls.append(command('暂停', '正在暂停…', 'pause'));
-  if (!phase || phase === 'paused' || phase === 'needs_source') controls.append(command('继续', '正在继续…', 'resume'));
+  if (!phase || phase === 'paused' || phase === 'needs_source') {
+    desired.push({
+      key: 'resume',
+      label: pending.has('resume') ? '正在继续…' : '继续',
+      disabled: pending.size > 0,
+      run: () => void control(item, 'resume'),
+    });
+  }
   if (!phase || !terminal.has(phase)) {
-    const cancel = command('取消', '正在取消…', 'cancel');
-    cancel.className = 'danger-button';
-    controls.append(cancel);
+    desired.push({
+      key: 'cancel',
+      label: pending.has('cancel') ? '正在取消…' : '取消',
+      className: 'danger-button',
+      disabled: pending.size > 0,
+      run: () => void control(item, 'cancel'),
+    });
   }
   if (job.snapshot) {
-    const details = action('分片详情', () => void loadChunks(job.id, [0]));
-    details.className = 'details-button';
-    controls.append(details);
+    desired.push({
+      key: 'details',
+      label: '分片详情',
+      className: 'details-button',
+      disabled: false,
+      run: () => void openChunks(job, buttons.get('details') ?? null),
+    });
+  }
+
+  const desiredKeys = new Set(desired.map(({ key }) => key));
+  for (const [key, btn] of buttons) {
+    if (!desiredKeys.has(key)) {
+      btn.remove();
+      buttons.delete(key);
+    }
+  }
+
+  desired.forEach((spec, index) => {
+    let btn = buttons.get(spec.key);
+    if (!btn) {
+      btn = action(spec.label, spec.run);
+      btn.dataset.control = spec.key;
+      buttons.set(spec.key, btn);
+    } else {
+      if (btn.textContent !== spec.label) btn.textContent = spec.label;
+      btn.onclick = spec.run;
+    }
+    btn.className = spec.className ?? '';
+    btn.disabled = spec.disabled;
+    if (controls.children[index] !== btn) controls.insertBefore(btn, controls.children[index] ?? null);
+  });
+
+  if (focused && (!focused.isConnected || focused.disabled)) {
+    const successorKey: ControlKey | null = focusedKey === 'pause' ? 'resume' : focusedKey === 'resume' ? 'pause' : null;
+    const target = (successorKey ? buttons.get(successorKey) : undefined)
+      ?? [...buttons.values()].find((btn) => !btn.disabled);
+    if (target && !target.disabled) target.focus();
   }
 }
 
@@ -207,38 +335,66 @@ async function control(item: ReturnType<typeof createJob>, command: Command) {
   renderControls(item);
   try {
     const result = await send({ type: 'control', jobId: item.job.id, action: command });
-    status.textContent = result.ok ? '' : result.error;
+    actionError = result.ok ? '' : result.error;
+    syncBanner();
   } catch {
-    status.textContent = 'LinkSwift 暂不可用。';
+    actionError = 'LinkSwift 暂不可用。';
+    syncBanner();
   } finally {
     item.pending.clear();
     renderControls(item);
     if (document.activeElement === document.body && button instanceof HTMLButtonElement && !button.isConnected) {
-      item.controls.querySelector('button')?.focus();
+      item.controls.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
     }
   }
 }
 
 const chunkDialog = element('dialog');
 chunkDialog.className = 'chunk-dialog';
+const chunkHeader = element('header');
+chunkHeader.className = 'chunk-header';
+const chunkTitleWrap = element('div');
+chunkTitleWrap.className = 'chunk-title-wrap';
 const chunkTitle = element('h2', '分片详情');
 chunkTitle.id = 'chunk-dialog-title';
+const chunkSubtitle = element('div');
+chunkSubtitle.className = 'chunk-subtitle';
+chunkTitleWrap.append(chunkTitle, chunkSubtitle);
+chunkHeader.append(chunkTitleWrap);
 chunkDialog.setAttribute('aria-labelledby', chunkTitle.id);
+
 const chunkStatus = element('p');
 chunkStatus.className = 'panel-state';
 chunkStatus.setAttribute('role', 'status');
 const chunkList = element('ol');
 const chunkFooter = element('footer');
 chunkFooter.className = 'controls';
+const chunkRetry = action('重试', () => undefined);
+chunkRetry.className = 'chunk-retry';
+chunkRetry.hidden = true;
 const first = action('返回首页', () => undefined);
 const previous = action('上一页', () => undefined);
 const next = action('下一页', () => undefined);
 const close = action('关闭', () => chunkDialog.close());
 close.className = 'accent-button';
-chunkFooter.append(first, previous, next, close);
-chunkDialog.append(chunkTitle, chunkStatus, chunkList, chunkFooter);
+chunkFooter.append(chunkRetry, first, previous, next, close);
+chunkDialog.append(chunkHeader, chunkStatus, chunkList, chunkFooter);
 document.body.append(chunkDialog);
 let chunkRequest = 0;
+let chunkOpener: HTMLButtonElement | null = null;
+
+chunkDialog.addEventListener('close', () => {
+  if (chunkOpener?.isConnected) chunkOpener.focus();
+  chunkOpener = null;
+});
+
+function openChunks(job: PublicJob, opener: HTMLButtonElement | null) {
+  chunkOpener = opener;
+  const counts = job.snapshot?.chunkCounts;
+  const summary = counts ? ` · ${counts.committed} 已完成 / ${counts.inFlight} 传输中 / ${counts.pending} 等待` : '';
+  chunkSubtitle.textContent = `${job.name}${summary}`;
+  void loadChunks(job.id, [0]);
+}
 
 async function loadChunks(jobId: string, pages: number[]) {
   const request = ++chunkRequest;
@@ -246,6 +402,7 @@ async function loadChunks(jobId: string, pages: number[]) {
   chunkList.replaceChildren();
   chunkStatus.textContent = '正在加载分片…';
   chunkStatus.dataset.tone = '';
+  chunkRetry.hidden = true;
   chunkList.setAttribute('aria-busy', 'true');
   first.disabled = previous.disabled = next.disabled = true;
   if (!chunkDialog.open) {
@@ -263,6 +420,8 @@ async function loadChunks(jobId: string, pages: number[]) {
   const chunks = result.ok ? result.chunks ?? [] : [];
   chunkStatus.textContent = !result.ok ? result.error : chunks.length ? '' : '暂无分片信息';
   chunkStatus.dataset.tone = result.ok ? '' : 'error';
+  chunkRetry.hidden = result.ok;
+  chunkRetry.onclick = () => void loadChunks(jobId, pages);
   chunkList.replaceChildren(...chunks.map(showChunk));
 
   first.disabled = previous.disabled = pages.length === 1;
@@ -276,19 +435,22 @@ async function loadChunks(jobId: string, pages: number[]) {
 }
 
 function showChunk(chunk: Chunk) {
-  const node = element('li', `#${chunk.index} · ${chunk.start}–${chunk.end} · `);
+  const node = element('li');
+  const index = element('span', `#${chunk.index}`);
+  index.className = 'chunk-index';
+  const range = element('span', `${chunk.start}–${chunk.end}`);
+  range.className = 'chunk-range';
   const state = element('span', chunkStates[chunk.state]);
   state.className = 'pill';
   state.dataset.phase = { pending: 'queued', in_flight: 'downloading', committed: 'completed' }[chunk.state];
-  node.append(state, ` · 已重试 ${chunk.attempts} 次`);
+  const retries = element('span', `已重试 ${chunk.attempts} 次`);
+  retries.className = 'chunk-retries';
+  node.append(index, ' · ', range, ' · ', state, ' · ', retries);
   return node;
 }
 
-function run(work: () => Promise<void>) {
-  void work().catch(() => { status.textContent = 'LinkSwift 暂不可用。'; });
-}
-
 function showJobs(jobs: PublicJob[]) {
+  skeleton.hidden = true;
   const ids = new Set(jobs.map(({ id }) => id));
   for (const [key, item] of history) {
     if (ids.has(key)) continue;
@@ -316,31 +478,40 @@ function showJobs(jobs: PublicJob[]) {
       item.progress.value = fraction;
     }
 
+    const effectivePhase = phase ?? 'queued';
+    item.node.dataset.phase = effectivePhase;
+    item.progress.dataset.phase = effectivePhase;
     item.state.textContent = phase ? phases[phase] : '等待引擎';
-    item.state.dataset.phase = phase ?? 'queued';
+    item.state.dataset.phase = effectivePhase;
     const saveDir = job.saveDir ?? snapshot?.saveDir;
     const relativePath = job.relativePath ?? snapshot?.relativePath;
     const directory = [saveDir && '保存目录 ' + saveDir, relativePath && '相对目录 ' + relativePath]
       .filter(Boolean).join(' · ');
-    if (item.directory.textContent !== directory) item.directory.textContent = directory;
+    if (item.directory.textContent !== directory) {
+      item.directory.textContent = directory;
+      item.directory.title = directory;
+    }
     item.directory.hidden = !directory;
+
     const counts = snapshot?.chunkCounts;
-    const metrics = [
-      phase ? phases[phase] : '',
-      job.problem ? problems[job.problem] : phase ? '' : problems.engine,
-      snapshot?.error ? engineErrors[snapshot.error] : '',
-      snapshot ? `${bytes.format(current)}${total === null ? '' : ' / ' + bytes.format(total)} B` : '',
-      fraction === null ? '' : `${bytes.format(fraction * 100)}%`,
-      counts ? `${counts.committed} 块已落盘` : '',
-      counts ? `${counts.inFlight} 块传输中` : '',
-      counts ? `${counts.pending} 块等待` : '',
-      snapshot ? `${bytes.format(snapshot.bytesPerSecond / 1024)} KiB/s` : '',
-      snapshot?.etaSeconds != null ? `剩余 ${Math.ceil(snapshot.etaSeconds)} 秒` : '',
-    ].filter(Boolean);
-    if (item.metrics.textContent !== metrics.join(' · ')) {
-      item.metrics.replaceChildren(...metrics.flatMap((text, position) => [
-        ...(position ? [' · '] : []), element('span', text),
-      ]));
+    const metricItems: { text: string; className?: string }[] = [
+      phase ? { text: phases[phase], className: 'metric-phase' } : null,
+      job.problem ? { text: problems[job.problem], className: 'metric-error' } : phase ? null : { text: problems.engine },
+      snapshot?.error ? { text: engineErrors[snapshot.error], className: 'metric-error' } : null,
+      snapshot ? { text: `${formatBytes(current)}${total === null ? '' : ' / ' + formatBytes(total)}` } : null,
+      fraction === null ? null : { text: `${numberFormat.format(fraction * 100)}%`, className: 'metric-percent' },
+      snapshot && phase === 'downloading' ? { text: formatSpeed(snapshot.bytesPerSecond) } : null,
+      snapshot?.etaSeconds != null && phase === 'downloading' ? { text: formatEta(snapshot.etaSeconds) } : null,
+      counts ? { text: `${counts.committed} 已落盘 / ${counts.inFlight} 传输中 / ${counts.pending} 等待` } : null,
+    ].filter((entry): entry is { text: string; className?: string } => entry !== null);
+
+    const renderedText = metricItems.map(({ text }) => text).join(' · ');
+    if (item.metrics.textContent !== renderedText) {
+      item.metrics.replaceChildren(...metricItems.flatMap((entry, position) => {
+        const span = element('span', entry.text);
+        if (entry.className) span.className = entry.className;
+        return [...(position ? [' · '] : []), span];
+      }));
     }
 
     const changed = !old || old.job.snapshot?.phase !== phase;
@@ -364,14 +535,30 @@ let polling = false;
 function poll() {
   if (polling || document.hidden) return;
   polling = true;
-  run(async () => {
+  void (async () => {
     try {
       const result = await send({ type: 'queue' });
-      if (result.ok) showJobs(result.jobs ?? []);
+      if (result.ok) {
+        if (pollError) {
+          pollError = '';
+          syncBanner();
+        }
+        showJobs(result.jobs ?? []);
+      } else {
+        skeleton.hidden = true;
+        empty.hidden = history.size > 0;
+        pollError = result.error || '无法读取下载队列。';
+        syncBanner();
+      }
+    } catch {
+      skeleton.hidden = true;
+      empty.hidden = history.size > 0;
+      pollError = 'LinkSwift 暂不可用。';
+      syncBanner();
     } finally {
       polling = false;
     }
-  });
+  })();
 }
 poll();
 const timer = window.setInterval(poll, 250);

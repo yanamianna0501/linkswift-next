@@ -25,7 +25,8 @@ function friendlyError(error: unknown, fallback: string) {
 const stylesheet = `
   :host {
     color-scheme: light dark;
-    font: 13px/1.45 system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    font: 13px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-variant-numeric: tabular-nums;
     display: inline-flex;
     align-items: center;
     align-self: center;
@@ -33,63 +34,88 @@ const stylesheet = `
     flex: 0 0 auto;
     width: auto;
     height: auto;
+    -webkit-font-smoothing: antialiased;
   }
-  :host(:not(:last-child)) .root.prepend { margin-right: 8px; }
-  :host(:not(:first-child)) .root.append { margin-left: 8px; }
+  :host(:not(:last-child)) .root.prepend { margin-inline-end: 8px; }
+  :host(:not(:first-child)) .root.append { margin-inline-start: 8px; }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   .root {
-    --background: #f5f6f8;
+    --background: #f3f5f9;
     --surface: #ffffff;
-    --subtle: #ebedf0;
-    --text: #1c1e21;
-    --muted: #5f6368;
-    --border: rgba(15, 23, 42, .07);
-    --divider: rgba(15, 23, 42, .055);
-    --accent: #3b6294;
-    --accent-hover: #2f5280;
+    --input-bg: #f8fafc;
+    --subtle: #e9edf4;
+    --subtle-hover: #dfe5ef;
+    --text: #161b26;
+    --muted: #525d70;
+    --border: rgba(15, 23, 42, .09);
+    --control-border: rgba(15, 23, 42, .18);
+    --control-border-hover: rgba(15, 23, 42, .30);
+    --divider: rgba(15, 23, 42, .07);
+    --accent: #355d90;
+    --accent-hover: #284b78;
     --accent-ink: #ffffff;
+    --accent-ring: rgba(53, 93, 144, .22);
     --tint: #e6eef8;
     --tint-text: #234775;
     --tint-border: #c3d4ea;
     --tint-hover: #dce7f5;
-    --success: #247a4d;
-    --danger: #c43e37;
-    --control-shadow: 0 1px 3px rgba(15, 23, 42, .055);
-    --dialog-shadow: 0 12px 36px rgba(15, 23, 42, .18), 0 2px 8px rgba(15, 23, 42, .07);
+    --success: #1b6b42;
+    --success-bg: #e6f5ed;
+    --success-border: #b6e0ca;
+    --danger: #b52b27;
+    --danger-bg: #fdecec;
+    --danger-border: #f2bcbc;
+    --control-shadow: 0 1px 2px rgba(15, 23, 42, .05);
+    --dialog-shadow: 0 18px 44px rgba(15, 23, 42, .22), 0 3px 10px rgba(15, 23, 42, .08);
     color: var(--text);
   }
   button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
     font: inherit;
     font-weight: 550;
     cursor: pointer;
-    border: 1px solid var(--border);
-    border-radius: 10px;
+    border: 1px solid var(--control-border);
+    border-radius: 9px;
     padding: 4px 10px;
-    min-height: 29px;
+    min-height: 30px;
     background: var(--surface);
     color: var(--text);
     box-shadow: var(--control-shadow);
-    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 80ms ease;
   }
-  button:hover:not(:disabled) { background: var(--subtle); }
+  button:hover:not(:disabled) {
+    background: var(--subtle);
+    border-color: var(--control-border-hover);
+  }
+  button:active:not(:disabled) {
+    background: var(--subtle-hover);
+    transform: translateY(.5px);
+  }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  button:disabled { opacity: .55; cursor: default; }
+  button:disabled { opacity: .52; cursor: default; box-shadow: none; }
   .primary {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 6px;
     height: 32px;
-    padding: 0 11px;
+    padding: 0 12px;
     line-height: 1;
     white-space: nowrap;
     background: var(--tint);
     color: var(--tint-text);
     border-color: var(--tint-border);
   }
-  .primary:hover:not(:disabled) { background: var(--tint-hover); }
+  .primary:hover:not(:disabled) {
+    background: var(--tint-hover);
+    border-color: var(--tint-border);
+  }
   .primary svg { display: block; flex: none; }
+
   dialog {
     width: min(580px, calc(100vw - 32px));
     max-height: min(86dvh, 680px);
@@ -101,39 +127,166 @@ const stylesheet = `
     color: var(--text);
     font: inherit;
   }
-  dialog[open] { display: flex; flex-direction: column; gap: 10px; }
-  dialog > :not(ul) { flex-shrink: 0; }
-  dialog::backdrop { background: rgba(15, 23, 42, .35); }
-  h2 { font-size: 16px; font-weight: 650; margin: 0; }
-  header, .actions, .batch-bar, .mode { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  header, .batch-bar { justify-content: space-between; }
-  .mode { color: var(--muted); }
-  .settings-link { color: var(--tint-text); background: transparent; box-shadow: none; border-color: transparent; }
-  [data-action="download-all"] { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
-  [data-action="download-all"]:hover:not(:disabled) { background: var(--accent-hover); }
-  input[type="checkbox"] { accent-color: var(--accent); }
-  .batch-bar label { display: flex; align-items: center; gap: 6px; }
-  ul { overflow: auto; min-height: 0; list-style: none; margin: 0; padding: 0; }
-  li {
-    display: grid;
-    grid-template-columns: 18px minmax(0, 1fr) auto;
-    align-items: start;
-    gap: 4px 8px;
-    padding: 8px 4px;
-    border-bottom: 1px solid var(--divider);
-    overflow-wrap: anywhere;
+  dialog[open] {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    animation: dialog-in 150ms cubic-bezier(.16, 1, .3, 1);
   }
-  li > input { margin: 3px 0 0; }
-  .file-label { grid-column: 2; font-weight: 600; }
-  .file-label small, .row-result { display: block; color: var(--muted); font-weight: 400; font-size: 12px; }
-  li > .actions, .row-result { grid-column: 2 / -1; }
-  .row-result:empty { display: none; }
-  .feedback {
-    padding: 9px 12px;
+  dialog > :not(ul) { flex-shrink: 0; }
+  dialog::backdrop {
+    background: rgba(15, 23, 42, .42);
+    backdrop-filter: blur(4px);
+  }
+  h2 { font-size: 15.5px; font-weight: 650; letter-spacing: -.018em; margin: 0; }
+  header, .actions, .batch-bar, .mode {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  header {
+    justify-content: space-between;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--divider);
+  }
+  header button {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    color: var(--muted);
+    min-height: 28px;
+    padding: 3px 9px;
+  }
+  header button:hover:not(:disabled) {
+    background: var(--subtle);
+    color: var(--text);
+    border-color: transparent;
+  }
+  .mode {
+    justify-content: space-between;
+    padding: 7px 11px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 550;
+  }
+  .settings-link {
+    min-height: 26px;
+    padding: 2px 8px;
+    border-radius: 7px;
+    color: var(--tint-text);
+    background: var(--tint);
+    box-shadow: none;
+    border-color: var(--tint-border);
+    font-size: 12px;
+  }
+  .settings-link:hover:not(:disabled) {
+    background: var(--tint-hover);
+    border-color: var(--tint-border);
+  }
+  .batch-bar {
+    justify-content: space-between;
+    padding-top: 10px;
+    border-top: 1px solid var(--divider);
+  }
+  .batch-bar label {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 600;
+    cursor: pointer;
+    user-select: none;
+  }
+  .batch-count {
+    margin-inline-end: auto;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--subtle);
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  [data-action="download-all"] {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: transparent;
+    padding: 5px 14px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .14), inset 0 1px 0 rgba(255, 255, 255, .14);
+  }
+  [data-action="download-all"]:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: transparent;
+  }
+  input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  input[type="checkbox"]:disabled { cursor: default; }
+
+  ul {
+    overflow: auto;
+    min-height: 0;
+    scrollbar-gutter: stable;
+    scrollbar-width: thin;
+    scrollbar-color: var(--control-border) transparent;
+    list-style: none;
+    margin: 0;
+    padding: 0;
     border: 1px solid var(--border);
     border-radius: 12px;
     background: var(--surface);
+  }
+  li {
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 4px 8px;
+    padding: 10px 12px;
     overflow-wrap: anywhere;
+    transition: background-color 120ms ease;
+  }
+  li + li {
+    border-top: 1px solid var(--divider);
+  }
+  li:hover { background: var(--input-bg); }
+  li[data-checked="true"] { background: color-mix(in srgb, var(--tint) 45%, var(--surface)); }
+  li[data-checked="true"]:hover { background: color-mix(in srgb, var(--tint) 68%, var(--surface)); }
+  li[data-done="true"] { opacity: .72; }
+  li[data-failed="true"] { background: var(--danger-bg); }
+  li > input { margin: 2px 0 0; }
+  .file-label { grid-column: 2; font-weight: 600; color: var(--text); }
+  .file-label small, .row-result {
+    display: block;
+    color: var(--muted);
+    font-weight: 450;
+    font-size: 12px;
+    margin-top: 2px;
+  }
+  li > .actions, .row-result { grid-column: 2 / -1; }
+  li > .actions { margin-top: 4px; }
+  li > .actions button { min-height: 26px; padding: 2px 9px; font-size: 12px; }
+  .row-result:empty { display: none; }
+
+  .feedback {
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-inline-start: 3px solid var(--accent);
+    border-radius: 12px;
+    background: var(--surface);
+    overflow-wrap: anywhere;
+  }
+  .feedback[data-tone="success"] {
+    border-color: var(--success-border);
+    border-inline-start-color: var(--success);
+  }
+  .feedback[data-tone="error"] {
+    border-color: var(--danger-border);
+    border-inline-start-color: var(--danger);
   }
   .root > .feedback {
     position: fixed;
@@ -142,12 +295,56 @@ const stylesheet = `
     inline-size: max-content;
     max-inline-size: min(440px, calc(100vw - 32px));
     box-shadow: var(--dialog-shadow);
+    animation: toast-in 160ms cubic-bezier(.16, 1, .3, 1);
   }
-  .feedback-line { display: flex; align-items: baseline; gap: 8px; justify-content: space-between; }
-  .feedback .actions:not(:empty) { margin-block-start: 6px; }
-  .feedback textarea { display: block; width: 100%; margin-block-start: 6px; font: inherit; }
-  .feedback [aria-label="关闭提示"] { border: 0; background: transparent; box-shadow: none; min-height: 0; padding: 0 3px; }
-  .status { margin: 0; }
+  .feedback-line {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    justify-content: space-between;
+  }
+  .feedback .actions:not(:empty) { margin-block-start: 8px; }
+  .feedback .actions button { min-height: 28px; padding: 3px 10px; font-size: 12px; }
+  .feedback .actions button:first-child {
+    background: var(--tint);
+    color: var(--tint-text);
+    border-color: var(--tint-border);
+  }
+  .feedback .actions button:first-child:hover:not(:disabled) {
+    background: var(--tint-hover);
+  }
+  .feedback textarea {
+    display: block;
+    width: 100%;
+    max-height: 96px;
+    margin-block-start: 8px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    border: 1px solid var(--control-border);
+    background: var(--input-bg);
+    color: var(--text);
+    font: 11.5px/1.4 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    resize: vertical;
+  }
+  .feedback [aria-label="关闭提示"] {
+    flex: none;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--muted);
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0;
+    margin: -3px -4px -3px 0;
+    border-radius: 7px;
+    font-size: 16px;
+    line-height: 1;
+  }
+  .feedback [aria-label="关闭提示"]:hover:not(:disabled) {
+    background: var(--subtle);
+    color: var(--text);
+  }
+  .status { margin: 0; font-weight: 550; line-height: 1.45; }
   [data-tone="success"] { color: var(--success); }
   [data-tone="error"] { color: var(--danger); }
   .status[data-loading]::before {
@@ -155,33 +352,51 @@ const stylesheet = `
     display: inline-block;
     width: 11px;
     height: 11px;
-    margin-inline-end: 6px;
+    margin-inline-end: 7px;
+    vertical-align: -1px;
     border: 2px solid var(--tint-border);
     border-top-color: var(--accent);
     border-radius: 50%;
     animation: spin .7s linear infinite;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes toast-in {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes dialog-in {
+    from { opacity: 0; transform: scale(.98); }
+    to { opacity: 1; transform: scale(1); }
+  }
   @media (prefers-color-scheme: dark) {
     .root {
-      --background: #1c1d21;
-      --surface: #26282e;
-      --subtle: #31343d;
-      --text: #e8eaed;
-      --muted: #9aa0a6;
-      --border: rgba(255, 255, 255, .08);
-      --divider: rgba(255, 255, 255, .065);
+      --background: #17191e;
+      --surface: #21242b;
+      --input-bg: #1a1d23;
+      --subtle: #2c313c;
+      --subtle-hover: #353b48;
+      --text: #eef1f6;
+      --muted: #9aa3b2;
+      --border: rgba(255, 255, 255, .09);
+      --control-border: rgba(255, 255, 255, .17);
+      --control-border-hover: rgba(255, 255, 255, .28);
+      --divider: rgba(255, 255, 255, .07);
       --accent: #7da7d9;
-      --accent-hover: #94b9e5;
-      --accent-ink: #1c1d21;
+      --accent-hover: #96bbe6;
+      --accent-ink: #121720;
+      --accent-ring: rgba(125, 167, 217, .28);
       --tint: #2b3d54;
       --tint-text: #d5e5f8;
       --tint-border: #445f82;
       --tint-hover: #364d68;
-      --success: #6bc493;
-      --danger: #ea7f78;
-      --control-shadow: 0 1px 3px rgba(0, 0, 0, .16);
-      --dialog-shadow: 0 12px 36px rgba(0, 0, 0, .42), 0 2px 8px rgba(0, 0, 0, .24);
+      --success: #75d19e;
+      --success-bg: rgba(117, 209, 158, .14);
+      --success-border: rgba(117, 209, 158, .28);
+      --danger: #f38c84;
+      --danger-bg: rgba(243, 140, 132, .15);
+      --danger-border: rgba(243, 140, 132, .30);
+      --control-shadow: 0 1px 2px rgba(0, 0, 0, .22);
+      --dialog-shadow: 0 18px 44px rgba(0, 0, 0, .52), 0 4px 12px rgba(0, 0, 0, .32);
     }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -246,6 +461,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   bolt.setAttribute('fill', 'currentColor');
   icon.append(path, bolt);
   trigger.prepend(icon);
+
   const feedback = doc.createElement('div');
   feedback.className = 'feedback';
   feedback.hidden = true;
@@ -254,7 +470,11 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   status.setAttribute('role', 'status');
   const feedbackLine = doc.createElement('div');
   feedbackLine.className = 'feedback-line';
-  const dismiss = button('×', hideFeedback);
+  const dismiss = button('×', () => {
+    const inside = shadow.activeElement && feedback.contains(shadow.activeElement);
+    hideFeedback();
+    if (inside && !dialog.open) trigger.focus();
+  });
   dismiss.setAttribute('aria-label', '关闭提示');
   feedbackLine.append(status, dismiss);
   const feedbackActions = doc.createElement('div');
@@ -262,6 +482,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   const manualCopy = doc.createElement('textarea');
   manualCopy.readOnly = true;
   manualCopy.hidden = true;
+  manualCopy.rows = 3;
   manualCopy.setAttribute('aria-label', '下载链接');
   feedback.append(feedbackLine, feedbackActions, manualCopy);
 
@@ -289,17 +510,23 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     hideFeedback();
     renderBatch();
   };
+  const batchCount = doc.createElement('span');
+  batchCount.className = 'batch-count';
   const list = doc.createElement('ul');
   const batchBar = doc.createElement('div');
   batchBar.className = 'batch-bar';
   const download = button('批量下载', () => run(() => execute(selected(), true)));
   download.dataset.action = 'download-all';
-  batchBar.append(allLabel, download);
+  batchBar.append(allLabel, batchCount, download);
   dialog.append(title, mode, prerequisites, list, batchBar);
+
+  let dialogSession = 0;
   dialog.addEventListener('close', () => {
     if (!dialog.open) {
+      dialogSession++;
       hideFeedback();
       root.append(feedback);
+      trigger.focus();
     }
   });
   root.append(trigger, feedback, dialog);
@@ -310,7 +537,34 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   let batchRows: Row[] = [];
   let plan: DownloadPlan = { mode: 'auto', target: 'engine' };
   let running = false;
-  let feedbackTimer: ReturnType<typeof setTimeout>;
+  let feedbackTimer: ReturnType<typeof setTimeout> | undefined;
+  let feedbackAutoDismiss = false;
+  let feedbackPaused = false;
+  const rowNodes = new Map<string, HTMLLIElement>();
+
+  function scheduleAutoDismiss() {
+    clearTimeout(feedbackTimer);
+    if (!feedbackAutoDismiss || feedbackPaused || dialog.open || feedback.hidden) return;
+    feedbackTimer = setTimeout(hideFeedback, 5500);
+  }
+  feedback.addEventListener('mouseenter', () => {
+    feedbackPaused = true;
+    clearTimeout(feedbackTimer);
+  });
+  feedback.addEventListener('mouseleave', () => {
+    feedbackPaused = false;
+    scheduleAutoDismiss();
+  });
+  feedback.addEventListener('focusin', () => {
+    feedbackPaused = true;
+    clearTimeout(feedbackTimer);
+  });
+  feedback.addEventListener('focusout', (event) => {
+    if (!feedback.contains(event.relatedTarget as Node | null)) {
+      feedbackPaused = false;
+      scheduleAutoDismiss();
+    }
+  });
 
   const openSettingsAction: Action = { label: '打开设置', run: () => void openSettings() };
   const authorize: Action = { label: '前往授权', run: () => run(async () => {
@@ -327,8 +581,11 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
 
   function hideFeedback() {
     clearTimeout(feedbackTimer);
+    feedbackAutoDismiss = false;
     feedback.hidden = true;
+    delete feedback.dataset.tone;
     feedbackActions.replaceChildren();
+    manualCopy.hidden = true;
     manualCopy.value = '';
   }
 
@@ -336,6 +593,8 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     if (!active) return;
     clearTimeout(feedbackTimer);
     feedback.hidden = false;
+    if (tone) feedback.dataset.tone = tone;
+    else delete feedback.dataset.tone;
     manualCopy.hidden = true;
     manualCopy.value = '';
     status.textContent = message;
@@ -343,7 +602,8 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     status.toggleAttribute('data-loading', loading);
     dismiss.hidden = loading;
     feedbackActions.replaceChildren(...actions.map(({ label, run }) => button(label, run)));
-    if (!actions.length && !loading && !dialog.open) feedbackTimer = setTimeout(hideFeedback, 5500);
+    feedbackAutoDismiss = !actions.length && !loading && tone !== 'error' && !dialog.open;
+    scheduleAutoDismiss();
   }
 
   async function openSettings() {
@@ -385,6 +645,8 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     all.indeterminate = count > 0 && count < eligibleCount;
     all.disabled = running || !eligibleCount;
     download.disabled = running || !count;
+    batchCount.textContent = `已选 ${count} / ${eligibleCount}`;
+    batchCount.hidden = batchRows.length === 0;
     const { target, mode } = plan;
     const [name, label] = target === 'engine' ? ['Go 下载引擎', '批量下载'] :
       target === 'browser' ? ['浏览器', '用浏览器下载所选文件'] :
@@ -416,62 +678,109 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       prerequisites.append(clean);
     }
     prerequisites.hidden = !prerequisites.childElementCount;
-    list.replaceChildren(...batchRows.map(renderRow));
+
+    const currentIds = new Set(batchRows.map(({ item }) => item.id));
+    for (const [id, node] of rowNodes) {
+      if (!currentIds.has(id)) {
+        node.remove();
+        rowNodes.delete(id);
+      }
+    }
+
+    batchRows.forEach((row, index) => {
+      const existing = rowNodes.get(row.item.id);
+      const node = syncRow(row, existing);
+      rowNodes.set(row.item.id, node);
+      if (list.children[index] !== node) list.insertBefore(node, list.children[index] ?? null);
+    });
     updateBatchControls();
   }
 
-  function renderRow(row: Row) {
+  function syncRow(row: Row, existing?: HTMLLIElement) {
     const { item } = row;
-    const node = doc.createElement('li');
+    const node = existing ?? doc.createElement('li');
     node.dataset.row = item.id;
+    node.dataset.checked = String(!item.error && row.checked && !row.done);
+    node.dataset.done = String(Boolean(row.done));
+    node.dataset.failed = String(Boolean(row.failed || item.error));
+
+    let check = node.querySelector<HTMLInputElement>(':scope > input[type="checkbox"]');
     if (!item.error) {
-      const check = doc.createElement('input');
-      check.type = 'checkbox';
+      if (!check) {
+        check = doc.createElement('input');
+        check.type = 'checkbox';
+        node.prepend(check);
+      }
       check.checked = row.checked && !row.done;
       check.toggleAttribute('data-done', !!row.done);
       check.setAttribute('aria-label', '选择 ' + item.name);
       check.onchange = () => {
-        row.checked = check.checked;
+        row.checked = check!.checked;
+        node.dataset.checked = String(row.checked && !row.done);
         hideFeedback();
         updateBatchControls();
       };
-      node.append(check);
+    } else if (check) {
+      check.remove();
     }
 
-    const label = doc.createElement('span');
-    label.className = 'file-label';
-    const name = doc.createElement('span');
-    name.textContent = item.name;
-    label.append(name);
+    let label = node.querySelector<HTMLSpanElement>(':scope > .file-label');
+    if (!label) {
+      label = doc.createElement('span');
+      label.className = 'file-label';
+      node.append(label);
+    }
+    const name = label.querySelector<HTMLSpanElement>(':scope > span') ?? doc.createElement('span');
+    if (name.textContent !== item.name) name.textContent = item.name;
+    let relPath = label.querySelector<HTMLElement>(':scope > small');
     if (item.relativePath) {
-      const path = doc.createElement('small');
-      path.textContent = item.relativePath;
-      label.append(path);
+      if (!relPath) relPath = doc.createElement('small');
+      if (relPath.textContent !== item.relativePath) relPath.textContent = item.relativePath;
+      if (label.children[0] !== name || label.children[1] !== relPath) label.replaceChildren(name, relPath);
+    } else if (label.children[0] !== name || relPath) {
+      label.replaceChildren(name);
     }
-    node.append(label);
 
-    const rowStatus = doc.createElement('span');
-    rowStatus.className = 'row-result';
-    rowStatus.textContent = row.result ?? (item.error ? adapterErrors[item.error] :
+    let rowStatus = node.querySelector<HTMLSpanElement>(':scope > .row-result');
+    if (!rowStatus) {
+      rowStatus = doc.createElement('span');
+      rowStatus.className = 'row-result';
+      node.append(rowStatus);
+    }
+    const statusText = row.result ?? (item.error ? adapterErrors[item.error] :
       item.requiredHeaders?.length ? '需下载请求头' : '');
+    if (rowStatus.textContent !== statusText) rowStatus.textContent = statusText;
     if (row.failed || item.error) rowStatus.dataset.tone = 'error';
-    node.append(rowStatus);
+    else if (row.done) rowStatus.dataset.tone = 'success';
+    else delete rowStatus.dataset.tone;
 
-    const actions = doc.createElement('div');
-    actions.className = 'actions';
+    const actionButtons: HTMLButtonElement[] = [];
     if (item.error === 'SHARE_SAVE_REQUIRED' || (item.error && item.tempSaved)) {
-      actions.append(button(item.tempSaved ? '重新获取直链' : '转存并取链', () => run(() => transfer([row], true))));
+      actionButtons.push(button(item.tempSaved ? '重新获取直链' : '转存并取链', () => run(() => transfer([row], true))));
     }
-    if (item.tempSaved) actions.append(button('清理临时转存', () => run(() => cleanup([row], true))));
+    if (item.tempSaved) actionButtons.push(button('清理临时转存', () => run(() => cleanup([row], true))));
     if (row.failed && !item.error) {
       const copyLink = copyAction([row], false);
-      actions.append(button(copyLink.label, copyLink.run));
+      actionButtons.push(button(copyLink.label, copyLink.run));
     }
-    if (actions.childElementCount) node.append(actions);
+    let actions = node.querySelector<HTMLDivElement>(':scope > .actions');
+    if (actionButtons.length) {
+      if (!actions) {
+        actions = doc.createElement('div');
+        actions.className = 'actions';
+        node.append(actions);
+      }
+      actions.replaceChildren(...actionButtons);
+    } else if (actions) {
+      actions.remove();
+    }
     return node;
   }
 
   function showBatch(items: PublicRow[], downloadPlan?: DownloadPlan) {
+    dialogSession++;
+    rowNodes.clear();
+    list.replaceChildren();
     batchRows = items.map((item) => ({ item, checked: true }));
     plan = downloadPlan ?? plan;
     hideFeedback();
@@ -542,8 +851,9 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   }
 
   async function copy(entries: Row[], batch: boolean, links: DirectLinks, automatic = false) {
+    const session = dialogSession;
     const copied = await writeClipboard(shadow, links.copy);
-    if (!active) return;
+    if (!active || (batch && session !== dialogSession)) return;
     const actions = batch ? [] : cleanupAction(entries, false);
     const note = links.requiresHeaders ? '（下载需要额外请求头或 Cookie）' : '';
     if (copied) {
@@ -552,9 +862,9 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       report(`${label}：${detail}${note}`, 'success', actions);
     } else {
       report('无法写入剪贴板，请点击复制直链。' + note, 'error', [copyAction(entries, batch, links), ...actions]);
+      manualCopy.hidden = false;
+      manualCopy.value = links.copy;
       if (!automatic) {
-        manualCopy.hidden = false;
-        manualCopy.value = links.copy;
         manualCopy.focus();
         manualCopy.select();
       }
@@ -563,6 +873,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
 
   async function execute(entries: Row[], batch: boolean, force = false) {
     if (!entries.length) return;
+    const session = dialogSession;
     report('正在处理下载…', '', [], true);
     let reply: ReplyData;
     try {
@@ -571,7 +882,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     } catch (error) {
       reply = { ok: false, error: friendlyError(error, 'LinkSwift 无法启动下载。') };
     }
-    if (!active) return;
+    if (!active || (batch && session !== dialogSession)) return;
     if (!reply.ok || !reply.download) {
       const actions = [copyAction(entries, batch, reply.links), openSettingsAction];
       if (!reply.ok && reply.needsConfirmation) {
@@ -617,11 +928,12 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   }
 
   async function transfer(entries: Row[], batch: boolean) {
+    const session = dialogSession;
     report('正在转存并获取直链…', '', [], true);
     const errors = new Set<string>();
     for (const row of entries) {
       const reply = await send({ type: 'saveShareToDrive', rowId: row.item.id }).catch(() => null);
-      if (!active) return;
+      if (!active || (batch && session !== dialogSession)) return;
       if (reply?.ok && reply.rows?.length) {
         if (!batch) {
           await showResolved(reply.rows, reply.downloadPlan);
@@ -649,12 +961,13 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   }
 
   async function cleanup(entries: Row[], batch: boolean) {
+    const session = dialogSession;
     report('正在清理临时转存…', '', [], true);
     const failed: Row[] = [];
     const errors = new Set<string>();
     for (const row of entries) {
       const reply = await send({ type: 'cleanup_temp_save', rowId: row.item.id }).catch(() => null);
-      if (!active) return;
+      if (!active || (batch && session !== dialogSession)) return;
       if (reply?.ok) batchRows = batchRows.filter((item) => item !== row);
       else {
         failed.push(row);

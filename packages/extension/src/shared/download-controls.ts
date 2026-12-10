@@ -52,6 +52,12 @@ export function directoryControl(
     input.value = path;
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }
+  input.addEventListener('input', () => {
+    if (feedback.textContent) {
+      feedback.textContent = '';
+      delete feedback.dataset.tone;
+    }
+  });
   recent.onchange = () => {
     if (recent.value) selectPath(recent.value);
     recent.selectedIndex = 0;
@@ -60,20 +66,28 @@ export function directoryControl(
   button.onclick = async () => {
     button.disabled = true;
     feedback.textContent = '等待选择目录…';
+    delete feedback.dataset.tone;
     const fallback = '请安装并注册 linkswift-host 以打开系统目录选择器，或手动输入绝对路径。';
     try {
       const result = await pick(input.value);
-      if (!result.ok) feedback.textContent = result.error;
-      else if (!result.directory) feedback.textContent = fallback;
-      else {
+      if (!result.ok) {
+        feedback.textContent = result.error;
+        feedback.dataset.tone = 'error';
+      } else if (!result.directory) {
+        feedback.textContent = fallback;
+        feedback.dataset.tone = 'error';
+      } else {
         feedback.textContent = '';
+        delete feedback.dataset.tone;
         if (result.directory.path !== null) selectPath(result.directory.path);
         if (result.settings) setRecent(result.settings.recentDirs);
       }
     } catch {
       feedback.textContent = fallback;
+      feedback.dataset.tone = 'error';
     } finally {
       button.disabled = false;
+      if (doc.activeElement === doc.body) button.focus();
     }
   };
   return { wrapper, input, feedback, setRecent };
