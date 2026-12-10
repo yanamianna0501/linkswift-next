@@ -24,7 +24,12 @@ test('renders filenames literally in a closed toolbar and remounts across SPA ro
   await page.locator('[data-file-id=malicious]').getByRole('checkbox').check();
   await expect(page.getByText(malicious, { exact: true })).toBeVisible();
   await clickToolbar(worker, page, 'button.primary');
-  expect(await toolbar(worker, page, 'dialog h2')).toMatchObject({ text: '下载选中文件' });
+  await expect.poll(() => toolbar(worker, page, 'dialog[open] h2')).toMatchObject({ text: '批量下载（2 个文件）' });
+  expect(await toolbar(worker, page, 'dialog select, dialog input:not([type=checkbox]), dialog .engine-guide, dialog .directory-control'))
+    .toBeNull();
+  expect(await toolbar(worker, page, '.batch-bar button:nth-of-type(2)')).toBeNull();
+  expect(await toolbar(worker, page, '.mode button')).toMatchObject({ text: '打开设置' });
+  expect(await toolbar(worker, page, '.batch-bar label')).toMatchObject({ text: '全选' });
   await expect.poll(() => toolbar(worker, page, 'li:nth-child(1) .file-label')).toMatchObject({ text: unicode.name });
   await expect.poll(() => toolbar(worker, page, 'li:nth-child(2) .file-label')).toMatchObject({
     text: malicious, images: 0,
@@ -56,9 +61,12 @@ test('resolves Quark using the HttpOnly cookie visible only to the extension', a
   expect(await page.evaluate(() => document.cookie)).not.toContain('mock_session');
   expect(await worker.evaluate((url) => chrome.cookies.get({ url, name: 'mock_session' }), page.url()))
     .toMatchObject({ httpOnly: true, value: 'classroom' });
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: drive.origin });
   await page.getByRole('checkbox', { name: /课堂资料-示例\.bin/ }).check();
   await clickToolbar(worker, page, 'button.primary');
-  await expect.poll(async () => (await toolbar(worker, page, 'li .actions button:first-child'))?.text).toBe('下载');
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text)
+    .toMatch(/^(已自动复制下载链接|已加入下载队列)：课堂资料-示例\.bin/);
+  expect(await toolbar(worker, page, 'dialog[open]')).toBeNull();
   expect(drive.records.replay).toEqual(expect.arrayContaining([expect.objectContaining({
     provider: 'quark', path: '/1/clouddrive/file/download',
     headers: expect.objectContaining({ cookie: 'mock_session=classroom' }),
@@ -69,14 +77,16 @@ test('requires explicit Baidu consent before resolving links', async ({ drive, e
   const { context, worker } = extension;
   const page = await context.newPage();
   await page.goto(`${drive.origin}/ui/baidu/home`);
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: drive.origin });
   await page.locator('[data-file-id=unicode]').getByRole('checkbox').check();
   await clickToolbar(worker, page, 'button.primary');
-  await expect.poll(async () => (await toolbar(worker, page, 'li[data-row]'))?.text).toContain('需要登录或重新授权');
-  expect(await toolbar(worker, page, 'dialog > button')).toMatchObject({ text: '前往授权' });
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toContain('需要登录或重新授权');
+  expect(await toolbar(worker, page, 'dialog[open]')).toBeNull();
+  expect(await toolbar(worker, page, '.feedback .actions button')).toMatchObject({ text: '前往授权' });
 
   const [consent] = await Promise.all([
     context.waitForEvent('page'),
-    clickToolbar(worker, page, 'dialog > button'),
+    clickToolbar(worker, page, '.feedback .actions button'),
   ]);
   await expect(consent.getByRole('heading', { name: 'Authorize LinkSwift' })).toBeVisible();
   expect(drive.records.replay).toHaveLength(0);
@@ -86,9 +96,11 @@ test('requires explicit Baidu consent before resolving links', async ({ drive, e
     `linkswift.oauth.token.baidu.${drive.origin}`)).toBe(true);
   await consent.close();
 
-  await clickToolbar(worker, page, 'dialog header button');
+  await page.bringToFront();
   await clickToolbar(worker, page, 'button.primary');
-  await expect.poll(async () => (await toolbar(worker, page, 'li .actions button:first-child'))?.text).toBe('下载');
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text)
+    .toMatch(/^(已自动复制下载链接|已加入下载队列)：课堂资料-示例\.bin/);
+  expect(await toolbar(worker, page, 'dialog[open]')).toBeNull();
   expect(drive.records.replay).toEqual(expect.arrayContaining([expect.objectContaining({ provider: 'baidu' })]));
 });
 

@@ -10,8 +10,9 @@ export function contentSender(sender: chrome.runtime.MessageSender, extensionId:
 }
 
 export function uiSender(sender: chrome.runtime.MessageSender, extensionId: string): boolean {
-  return sender.id === extensionId && (sender.frameId === undefined || sender.frameId === 0) &&
-    [`chrome-extension://${extensionId}/popup.html`, `chrome-extension://${extensionId}/sidepanel.html`].includes(sender.url ?? '');
+  if (sender.id !== extensionId || (sender.frameId !== undefined && sender.frameId !== 0)) return false;
+  const url = sender.url?.split(/[?#]/, 1)[0];
+  return url === `chrome-extension://${extensionId}/popup.html` || url === `chrome-extension://${extensionId}/sidepanel.html`;
 }
 
 export function oauthSender(sender: chrome.runtime.MessageSender, extensionId: string, mode: Profile = profile): URL | null {

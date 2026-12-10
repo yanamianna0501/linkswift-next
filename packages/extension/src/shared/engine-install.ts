@@ -117,11 +117,5 @@ export function engineInstallGuide(doc: Document, probe: () => Promise<ReplyData
     }
   }
 
-  return {
-    status, panel, check, showStatus,
-    open() {
-      panel.open = true;
-      summary.focus();
-    },
-  };
+  return { status, panel, check };
 }

@@ -2,15 +2,16 @@ import { isSaveDir } from '@linkswift/protocol';
 import { loopback } from '../shared/routes';
 
 export const rpcExporters = ['aria2', 'motrix', 'abdm', 'idm', 'bitcomet'] as const;
-export const exporters = [...rpcExporters, 'cli'] as const;
-export type Exporter = typeof exporters[number];
 export type RpcExporter = typeof rpcExporters[number];
+export type ExternalDownloader = 'none' | RpcExporter;
+export type DownloadMode = 'auto' | 'engine' | 'browser';
 export type CredentialMode = 'minimum' | 'always' | 'never';
 export type DirectoryTarget = 'engine' | `rpc.${Exclude<RpcExporter, 'idm'>}`;
 export type RpcProfile = { endpoint: string; directory: string; username: string };
 export type Settings = {
-  version: 1;
-  exporter: Exporter;
+  version: 2;
+  downloadMode: DownloadMode;
+  externalDownloader: ExternalDownloader;
   forwardCredentials: CredentialMode;
   persistRpcSecrets: boolean;
   engine: { downloadDir: string };
@@ -21,7 +22,8 @@ export type Settings = {
   baiduClientId: string;
 };
 export type SettingsPatch = {
-  exporter?: Exporter;
+  downloadMode?: DownloadMode;
+  externalDownloader?: ExternalDownloader;
   forwardCredentials?: CredentialMode;
   persistRpcSecrets?: boolean;
   engine?: Partial<Settings['engine']>;
@@ -39,8 +41,9 @@ const settingsKey = 'linkswift.settings';
 const secretKey = (key: string) => `linkswift.secret.${key}`;
 const rpcSecretKeys = rpcExporters.map(secretKey);
 const defaults: Settings = {
-  version: 1,
-  exporter: 'cli',
+  version: 2,
+  downloadMode: 'auto',
+  externalDownloader: 'none',
   forwardCredentials: 'minimum',
   persistRpcSecrets: true,
   engine: { downloadDir: '' },
@@ -92,6 +95,16 @@ export function validSecret(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 512 && !/[\r\n\0]/.test(value);
 }
 
+export function validIdmClientId(value: unknown): value is string {
+  return validSecret(value) && /^[A-Za-z0-9_-]+$/u.test(value);
+}
+
+export class InvalidIdmClientId extends Error {
+  constructor() {
+    super('请输入有效的 IDM Client ID（仅限字母、数字、下划线和连字符）。');
+  }
+}
+
 export function probeProfile(target: RpcExporter, saved: RpcProfile, value: unknown): RpcProfile | null {
   const draft = object(value);
   const endpoint = localUrl(draft.endpoint ?? saved.endpoint, '');
@@ -130,9 +143,11 @@ export function migrateSettings(value: unknown): Settings {
   }
   const cli = object(old.cli);
   const debug = object(old.debug);
+  const external = old.externalDownloader ?? (old.version === 1 ? old.exporter : undefined);
   return {
-    version: 1,
-    exporter: exporters.find((entry) => entry === old.exporter) ?? 'cli',
+    version: 2,
+    downloadMode: old.downloadMode === 'engine' || old.downloadMode === 'browser' ? old.downloadMode : 'auto',
+    externalDownloader: rpcExporter(external) ? external : 'none',
     forwardCredentials: old.forwardCredentials === true || old.forwardCredentials === 'always' ? 'always' :
       old.forwardCredentials === 'never' ? 'never' : 'minimum',
     persistRpcSecrets: old.persistRpcSecrets !== false,
@@ -164,20 +179,22 @@ export class SettingsStore {
   }
 
   getSecret(key: RpcExporter | 'debug'): Promise<string | undefined> {
-    return this.serialize(async () => {
-      const name = secretKey(key);
-      const persistent = key !== 'debug' && (await this.read()).persistRpcSecrets;
-      const saved = (await (persistent ? this.area : this.session).get(name))[name];
-      if (typeof saved === 'string') return saved || undefined;
-      if (persistent) {
-        const legacy = (await this.session.get(name))[name];
-        if (typeof legacy === 'string' && legacy) {
-          await this.area.set({ [name]: legacy });
-          await this.session.remove(name);
-          return legacy;
-        }
+    return this.serialize(async () => this.readSecret(key, (await this.read()).persistRpcSecrets));
+  }
+
+  private async readSecret(key: RpcExporter | 'debug', persist: boolean) {
+    const name = secretKey(key);
+    const persistent = key !== 'debug' && persist;
+    const saved = (await (persistent ? this.area : this.session).get(name))[name];
+    if (typeof saved === 'string') return saved || undefined;
+    if (persistent) {
+      const legacy = (await this.session.get(name))[name];
+      if (typeof legacy === 'string' && legacy) {
+        await this.area.set({ [name]: legacy });
+        await this.session.remove(name);
+        return legacy;
       }
-    });
+    }
   }
 
   setDirectory(target: DirectoryTarget, path: string): Promise<Settings> {
@@ -191,7 +208,8 @@ export class SettingsStore {
       const patch = object(value);
       const engine = object(patch.engine);
       const merged = {
-        exporter: patch.exporter ?? current.exporter,
+        downloadMode: patch.downloadMode ?? current.downloadMode,
+        externalDownloader: patch.externalDownloader ?? current.externalDownloader,
         forwardCredentials: patch.forwardCredentials ?? current.forwardCredentials,
         persistRpcSecrets: patch.persistRpcSecrets ?? current.persistRpcSecrets,
         engine: { ...current.engine, ...engine },
@@ -208,6 +226,10 @@ export class SettingsStore {
         )),
       };
       const next = migrateSettings(merged);
+      if (next.externalDownloader === 'idm' && (patch.externalDownloader !== undefined || secret?.key === 'idm')) {
+        const clientId = secret?.key === 'idm' ? secret.value : await this.readSecret('idm', current.persistRpcSecrets);
+        if (!validIdmClientId(clientId)) throw new InvalidIdmClientId();
+      }
       const local: Record<string, unknown> = { [settingsKey]: next };
       const session: Record<string, unknown> = {};
       if (current.persistRpcSecrets !== next.persistRpcSecrets) {

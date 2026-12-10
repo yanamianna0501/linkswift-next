@@ -56,16 +56,46 @@ describe('settings migration and serialized writes', () => {
       bitcomet: { endpoint: 'http://127.0.0.1:8081/panel/task_add_httpftp_result', directory: '/tmp/bitcomet', username: 'user' },
     };
     expect(migrateSettings({ version: 1, exporter: 'aria2', rpc })).toMatchObject({
-      exporter: 'aria2',
+      externalDownloader: 'aria2',
       rpc: { ...rpc, motrix: { endpoint: 'http://127.0.0.1:16800/jsonrpc', directory: '', username: '' } },
     });
+  });
+
+  it.each(['motrix', 'aria2', 'abdm', 'idm', 'bitcomet', 'cli', undefined])(
+    'migrates the v1 exporter %s and preserves explicit new defaults', (exporter) => {
+      expect(migrateSettings({ version: 1, exporter })).toMatchObject({
+        version: 2, downloadMode: 'auto', externalDownloader: exporter && exporter !== 'cli' ? exporter : 'none',
+      });
+      expect(migrateSettings({ version: 1, exporter, downloadMode: 'browser', externalDownloader: 'none' }))
+        .toMatchObject({ downloadMode: 'browser', externalDownloader: 'none' });
+      expect(migrateSettings(undefined)).toMatchObject({ downloadMode: 'auto', externalDownloader: 'none' });
+    },
+  );
+
+  it('requires a valid IDM client ID and saves the profile and its secret together', async () => {
+    const local = area();
+    const session = area();
+    const store = new SettingsStore(local, session);
+    const patch = { externalDownloader: 'idm' };
+    await expect(store.update(patch)).rejects.toThrow('IDM Client ID');
+    await expect(store.update(patch, { key: 'idm', value: 'invalid/id' })).rejects.toThrow('IDM Client ID');
+    expect(local.set).not.toHaveBeenCalled();
+    expect(session.set).not.toHaveBeenCalled();
+
+    await expect(store.update(patch, { key: 'idm', value: 'valid-id_12' })).resolves.toMatchObject(patch);
+    expect(local.set).toHaveBeenCalledExactlyOnceWith({
+      'linkswift.settings': expect.objectContaining(patch), 'linkswift.secret.idm': 'valid-id_12',
+    });
+    await expect(store.update({ ...patch, persistRpcSecrets: false })).resolves.toMatchObject(patch);
+    await expect(store.getSecret('idm')).resolves.toBe('valid-id_12');
+    await expect(store.update({}, { key: 'idm', value: '' })).rejects.toThrow('IDM Client ID');
   });
 
   it('serializes overlapping settings updates and recovers after a failed write', async () => {
     const storage = area({ 'linkswift.settings': { rpc: false } });
     const store = new SettingsStore(storage, area());
     storage.set.mockRejectedValueOnce(new Error('failed'));
-    await expect(store.update({ exporter: 'abdm' })).rejects.toThrow('failed');
+    await expect(store.update({ externalDownloader: 'abdm' })).rejects.toThrow('failed');
     await Promise.all([
       store.update({ rpc: { aria2: { endpoint: 'http://127.0.0.1:1234/jsonrpc' } } }),
       store.update({ rpc: { aria2: { directory: '/tmp/downloads' } } }),
@@ -140,6 +170,8 @@ describe('worker trust and credential scope', () => {
     expect(contentSender({ ...content, origin: 'http://127.0.0.1:1' }, extensionId)).toBeNull();
     expect(contentSender({ ...content, url: 'http://127.0.0.1:2345/api/quark/files' }, extensionId)).toBeNull();
     expect(uiSender({ id: extensionId, url: `chrome-extension://${extensionId}/popup.html` }, extensionId)).toBe(true);
+    expect(uiSender({ id: extensionId, url: `chrome-extension://${extensionId}/sidepanel.html?tab=settings` }, extensionId)).toBe(true);
+    expect(uiSender({ id: extensionId, url: `chrome-extension://${extensionId}/popup.html#settings` }, extensionId)).toBe(true);
     expect(uiSender({ ...content, url: `chrome-extension://${extensionId}/other.html` }, extensionId)).toBe(false);
     expect(oauthSender({ ...content, url: content.origin + '/oauth/callback#state=expected' }, extensionId)?.pathname)
       .toBe('/oauth/callback');
@@ -442,7 +474,7 @@ describe('Aliyun share worker', () => {
         id: extensionId, connectNative: () => port,
         onMessage: { addListener: (handler: typeof listener) => { listener = handler; } },
       },
-      storage: { session: { ...session, remove: async (key: string) => { delete session.state[key]; } }, local: area() },
+      storage: { session: { ...session, remove: async (key: string) => { delete session.state[key]; } }, local: area({ 'linkswift.settings': { downloadMode: 'engine' } }) },
       tabs: { onRemoved: { addListener: vi.fn() }, get: async () => ({ url: page }) },
       scripting: { executeScript: async ({ args }: { args: { selection: boolean }[] }) => [{
         result: {
@@ -494,7 +526,9 @@ describe('Aliyun share worker', () => {
     if (!saved.ok || !saved.rows?.[0]?.tempSaved) throw new Error('Missing saved metadata');
     const { tempSaved } = saved.rows[0];
     expect(saved.rows[0]).toMatchObject({ relativePath: 'Selected/子目录', requiredHeaders: ['referer'] });
-    expect(await sendMessage({ type: 'submit', rowId })).toEqual({ ok: true });
+    expect(await sendMessage({ type: 'download', rowIds: [rowId] })).toMatchObject({
+      ok: true, download: { plan: { mode: 'engine', target: 'engine' }, failed: [] },
+    });
     expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({
       op: 'submit', spec: expect.objectContaining({ fileId: 'unicode', relativePath: 'Selected/子目录' }),
     }));
@@ -640,24 +674,25 @@ describe('directory settings, secret persistence, header policy and RPC push', (
 
     await expect(send({
       type: 'settings.update',
-      patch: { exporter: 'motrix', forwardCredentials: 'always', rpc: { motrix: { endpoint, directory: '/tmp/motrix' } } },
+      patch: { externalDownloader: 'motrix', forwardCredentials: 'always', rpc: { motrix: { endpoint, directory: '/tmp/motrix' } } },
       secret: { key: 'motrix', value: 'motrix-token' },
     }, popupSender)).resolves.toMatchObject({ ok: true });
-    await expect(send({ type: 'rpc.test', target: 'motrix' }, pageSender))
+    await expect(send({ type: 'rpc.test', target: 'motrix' }, popupSender))
       .resolves.toEqual({ ok: true, connection: 'Motrix · Aria2 1.37.0' });
     expect(fetcher.mock.lastCall?.[0]).toBe(endpoint);
     expect(JSON.parse(String(fetcher.mock.lastCall?.[1].body))).toMatchObject({
       jsonrpc: '2.0', method: 'aria2.getVersion', params: ['token:motrix-token'],
     });
     fetcher.mockResolvedValueOnce(new Response(null, { status: 503 }));
-    await expect(send({ type: 'rpc.test', target: 'motrix' }, pageSender))
+    await expect(send({ type: 'rpc.test', target: 'motrix' }, popupSender))
       .resolves.toEqual({ ok: false, error: '导出失败：导出器返回异常状态码。' });
 
     const resolved = await send({ type: 'resolve', files: [{ id: 'clip', name: 'clip.mp4', size: '5' }] }, pageSender);
-    expect(resolved).toMatchObject({ ok: true, modalSettings: { rpcTarget: 'motrix', rpcDirs: { motrix: '/tmp/motrix' } } });
+    expect(resolved).toMatchObject({ ok: true, rows: [{ name: 'clip.mp4' }] });
     if (!resolved.ok || !resolved.rows?.[0]) throw new Error('Resolve failed');
-    await expect(send({ type: 'push', rowId: resolved.rows[0].id, target: 'motrix' }, pageSender))
-      .resolves.toEqual({ ok: true });
+    const rowId = resolved.rows[0].id;
+    await expect(send({ type: 'download', rowIds: [rowId] }, pageSender))
+      .resolves.toMatchObject({ ok: true, download: { plan: { mode: 'auto', target: 'motrix' }, failed: [] } });
     expect(fetcher.mock.lastCall?.[0]).toBe(endpoint);
     expect(JSON.parse(String(fetcher.mock.lastCall?.[1].body))).toMatchObject({
       jsonrpc: '2.0', method: 'aria2.addUri',
@@ -666,9 +701,19 @@ describe('directory settings, secret persistence, header policy and RPC push', (
         header: ['user-agent: LinkSwift-MockDrive/1.0', 'referer: ' + origin + '/', 'authorization: Bearer source-token'],
       }],
     });
+    fetcher.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(send({ type: 'download', rowIds: [rowId] }, pageSender)).resolves.toEqual({
+      ok: true, download: {
+        plan: { mode: 'auto', target: 'motrix' },
+        failed: [{ id: rowId, error: '导出失败：导出器返回异常状态码。' }],
+        links: { copy: url, requiresHeaders: true },
+      },
+    });
+    await expect(send({ type: 'copy_direct', rowIds: [rowId] }, { ...pageSender, documentId: 'other' }))
+      .resolves.toMatchObject({ ok: false });
   });
 
-  it('handles pick_directory persistence, modal picker, rpc.test, and push/submit saveDir', async () => {
+  it('persists picked directories and uses Settings paths for external and engine downloads', async () => {
     const origin = 'http://127.0.0.1:1234';
     const page = origin + '/ui/aliyun/home';
     const local = area();
@@ -747,27 +792,33 @@ describe('directory settings, secret persistence, header policy and RPC push', (
       .resolves.toMatchObject({ ok: false });
 
     const pagePick = await sendMessage({ type: 'pick_directory' }, pageSender);
-    expect(pagePick).toEqual({ ok: true, directory: { path: '/tmp/picked', cancelled: false } });
+    expect(pagePick).toMatchObject({ ok: false });
 
-    await sendMessage({ type: 'settings.update', patch: { rpc: { aria2: { endpoint: origin + '/jsonrpc' } } } }, popupSender);
-    await expect(sendMessage({ type: 'rpc.test', target: 'aria2' }, pageSender)).resolves.toEqual({
+    await sendMessage({ type: 'settings.update', patch: {
+      externalDownloader: 'aria2', rpc: { aria2: { endpoint: origin + '/jsonrpc', directory: '/tmp/rpc' } },
+    } }, popupSender);
+    await expect(sendMessage({ type: 'rpc.test', target: 'aria2' }, pageSender)).resolves.toMatchObject({ ok: false });
+    await expect(sendMessage({ type: 'rpc.test', target: 'aria2' }, popupSender)).resolves.toEqual({
       ok: true, connection: 'Aria2 1.37.0',
     });
 
     const resolved = await sendMessage({ type: 'resolve', files: [] }, pageSender);
     if (!resolved.ok || !resolved.rows?.[0]) throw new Error('Resolve failed');
     const rowId = resolved.rows[0].id;
-    await expect(sendMessage({ type: 'push', rowId, target: 'aria2', batchSaveDir: '/tmp/batch' }, pageSender))
-      .resolves.toEqual({ ok: true });
+    await expect(sendMessage({ type: 'download', rowIds: [rowId] }, pageSender)).resolves.toMatchObject({
+      ok: true, download: { plan: { mode: 'auto', target: 'aria2' }, failed: [] },
+    });
     expect(JSON.parse(rpcCalls.at(-1)!.body).params[1]).toMatchObject({
-      dir: '/tmp/batch/Course/Week1', out: 'clip.mp4', referer: origin + '/',
+      dir: '/tmp/rpc/Course/Week1', out: 'clip.mp4', referer: origin + '/',
     });
     expect(JSON.parse(rpcCalls.at(-1)!.body).params[1].header).toEqual(['referer: ' + origin + '/']);
 
-    await expect(sendMessage({ type: 'submit', rowId, batchSaveDir: '/tmp/go-batch' }, pageSender))
-      .resolves.toEqual({ ok: true });
+    await sendMessage({ type: 'settings.update', patch: { downloadMode: 'engine' } }, popupSender);
+    await expect(sendMessage({ type: 'download', rowIds: [rowId] }, pageSender)).resolves.toMatchObject({
+      ok: true, download: { plan: { mode: 'engine', target: 'engine' }, failed: [] },
+    });
     expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({
-      op: 'submit', spec: expect.objectContaining({ saveDir: '/tmp/go-batch', relativePath: 'Course/Week1' }),
+      op: 'submit', spec: expect.objectContaining({ saveDir: '/tmp/picked', relativePath: 'Course/Week1' }),
     }));
   });
 });

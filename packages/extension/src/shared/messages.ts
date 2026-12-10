@@ -1,12 +1,11 @@
 import type { Provider, Snapshot, Chunk } from '@linkswift/protocol';
 import type { AdapterCode, RequiredHeader, Selection, TempSaved } from '../adapters';
-import type { CredentialMode, DirectoryTarget, RpcExporter, RpcProfile, Settings, SettingsPatch } from '../worker/settings';
+import type { DirectoryTarget, DownloadMode, RpcExporter, RpcProfile, Settings, SettingsPatch } from '../worker/settings';
 
 export type PublicRow = {
   id: string;
   name: string;
   error?: AdapterCode;
-  hasMirrors?: boolean;
   relativePath?: string;
   requiredHeaders?: RequiredHeader[];
   tempSaved?: TempSaved;
@@ -22,12 +21,18 @@ export type PublicJob = {
 };
 
 type PickDirectory = { type: 'pick_directory'; initialDir?: string };
-export type ModalSettings = {
-  engineDir: string;
-  rpcDirs: Record<RpcExporter, string>;
-  rpcTarget: RpcExporter;
-  recentDirs: string[];
-  forwardCredentials: CredentialMode;
+export type DownloadPlan = {
+  mode: DownloadMode;
+  target: 'engine' | 'browser' | 'copy' | RpcExporter;
+};
+export type DownloadOutcome = {
+  plan: DownloadPlan;
+  failed: { id: string; error: string }[];
+  links?: DirectLinks;
+};
+export type DirectLinks = {
+  copy: string;
+  requiresHeaders: boolean;
 };
 export type SettingsDirectoryUpdate = {
   type: 'settings.directory';
@@ -47,15 +52,11 @@ export type EngineStatus = {
 };
 
 export type PageMessage =
-  | { type: 'resolve'; files: Selection[]; saveShareToDrive?: boolean }
-  | { type: 'submit' | 'copy_cli' | 'export'; rowId: string; batchSaveDir?: string }
-  | { type: 'browser.download'; rowIds: string[]; forceBrowserDownload?: boolean }
-  | { type: 'push'; rowId: string; target: RpcExporter; batchSaveDir?: string }
-  | { type: 'copy_direct' | 'mirrors' | 'saveShareToDrive' | 'cleanup_temp_save'; rowId: string }
-  | { type: 'rpc.test'; target: RpcExporter }
-  | PickDirectory
-  | EngineProbe
-  | { type: 'oauth.begin' | 'oauth.complete' };
+  | { type: 'resolve'; files: Selection[] }
+  | { type: 'download'; rowIds: string[]; forceBrowserDownload?: boolean }
+  | { type: 'copy_direct'; rowIds: string[] }
+  | { type: 'copy_cli' | 'saveShareToDrive' | 'cleanup_temp_save'; rowId: string }
+  | { type: 'oauth.begin' | 'oauth.complete' | 'open_settings' };
 
 export type UIMessage =
   | { type: 'queue' | 'settings' }
@@ -71,20 +72,20 @@ export type ReplyData = ({
   error: string;
   needsConfirmation?: true;
   reason?: 'custom_credentials';
-  affectedProviders?: Provider[];
-  engineOffline?: true;
+  affectedProviders?: readonly Provider[];
+  links?: DirectLinks;
 }) | ({
   ok: true;
   rows?: PublicRow[];
   jobs?: PublicJob[];
   settings?: Settings;
-  modalSettings?: ModalSettings;
+  downloadPlan?: DownloadPlan;
+  download?: DownloadOutcome;
   directory?: { path: string; cancelled: false } | { path: null; cancelled: true };
   connection?: string;
   engine?: EngineStatus;
-  browserDownloads?: { failedRowIds: string[] };
   chunks?: Chunk[];
   next?: number | null;
   copy?: string;
-  needsOAuth?: boolean;
+  links?: DirectLinks;
 });

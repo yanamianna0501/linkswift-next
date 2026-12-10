@@ -6,19 +6,19 @@ import {
   getAria2Version, pingAbdm, probeBitComet, probeIdm,
 } from '../exports';
 import type { ExportFile, RpcError } from '../exports';
-import type { ModalSettings, PublicRow, ReplyData, SettingsDirectoryUpdate } from '../shared/messages';
+import type { DirectLinks, DownloadOutcome, DownloadPlan, PublicRow, ReplyData, SettingsDirectoryUpdate } from '../shared/messages';
 import type { Route } from '../shared/routes';
 import { profile, safeUrl } from '../shared/routes';
-import { browserDownload } from './browser-download';
+import { browserDownload, requiresDownloadHeaders } from './browser-download';
 import { exportHeaders } from './export-headers';
 import { browserFetch } from './http';
 import { JobQueue } from './jobs';
 import { createLogger } from './logger';
 import { beginOAuth, completeOAuth, forgetOAuth } from './oauth';
-import { cleanupTempFiles, loadProjection, resolveProvider, selections } from './provider';
+import { cleanupTempFiles, isDownload, loadProjection, resolveProvider, selections } from './provider';
 import { contentSender, oauthSender, uiSender } from './sender';
-import { directoryTarget, invalidDirectoryPatch, object, probeProfile, rpcExporter, SettingsStore, validDirectory, validSecret } from './settings';
-import type { Exporter, Settings } from './settings';
+import { directoryTarget, InvalidIdmClientId, invalidDirectoryPatch, object, probeProfile, rpcExporter, SettingsStore, validIdmClientId, validSecret } from './settings';
+import type { RpcExporter, Settings } from './settings';
 import { DebugTransport, NativeTransport, nativeHostName, pickDirectory, probeEngine } from './transport';
 import type { Transport } from './transport';
 
@@ -35,6 +35,7 @@ const exportErrors: Record<RpcError, string> = {
   rejected: '导出失败：请求被导出器拒绝。',
 };
 type PageBinding = { tab: number; document: string | undefined; href: string };
+type ResolvedRow = { id: string; result: Resolution };
 type ResolvedEntry = PageBinding & { expires: number; result: Resolution };
 const resolved = new Map<string, ResolvedEntry>();
 const tempActions = new Map<string, Promise<ReplyData>>();
@@ -44,14 +45,14 @@ function boundTo(entry: PageBinding, page: PageBinding) {
   return entry.tab === page.tab && entry.document === page.document && entry.href === page.href;
 }
 
-function publicRow(id: string, { file, error, mirror, requiredHeaders }: Resolution): PublicRow {
+function publicRow(id: string, { file, error, requiredHeaders }: Resolution): PublicRow {
   return {
-    id, name: file.name, error, hasMirrors: !!mirror?.length,
+    id, name: file.name, error,
     relativePath: file.relativePath, requiredHeaders, tempSaved: file.tempSaved,
   };
 }
 
-async function rememberRows(rows: { id: string; result: Resolution }[], page: PageBinding) {
+async function rememberRows(rows: ResolvedRow[], page: PageBinding) {
   const copies = Object.fromEntries(rows.flatMap(({ id, result }) => result.file.tempSaved
     ? [[tempKey(page.tab, id), { ...page, tempSaved: result.file.tempSaved }]] : []));
   for (const { id, result } of rows) {
@@ -114,22 +115,25 @@ const queue = new JobQueue(transport, async (route, tabId, file) => {
   return result?.source ?? null;
 });
 
-function modalSettings(settings: Settings): ModalSettings {
-  return {
-    engineDir: settings.engine.downloadDir,
-    rpcDirs: {
-      aria2: settings.rpc.aria2.directory, motrix: settings.rpc.motrix.directory, abdm: settings.rpc.abdm.directory,
-      bitcomet: settings.rpc.bitcomet.directory, idm: '',
-    },
-    rpcTarget: settings.exporter === 'cli' ? 'aria2' : settings.exporter,
-    recentDirs: settings.recentDirs,
-    forwardCredentials: settings.forwardCredentials,
-  };
+async function downloadPlan(settings: Settings): Promise<DownloadPlan> {
+  const mode = settings.downloadMode;
+  if (mode !== 'auto') return { mode, target: mode };
+  const external = settings.externalDownloader;
+  if (external !== 'none' && (external !== 'idm' || validIdmClientId(await prefs.getSecret(external)))) {
+    return { mode, target: external };
+  }
+  try {
+    const engine = await probeEngine(await transport(), chrome.runtime.id);
+    if (engine.connected) return { mode, target: 'engine' };
+  } catch {
+    // Misconfigured debug transport is also unavailable for automatic downloads.
+  }
+  return { mode, target: 'copy' };
 }
 
-async function chooseDirectory(message: Record<string, unknown>, allowPersist: boolean): Promise<ReplyData> {
+async function chooseDirectory(message: Record<string, unknown>): Promise<ReplyData> {
   const target = message.persistTarget;
-  if (target !== undefined && (!allowPersist || !directoryTarget(target))) return fail('目录设置位置无效。');
+  if (target !== undefined && !directoryTarget(target)) return fail('目录设置位置无效。');
   let directory;
   try {
     let activeTransport: Transport = native;
@@ -206,12 +210,10 @@ function exportIdm(endpoint: string, clientId: string, file: ExportFile) {
   return idmSession.send(file);
 }
 
-async function exportRow(
-  entry: Resolution, route: Route, settings: Settings, exporter: Exporter, batchSaveDir?: string,
-): Promise<ReplyData> {
+async function exportRow(entry: Resolution, route: Route, settings: Settings, exporter: RpcExporter | 'cli'): Promise<ReplyData> {
   if (!entry.source) return fail('请重新解析文件后再试。');
   const saveDir = exporter === 'idm' ? undefined :
-    (batchSaveDir || (exporter === 'cli' ? settings.engine.downloadDir : settings.rpc[exporter].directory));
+    (exporter === 'cli' ? settings.engine.downloadDir : settings.rpc[exporter].directory);
   const file: ExportFile = {
     url: entry.source.url, name: entry.file.name, headers: exportHeaders(entry, settings.forwardCredentials),
     origin: exporter === 'idm' ? route.page.origin : undefined, size: entry.file.size ?? undefined,
@@ -241,12 +243,62 @@ async function exportRow(
   return result.ok ? { ok: true } : fail(exportErrors[result.error]);
 }
 
+function directLinks(rows: ResolvedRow[], route: Route): DirectLinks | undefined {
+  const urls = rows.map(({ result }) => result.source && safeUrl(result.source.url));
+  if (!urls.length || urls.some((url) => !url || !isDownload(route, url, profile === 'classroom'))) return;
+  return { copy: urls.map((url) => url!.href).join('\n'), requiresHeaders: rows.some(({ result }) => requiresDownloadHeaders(result)) };
+}
+
+async function downloadRows(route: Route, tab: number, rows: ResolvedRow[], force: boolean): Promise<ReplyData> {
+  const settings = await prefs.get();
+  if (force && settings.downloadMode !== 'browser') return fail('下载模式已更改，请重新发起下载。');
+  const plan = await downloadPlan(settings);
+  const { target } = plan;
+  const failed: DownloadOutcome['failed'] = [];
+  if (target === 'copy') {
+    const links = directLinks(rows, route);
+    return links ? { ok: true, download: { plan, failed, links } } : fail('直链地址无效。');
+  }
+  if (target === 'browser') {
+    const reply = await browserDownload(route, rows, force);
+    if (!reply.ok) return { ...reply, links: directLinks(rows, route) };
+    for (const id of reply.failedRowIds) failed.push({ id, error: '浏览器未能启动下载。' });
+  } else {
+    for (const { id, result } of rows) {
+      if (target === 'engine') {
+        let submission;
+        try {
+          submission = await queue.submit(route, tab, id, result.file, result.source!, settings.engine.downloadDir);
+        } catch {
+          submission = 'offline';
+        }
+        if (submission === 'submitted') continue;
+        const error = submission === 'offline'
+          ? '无法连接下载引擎，请检查扩展设置。'
+          : '下载引擎无法接收该任务，请检查文件名、保存目录或下载队列。';
+        failed.push({ id, error });
+      } else {
+        const reply = await exportRow(result, route, settings, target);
+        if (!reply.ok) failed.push({ id, error: reply.error });
+      }
+    }
+  }
+  const failedIds = new Set(failed.map(({ id }) => id));
+  return { ok: true, download: { plan, failed, links: directLinks(rows.filter(({ id }) => failedIds.has(id)), route) } };
+}
+
 async function fromPage(message: Record<string, unknown>, sender: chrome.runtime.MessageSender, route: Route): Promise<ReplyData> {
   const tab = sender.tab!.id!;
-  if (message.type === 'engine.probe') return engineStatus();
-  if (message.type === 'pick_directory') return chooseDirectory(message, false);
-  if (message.type === 'rpc.test') return testRpc(message.target);
+  if (message.type === 'open_settings') {
+    await chrome.tabs.create({ url: chrome.runtime.getURL('sidepanel.html?tab=settings') });
+    return { ok: true };
+  }
   if (message.type === 'oauth.begin') {
+    if (route.provider !== 'baidu' && route.provider !== 'mockdrive') {
+      const login = profile === 'classroom' ? route.page : new URL('/', route.page);
+      await chrome.tabs.create({ url: login.href });
+      return { ok: true };
+    }
     return await beginOAuth(route, (await prefs.get()).baiduClientId)
       ? { ok: true } : fail('无法打开百度网盘授权页面。');
   }
@@ -258,73 +310,48 @@ async function fromPage(message: Record<string, unknown>, sender: chrome.runtime
     const projected = selections(projection.files);
     const selection = projected.length ? projected : files;
     if (!selection.length) return fail('请至少选择一个文件。');
-    const response = await resolveProvider(route, tab, projection, selection, fetcher, {
-      saveShareToDrive: message.saveShareToDrive === true,
-    });
+    const response = await resolveProvider(route, tab, projection, selection, fetcher);
     for (const [id, entry] of resolved) {
       if (entry.expires <= Date.now() || boundTo(entry, page)) resolved.delete(id);
     }
     const rows = await rememberRows(response.map((result) => ({ id: crypto.randomUUID(), result })), page);
-    return {
-      ok: true, rows, modalSettings: modalSettings(await prefs.get()),
-      needsOAuth: ['baidu', 'mockdrive'].includes(route.provider) && rows.some((row) => row.error === 'AUTH_REQUIRED'),
-    };
+    return { ok: true, rows, ...(rows.length > 1 ? { downloadPlan: await downloadPlan(await prefs.get()) } : {}) };
   }
+
   function findEntry(id: string) {
     const entry = resolved.get(id);
     return entry && boundTo(entry, page) && entry.expires > Date.now() &&
       entry.result.source && !tempActions.has(id) ? entry.result : undefined;
   }
 
-  if (message.type === 'browser.download') {
-    const ids: unknown = message.rowIds;
-    if (!Array.isArray(ids) || !ids.length || !ids.every(isUUID)) return fail('文件引用无效。');
-    const rows = [];
+  if (message.type === 'download' || message.type === 'copy_direct') {
+    const ids = message.rowIds;
+    if (!Array.isArray(ids) || !ids.length || ids.length > 1000 || !ids.every(isUUID)) return fail('文件引用无效。');
+    const rows: ResolvedRow[] = [];
     for (const id of new Set(ids)) {
       const result = findEntry(id);
       if (!result) return fail('请重新解析文件后再试。');
       rows.push({ id, result });
     }
-    return browserDownload(route, rows, message.forceBrowserDownload === true);
+    if (message.type === 'download') return downloadRows(route, tab, rows, message.forceBrowserDownload === true);
+    const links = directLinks(rows, route);
+    return links ? { ok: true, links } : fail('直链地址无效。');
   }
   if (!isUUID(message.rowId)) return fail('文件引用无效。');
   const id = message.rowId;
-  const entry = resolved.get(id);
   if (message.type === 'saveShareToDrive' || message.type === 'cleanup_temp_save') {
     if (route.provider !== 'aliyun' || route.mode !== 'share') return fail('该页面不支持转存操作。');
     if (tempActions.has(id)) return fail('该文件的转存操作正在进行。');
-    const action = updateTempFile(message.type, id, page, route, entry)
+    const action = updateTempFile(message.type, id, page, route, resolved.get(id))
       .finally(() => tempActions.delete(id));
     tempActions.set(id, action);
     return action;
   }
-  if (!['submit', 'export', 'push', 'copy_direct', 'copy_cli', 'mirrors'].includes(String(message.type))) return fail('无效操作。');
-  const result = findEntry(id);
-  if (!result?.source) return fail('请重新解析文件后再试。');
-  if (message.type === 'mirrors') {
-    const urls = result.mirror?.filter((value) => safeUrl(value));
-    return urls?.length ? { ok: true, copy: urls.join('\r\n') } : fail('暂无可用的备用镜像链接。');
+  if (message.type === 'copy_cli') {
+    const result = findEntry(id);
+    return result ? exportRow(result, route, await prefs.get(), 'cli') : fail('请重新解析文件后再试。');
   }
-  if (message.type === 'copy_direct') {
-    const url = safeUrl(result.source.url);
-    return url ? { ok: true, copy: url.href } : fail('直链地址无效。');
-  }
-  const dir = message.batchSaveDir;
-  if (dir !== undefined && !validDirectory(dir)) return fail('请输入有效的绝对下载目录。');
-  const settings = await prefs.get();
-  if (message.type === 'push') {
-    return rpcExporter(message.target) ? exportRow(result, route, settings, message.target, dir) : fail('所选下载器无效。');
-  }
-  if (message.type === 'export' || message.type === 'copy_cli') {
-    return exportRow(result, route, settings, message.type === 'copy_cli' ? 'cli' : settings.exporter, dir);
-  }
-  const submission = await queue.submit(route, tab, id, result.file, result.source, dir || settings.engine.downloadDir);
-  if (submission === 'submitted') return { ok: true };
-  if (submission === 'offline') {
-    if (settings.debug.enabled) return fail('无法连接调试下载引擎，请检查扩展设置。');
-    return { ok: false, engineOffline: true, error: '无法连接本地下载引擎，请安装或重新注册引擎。' };
-  }
-  return fail('本地下载引擎无法接收该任务，请检查文件名、保存目录或 LinkSwift 下载队列。');
+  return fail('无效操作。');
 }
 
 async function updateTempFile(
@@ -352,13 +379,14 @@ async function updateTempFile(
     return fail('请重新解析分享文件后再试。');
   }
   const projection = await loadProjection(route, page.tab, page.document, false);
-  const [result] = await resolveProvider(route, page.tab, projection, [entry.result.file], fetcher, {
+  const results = await resolveProvider(route, page.tab, projection, [entry.result.file], fetcher, {
     saveShareToDrive: true, refresh: true,
   });
-  if (!result) return fail('未能解析转存文件。');
-  // Retain the actionable row when credentials or the copy request fail.
-  if (result.error && !result.file.tempSaved) return { ok: true, rows: [publicRow(id, result)] };
-  return { ok: true, rows: await rememberRows([{ id, result }], page) };
+  if (!results.length) return fail('未能解析转存文件。');
+  const rows = await rememberRows(results.map((result, index) => ({
+    id: index === 0 ? id : crypto.randomUUID(), result,
+  })), page);
+  return { ok: true, rows, ...(rows.length > 1 ? { downloadPlan: await downloadPlan(await prefs.get()) } : {}) };
 }
 
 async function dispatch(value: unknown, sender: chrome.runtime.MessageSender): Promise<ReplyData> {
@@ -373,16 +401,22 @@ async function dispatch(value: unknown, sender: chrome.runtime.MessageSender): P
   if (message.type === 'engine.probe') return engineStatus();
   if (message.type === 'queue') return { ok: true, jobs: await queue.list() };
   if (message.type === 'settings') return { ok: true, settings: await prefs.get() };
-  if (message.type === 'pick_directory') return chooseDirectory(message, true);
+  if (message.type === 'pick_directory') return chooseDirectory(message);
   if (message.type === 'rpc.test') return testRpc(message.target, message.draft);
   if (message.type === 'settings.update') {
     if (invalidDirectoryPatch(message.patch)) return fail('请输入有效的绝对下载目录。');
+    let secret: { key: RpcExporter | 'debug'; value: string } | undefined;
     if (message.secret !== undefined) {
       const { key, value } = object(message.secret);
       if ((!rpcExporter(key) && key !== 'debug') || !validSecret(value)) return fail('连接密钥无效。');
-      return { ok: true, settings: await prefs.update(message.patch, { key, value }) };
+      secret = { key, value };
     }
-    return { ok: true, settings: await prefs.update(message.patch) };
+    try {
+      return { ok: true, settings: await prefs.update(message.patch, secret) };
+    } catch (error) {
+      if (error instanceof InvalidIdmClientId) return fail(error.message);
+      throw error;
+    }
   }
   if (!isUUID(message.jobId)) return fail('无效的任务 ID。');
   if (message.type === 'chunks' && typeof message.from === 'number' && Number.isSafeInteger(message.from) && message.from >= 0) {

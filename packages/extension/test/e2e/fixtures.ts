@@ -18,7 +18,7 @@ type Extension = {
   context: BrowserContext;
   worker: Worker;
   id: string;
-  openUI: (path: 'sidepanel.html' | 'popup.html') => Promise<Page>;
+  openUI: (path: 'sidepanel.html' | 'popup.html' | 'sidepanel.html?tab=settings' | 'popup.html#settings') => Promise<Page>;
   profile: string;
 };
 

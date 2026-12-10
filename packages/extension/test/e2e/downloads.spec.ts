@@ -14,9 +14,9 @@ const unicode = getFixture('unicode')!;
 async function download(page: Page, worker: Worker, file: typeof large) {
   await page.locator(`[data-file-id="${file.id}"]`).getByRole('checkbox').check();
   await clickToolbar(worker, page, 'button.primary');
-  await clickToolbar(worker, page, 'li .actions button:first-child');
   await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text)
-    .toBe('已加入 LinkSwift 下载队列。');
+    .toBe(`已加入下载队列：${file.name}`);
+  expect(await toolbar(worker, page, 'dialog[open]')).toBeNull();
 }
 
 function queueJob(ui: Page, name: string) {
@@ -190,6 +190,12 @@ test('expands Aliyun blocked share folders, saves to /LinkSwift转存, batch-dow
   void nativeHost;
   const customDir = await mkdtemp(join(tmpdir(), 'linkswift-e2e-custom-'));
   try {
+    const settings = await extension.openUI('sidepanel.html?tab=settings');
+    await settings.getByLabel('默认下载目录', { exact: true }).fill(customDir);
+    await settings.getByRole('button', { name: '保存设置' }).click();
+    await expect(settings.getByText('设置已保存。')).toBeVisible();
+    await settings.close();
+
     const page = await extension.context.newPage();
     await page.goto(`${drive.origin}/s/fixtureShare?case=share-blocked`);
     await page.locator('[data-file-id="folder"]').getByRole('checkbox').check();
@@ -199,12 +205,11 @@ test('expands Aliyun blocked share folders, saves to /LinkSwift转存, batch-dow
       .toBe('全部转存并取链');
     await clickToolbar(extension.worker, page, '[data-action="save-all"]');
     await expect.poll(async () => (await toolbar(extension.worker, page, '.status'))?.text)
-      .toBe('已转存并取链 2 个文件。');
+      .toBe('已转存并获取直链。');
 
-    await setToolbarInput(extension.worker, page, '.directory-control input', customDir);
     await clickToolbar(extension.worker, page, '[data-action="download-all"]');
     await expect.poll(async () => (await toolbar(extension.worker, page, '.status'))?.text)
-      .toBe('已加入队列 2 个文件。');
+      .toBe('已加入下载队列：2 个文件');
 
     const ui = await extension.openUI('sidepanel.html');
     await expect(queueJob(ui, one.name).locator('p')).toHaveText(/^已完成 ·/, { timeout: 15_000 });
@@ -214,7 +219,7 @@ test('expands Aliyun blocked share folders, saves to /LinkSwift转存, batch-dow
 
     await clickToolbar(extension.worker, page, '[data-action="clean-all"]');
     await expect.poll(async () => (await toolbar(extension.worker, page, '.status'))?.text)
-      .toBe('已清理 2 个文件。');
+      .toBe('转存副本已移至回收站。');
     expect(drive.records.replay.filter(({ provider, path }) => provider === 'aliyun' && path === '/v2/recyclebin/trash'))
       .toHaveLength(2);
   } finally {
@@ -223,19 +228,24 @@ test('expands Aliyun blocked share folders, saves to /LinkSwift转存, batch-dow
 });
 
 test('persists RPC secrets, tests Aria2 connection, and batch-pushes folders with Referer and custom dir', async ({ drive, extension }) => {
-  const ui = await extension.openUI('sidepanel.html');
-  await ui.getByRole('tab', { name: '设置' }).click();
-  await ui.getByLabel('RPC 下载器').selectOption('aria2');
+  const ui = await extension.openUI('sidepanel.html?tab=settings');
+  await expect(ui.getByLabel('下载模式')).toHaveValue('auto');
+  await expect(ui.getByLabel('自动模式的外部下载器')).toHaveValue('none');
+  await ui.getByLabel('自动模式的外部下载器').selectOption('aria2');
   const activeRpc = ui.locator('.settings-fields:visible');
   await activeRpc.getByLabel('本地 RPC 接口地址').fill(`${drive.origin}/jsonrpc`);
-  await activeRpc.getByLabel('导出器密钥或 IDM 客户端 ID').fill('fixture-aria2-key');
+  await activeRpc.getByLabel('导出器密钥').fill('fixture-aria2-key');
+  await activeRpc.getByLabel('下载保存目录', { exact: true }).fill('/tmp/aria2-batch');
   await activeRpc.getByRole('button', { name: '测试连接' }).click();
   await expect(activeRpc.getByText('已连接 · Aria2 1.37.0')).toBeVisible();
   await ui.getByRole('button', { name: '保存设置' }).click();
   await expect(ui.getByText('设置已保存。')).toBeVisible();
 
   await ui.reload();
-  await ui.getByRole('tab', { name: '设置' }).click();
+  await expect(ui.getByRole('tab', { name: '设置' })).toHaveAttribute('aria-selected', 'true');
+  await expect(ui.getByLabel('自动模式的外部下载器')).toHaveValue('aria2');
+  await expect(activeRpc.getByLabel('下载保存目录', { exact: true })).toHaveValue('/tmp/aria2-batch');
+  await expect(activeRpc.getByLabel('导出器密钥')).toHaveValue('');
   await ui.locator('.settings-fields:visible').getByRole('button', { name: '测试连接' }).click();
   await expect(ui.locator('.settings-fields:visible').getByText('已连接 · Aria2 1.37.0')).toBeVisible();
 
@@ -243,17 +253,11 @@ test('persists RPC secrets, tests Aria2 connection, and batch-pushes folders wit
   await page.goto(`${drive.origin}/ui/aliyun/home`);
   await page.locator('[data-file-id="folder"]').getByRole('checkbox').check();
   await clickToolbar(extension.worker, page, 'button.primary');
-  await expect.poll(async () => (await toolbar(extension.worker, page, '[data-action="push-all"]'))?.text)
-    .toBe('全部推送至下载器');
-
-  await clickToolbar(extension.worker, page, '.modal-controls > button');
-  await expect.poll(async () => (await toolbar(extension.worker, page, '.modal-controls .connection-status'))?.text)
-    .toBe('已连接 · Aria2 1.37.0');
-
-  await setToolbarInput(extension.worker, page, '.directory-control input', '/tmp/aria2-batch');
-  await clickToolbar(extension.worker, page, '[data-action="push-all"]');
-  await expect.poll(async () => (await toolbar(extension.worker, page, '.status'))?.text)
-    .toBe('已推送 2 个文件。');
+  await expect.poll(async () => (await toolbar(extension.worker, page, '[data-action="download-all"]'))?.text)
+    .toBe('全部推送至 Aria2');
+  expect(await toolbar(extension.worker, page, 'dialog select, dialog .directory-control')).toBeNull();
+  await clickToolbar(extension.worker, page, '[data-action="download-all"]');
+  await expect.poll(async () => (await toolbar(extension.worker, page, '.status'))?.text).toBe('已推送至 Aria2：2 个文件');
 
   const addCalls = drive.records.rpc.filter(({ method, body }) =>
     method === 'POST' && (body as { method?: string })?.method === 'aria2.addUri');
@@ -268,22 +272,85 @@ test('persists RPC secrets, tests Aria2 connection, and batch-pushes folders wit
       dir: '/tmp/aria2-batch/课堂文件夹/子目录', out: unicode.name, referer: `${drive.origin}/`,
     })],
   });
+
+  await ui.getByLabel('下载模式').selectOption('engine');
+  await ui.getByRole('button', { name: '保存设置' }).click();
+  await expect(ui.getByText('设置已保存。')).toBeVisible();
+  await ui.reload();
+  await expect(ui.getByLabel('下载模式')).toHaveValue('engine');
+  await expect(ui.getByLabel('自动模式的外部下载器')).toHaveValue('aria2');
 });
 
-async function setToolbarInput(worker: Worker, page: Page, selector: string, value: string) {
-  await worker.evaluate(async ({ url, selector, value }) => {
-    const [tab] = await chrome.tabs.query({ url });
-    if (tab?.id === undefined) throw new Error('Missing tab');
-    await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: ({ selector, value }) => {
-        const host = document.querySelector<HTMLElement>('linkswift-toolbar');
-        const input = host && chrome.dom.openOrClosedShadowRoot(host)?.querySelector<HTMLInputElement>(selector);
-        if (!input) throw new Error('Missing input ' + selector);
-        input.value = value;
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      },
-      args: [{ selector, value }],
-    });
-  }, { url: page.url(), selector, value });
-}
+test('automatically copies a single resolved URL and opens a compact checkbox list for a batch', async ({ drive, extension }) => {
+  const { context, worker } = extension;
+  const page = await context.newPage();
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: drive.origin });
+  await page.goto(`${drive.origin}/ui/mockdrive/home`);
+  const first = page.locator('[data-file-id=one]').getByRole('checkbox');
+  const second = page.locator('[data-file-id=unicode]').getByRole('checkbox');
+
+  await first.check();
+  await clickToolbar(worker, page, 'button.primary');
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toContain(`已自动复制下载链接：${one.name}`);
+  expect(await toolbar(worker, page, 'dialog[open]')).toBeNull();
+  const readClipboard = () => page.evaluate(() => navigator.clipboard.readText());
+  expect(await readClipboard()).toContain(`${drive.origin}/files/one`);
+  expect(drive.records.rpc).toHaveLength(0);
+
+  await second.check();
+  await clickToolbar(worker, page, 'button.primary');
+  await expect.poll(() => toolbar(worker, page, 'dialog[open] h2')).toMatchObject({ text: '批量下载（2 个文件）' });
+  await expect.poll(() => toolbar(worker, page, '.batch-bar button')).toMatchObject({ text: '批量复制直链' });
+  expect(await toolbar(worker, page, 'dialog select, dialog .directory-control, dialog .engine-guide')).toBeNull();
+  await clickToolbar(worker, page, 'li:nth-child(2) input');
+  await clickToolbar(worker, page, '.batch-bar button');
+  await expect.poll(() => readClipboard()).toContain(`${drive.origin}/files/unicode`);
+  expect((await readClipboard()).split('\n')).toHaveLength(1);
+  await clickToolbar(worker, page, '.batch-bar input');
+  await clickToolbar(worker, page, '.batch-bar button');
+  await expect.poll(async () => (await readClipboard()).split('\n').map((link) => new URL(link).pathname))
+    .toEqual(['/files/unicode', '/files/one']);
+});
+
+test('pushes a single file directly to configured Motrix and offers clipboard fallback on failure', async ({ drive, extension }) => {
+  const { context, worker } = extension;
+  const settings = await extension.openUI('popup.html#settings');
+  await settings.getByLabel('自动模式的外部下载器').selectOption('motrix');
+  const rpc = settings.locator('.settings-fields:visible');
+  await rpc.getByLabel('本地 RPC 接口地址').fill(`${drive.origin}/jsonrpc`);
+  await settings.getByRole('button', { name: '保存设置' }).click();
+  await expect(settings.getByText('设置已保存。')).toBeVisible();
+
+  const page = await context.newPage();
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: drive.origin });
+  await page.goto(`${drive.origin}/ui/mockdrive/home`);
+  await page.locator('[data-file-id=one]').getByRole('checkbox').check();
+  await clickToolbar(worker, page, 'button.primary');
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toBe(`已推送至 Motrix：${one.name}`);
+  expect(await toolbar(worker, page, 'dialog[open]')).toBeNull();
+  expect(drive.records.rpc).toHaveLength(1);
+  expect(drive.records.rpc[0]).toMatchObject({ body: { method: 'aria2.addUri' } });
+
+  // The endpoint remains loopback-restricted. This route returns HTTP 404 to RPC.
+  await rpc.getByLabel('本地 RPC 接口地址').fill(`${drive.origin}/rpc-unavailable`);
+  await settings.getByRole('button', { name: '保存设置' }).click();
+  await expect(settings.getByText('设置已保存。')).toBeVisible();
+  await page.bringToFront();
+  await clickToolbar(worker, page, 'button.primary');
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toBe('导出失败：导出器返回异常状态码。');
+  expect(await toolbar(worker, page, 'dialog[open]')).toBeNull();
+  expect(await toolbar(worker, page, '.feedback .actions button:nth-child(2)')).toMatchObject({ text: '重试' });
+  const [opened] = await Promise.all([
+    context.waitForEvent('page'),
+    clickToolbar(worker, page, '.feedback .actions button:nth-child(3)'),
+  ]);
+  await expect(opened).toHaveURL(`chrome-extension://${extension.id}/sidepanel.html?tab=settings`);
+  await expect(opened.getByLabel('自动模式的外部下载器')).toHaveValue('motrix');
+  await opened.close();
+  await page.bringToFront();
+  expect(await toolbar(worker, page, '.feedback .actions button:first-child')).toMatchObject({ text: '复制直链' });
+  await clickToolbar(worker, page, '.feedback .actions button:first-child');
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain(`${drive.origin}/files/one`);
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text)
+    .toBe(`已复制下载链接：${one.name}（下载需要额外请求头或 Cookie）`);
+});

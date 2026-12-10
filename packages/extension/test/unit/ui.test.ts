@@ -37,6 +37,12 @@ function input(label: string) {
   if (!node) throw new Error('Missing input ' + label);
   return node;
 }
+function selectByLabel(text: string) {
+  const label = [...document.querySelectorAll('label')].find((node) => node.firstElementChild?.textContent === text);
+  const select = label?.querySelector('select');
+  if (!select) throw new Error('Missing select ' + text);
+  return select;
+}
 function change(select: HTMLSelectElement | HTMLInputElement, value: string) {
   select.value = value;
   select.dispatchEvent(new Event('change', { bubbles: true }));
@@ -87,9 +93,10 @@ describe('extension tabs and downloads', () => {
     let connected = false;
     await mount((message) => message.type === 'engine.probe' ?
       { ok: true, engine: { connected, hostName: 'org.linkswift.engine', extensionId } } : { ok: true });
-    await vi.waitFor(() => expect(get('.engine-status').textContent).toBe('下载引擎未连接'));
-    button('安装下载引擎').click();
-    const guide = get<HTMLDetailsElement>('.engine-guide');
+    await openSettings();
+    await vi.waitFor(() => expect(get('#settings-panel .engine-status').textContent).toBe('下载引擎未连接'));
+    const guide = get<HTMLDetailsElement>('#settings-panel .engine-guide');
+    guide.querySelector('summary')!.click();
     expect(guide.open).toBe(true);
     expect(get('#settings-tab').getAttribute('aria-selected')).toBe('true');
     const instructions = guide.querySelector('ol')?.textContent;
@@ -277,27 +284,59 @@ describe('settings', () => {
     }));
   });
 
+  it.each(['?tab=settings', '#settings'])('opens Settings directly from %s', async (suffix) => {
+    history.replaceState({}, '', '/sidepanel.html' + suffix);
+    await mount();
+    expect(get('#settings-tab').getAttribute('aria-selected')).toBe('true');
+    expect(get<HTMLElement>('#queue-panel').hidden).toBe(true);
+    await vi.waitFor(() => expect(selectByLabel('下载模式').value).toBe('auto'));
+    expect(selectByLabel('自动模式的外部下载器').value).toBe('none');
+  });
+
+  it('saves mode and configured IDM together and surfaces a missing or invalid client ID', async () => {
+    await mount((message) => message.type === 'settings.update' && !message.secret
+      ? { ok: false, error: '请输入有效的 IDM Client ID。' } : { ok: true });
+    await openSettings();
+    change(selectByLabel('下载模式'), 'browser');
+    change(selectByLabel('自动模式的外部下载器'), 'idm');
+    submit();
+    await vi.waitFor(() => expect(get('.save-feedback').textContent).toBe('请输入有效的 IDM Client ID。'));
+    input('IDM Client ID').value = 'invalid/id';
+    submit();
+    expect(get('.save-feedback').textContent).toContain('仅限字母');
+    expect(send.mock.calls.filter(([message]) => message.type === 'settings.update')).toHaveLength(1);
+
+    input('IDM Client ID').value = 'fixture-id_1';
+    submit();
+    await vi.waitFor(() => expect(get('.save-feedback').textContent).toBe('设置已保存。'));
+    expect(send).toHaveBeenLastCalledWith({
+      type: 'settings.update', patch: expect.objectContaining({ downloadMode: 'browser', externalDownloader: 'idm' }),
+      secret: { key: 'idm', value: 'fixture-id_1' },
+    });
+    expect(input('IDM Client ID').value).toBe('');
+  });
+
   it('keeps endpoint, directory, username and secret drafts across RPC targets and saves them', async () => {
     await mount();
     await openSettings();
-    const rpc = get<HTMLSelectElement>('section.settings-group select');
+    const rpc = selectByLabel('RPC 下载器');
     change(rpc, 'bitcomet');
     input('本地 RPC 接口地址').value = 'http://127.0.0.1:9001/api';
     input('下载保存目录').value = '/tmp/draft-directory';
     input('比特彗星用户名').value = 'draft-user';
-    input('导出器密钥或 IDM 客户端 ID').value = 'bitcomet-secret';
+    input('导出器密钥').value = 'bitcomet-secret';
 
     change(rpc, 'idm');
     expect(document.body.textContent).toContain(idmDirectoryNotice);
     expect(() => input('下载保存目录')).toThrow();
-    expect(input('导出器密钥或 IDM 客户端 ID').value).toBe('');
-    input('导出器密钥或 IDM 客户端 ID').value = 'idm-secret';
+    expect(input('IDM Client ID').value).toBe('');
+    input('IDM Client ID').value = 'idm-secret';
     change(rpc, 'bitcomet');
 
     expect(input('本地 RPC 接口地址').value).toBe('http://127.0.0.1:9001/api');
     expect(input('下载保存目录').value).toBe('/tmp/draft-directory');
     expect(input('比特彗星用户名').value).toBe('draft-user');
-    expect(input('导出器密钥或 IDM 客户端 ID').value).toBe('bitcomet-secret');
+    expect(input('导出器密钥').value).toBe('bitcomet-secret');
 
     submit();
     await vi.waitFor(() => expect(get('.save-feedback').textContent).toBe('设置已保存。'));
@@ -314,8 +353,8 @@ describe('settings', () => {
       : { ok: true });
     await openSettings();
 
-    const exporter = get<HTMLSelectElement>('label.exporter select');
-    const rpc = get<HTMLSelectElement>('section.settings-group select');
+    const exporter = selectByLabel('自动模式的外部下载器');
+    const rpc = selectByLabel('RPC 下载器');
     expect(exporter.querySelector('option[value="motrix"]')?.textContent).toBe('Motrix');
     expect(rpc.querySelector('option[value="motrix"]')?.textContent).toBe('Motrix');
     const note = 'Motrix 默认监听 16800 端口，RPC 密钥可在 Motrix 设置中查看；测试连接或推送前请先启动 Motrix。';
@@ -328,7 +367,7 @@ describe('settings', () => {
     expect(input('本地 RPC 接口地址').value).toBe('http://127.0.0.1:16800/jsonrpc');
     expect(input('下载保存目录').value).toBe('');
     expect(region.textContent).not.toContain('比特彗星用户名');
-    input('导出器密钥或 IDM 客户端 ID').value = 'motrix-draft';
+    input('导出器密钥').value = 'motrix-draft';
     button('测试连接', region).click();
     await vi.waitFor(() => expect(region.textContent).toContain('已连接 · Motrix · Aria2 1.37.0'));
     expect(send).toHaveBeenCalledWith({

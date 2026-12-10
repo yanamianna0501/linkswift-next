@@ -1,13 +1,13 @@
 import { credentialLabels, directoryControl, idmDirectoryNotice, rpcNames } from '../shared/download-controls';
+import type { engineInstallGuide } from '../shared/engine-install';
 import type { ReplyData, SettingsDirectoryUpdate, UIMessage } from '../shared/messages';
 import { profile } from '../shared/routes';
-import { invalidDirectoryPatch, rpcExporters } from '../worker/settings';
-import type { CredentialMode, DirectoryTarget, Exporter, Settings, SettingsPatch } from '../worker/settings';
+import { invalidDirectoryPatch, rpcExporter, rpcExporters, validIdmClientId } from '../worker/settings';
+import type { CredentialMode, DirectoryTarget, DownloadMode, ExternalDownloader, Settings, SettingsPatch } from '../worker/settings';
 
-const names: Record<Exporter, string> = {
-  cli: '命令行 (CLI)',
-  ...rpcNames,
-};
+const modeLabels: Record<DownloadMode, string> = { auto: '自动', engine: 'Go 下载引擎', browser: '浏览器' };
+const externalLabels: Record<ExternalDownloader, string> = { none: '不使用外部下载器', ...rpcNames };
+type EngineGuide = ReturnType<typeof engineInstallGuide>;
 type Send = (message: UIMessage) => Promise<ReplyData>;
 export type SettingsPanel = HTMLElement & { onlinkswiftDirectory?: (update: SettingsDirectoryUpdate) => void };
 
@@ -57,18 +57,18 @@ function note(text: string) {
   return node;
 }
 
-export async function loadSettings(panel: SettingsPanel, send: Send, guide: HTMLElement) {
+export async function loadSettings(panel: SettingsPanel, send: Send, guide: EngineGuide) {
   panel.setAttribute('aria-busy', 'true');
   const state = document.createElement('p');
   state.className = 'panel-state';
   state.setAttribute('role', 'status');
   state.textContent = '正在加载设置…';
-  panel.replaceChildren(guide, state);
+  panel.replaceChildren(state);
   let error: string;
   try {
     const result = await send({ type: 'settings' });
     if (result.ok && result.settings) {
-      renderSettings(panel, result.settings, send, state);
+      renderSettings(panel, result.settings, send, state, guide);
       return;
     }
     error = result.ok ? '未收到设置。' : result.error;
@@ -86,12 +86,15 @@ export async function loadSettings(panel: SettingsPanel, send: Send, guide: HTML
   panel.append(retry);
 }
 
-function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, state: HTMLElement) {
+function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, state: HTMLElement, guide: EngineGuide) {
   let settings = initial;
   const form = document.createElement('form');
   const controls = document.createElement('fieldset');
-  const exporter = select('导出方式', names, settings.exporter);
-  exporter.wrapper.className = 'exporter settings-group';
+  const routing = group('下载方式');
+  const mode = select('下载模式', modeLabels, settings.downloadMode);
+  const external = select('自动模式的外部下载器', externalLabels, settings.externalDownloader);
+  routing.append(mode.wrapper, external.wrapper,
+    note('自动模式优先使用已配置的外部下载器。未配置外部下载器时，使用已连接的 Go 引擎，或复制直链。'));
 
   function directory(label: string, value: string, target: DirectoryTarget) {
     const control = directoryControl(document, label, value, settings.recentDirs, async (initialDir) => {
@@ -107,18 +110,18 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   const engine = group('Go 下载引擎');
   const engineDir = directory('默认下载目录', settings.engine.downloadDir, 'engine');
   engineDir.input.placeholder = '留空使用宿主默认目录';
-  engine.append(engineDir.wrapper);
+  engine.append(guide.status, guide.panel, engineDir.wrapper);
 
   const rpc = group('外部下载器 RPC');
   const rpcTarget = select('RPC 下载器', rpcNames,
-    settings.exporter === 'cli' ? 'aria2' : settings.exporter);
+    settings.externalDownloader === 'none' ? 'aria2' : settings.externalDownloader);
   rpc.append(rpcTarget.wrapper);
   const drafts = rpcExporters.map((target) => {
     const current = settings.rpc[target];
     const endpoint = field('本地 RPC 接口地址', current.endpoint);
     const dir = target === 'idm' ? null : directory('下载保存目录', current.directory, `rpc.${target}`);
     const username = field('比特彗星用户名', current.username);
-    const secret = field('导出器密钥或 IDM 客户端 ID', '', 'password');
+    const secret = field(target === 'idm' ? 'IDM Client ID' : '导出器密钥', '', 'password');
     const region = document.createElement('div');
     region.className = 'settings-fields';
     region.append(endpoint.wrapper, dir?.wrapper ?? note(idmDirectoryNotice), secret.wrapper);
@@ -178,9 +181,9 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     for (const { target, region } of drafts) region.hidden = rpcTarget.node.value !== target;
   }
   rpcTarget.node.onchange = showRpcTarget;
-  exporter.node.onchange = () => {
-    if (exporter.node.value === 'cli') return;
-    rpcTarget.node.value = exporter.node.value;
+  external.node.onchange = () => {
+    if (external.node.value === 'none') return;
+    rpcTarget.node.value = external.node.value;
     showRpcTarget();
   };
   showRpcTarget();
@@ -219,7 +222,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   feedback.className = 'save-feedback';
   feedback.setAttribute('role', 'status');
   footer.append(save, feedback);
-  controls.append(exporter.wrapper, rpc, engine, cli, advanced, footer);
+  controls.append(routing, rpc, engine, cli, advanced, footer);
   form.append(controls);
   state.replaceWith(form);
 
@@ -234,9 +237,16 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   };
 
   async function saveSettings() {
-    const target = exporter.node.value as Exporter;
+    const target = external.node.value as ExternalDownloader;
+    const idmDraft = drafts.find(({ target }) => target === 'idm')!;
+    const idmSecret = target === 'idm' && idmDraft.secret.value ? idmDraft.secret.value : undefined;
+    if (idmSecret !== undefined && !validIdmClientId(idmSecret)) {
+      report('请输入有效的 IDM Client ID（仅限字母、数字、下划线和连字符）。', 'error');
+      return;
+    }
     const patch: SettingsPatch = {
-      exporter: target,
+      downloadMode: mode.node.value as DownloadMode,
+      externalDownloader: target,
       forwardCredentials: forward.node.value as CredentialMode,
       persistRpcSecrets: persistSecrets.node.checked,
       cli: {
@@ -269,23 +279,25 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     const debugKeyValue = debug.node.checked ? debugKey.node.value : '';
     let saveError = '无法保存设置。';
     try {
-      if (profile === 'live' && (target !== 'cli' || debug.node.checked || patch.rpc || drafts.some(({ secret }) => secret.value))) {
+      if (profile === 'live' && (rpcExporter(target) || debug.node.checked || patch.rpc || drafts.some(({ secret }) => secret.value))) {
         const granted = await chrome.permissions.request({ origins: ['http://127.0.0.1/*'] });
         if (!granted) {
           report('该连接需要授予本地回环地址（127.0.0.1）访问权限。', 'error');
           return;
         }
       }
-      // Keep the existing single-secret IPC contract and clear only successful writes.
-      const result = await send({ type: 'settings.update', patch });
+      const result = await send({
+        type: 'settings.update', patch, ...(idmSecret ? { secret: { key: 'idm', value: idmSecret } } : {}),
+      });
       if (!result.ok) {
         report(result.error, 'error');
         return;
       }
       if (result.settings) settings = result.settings;
+      if (idmSecret) idmDraft.secret.value = '';
       for (const draft of drafts) {
         if (!draft.secret.value) continue;
-        saveError = names[draft.target] + ' 密钥保存失败。';
+        saveError = rpcNames[draft.target] + ' 密钥保存失败。';
         const saved = await send({
           type: 'settings.update', patch: {}, secret: { key: draft.target, value: draft.secret.value },
         });

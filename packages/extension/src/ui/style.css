@@ -87,8 +87,6 @@ header { justify-content: space-between; }
 .brand img { display: block; }
 .controls, .settings-footer { flex-wrap: wrap; }
 header > button { white-space: nowrap; }
-.engine-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; }
-.engine-bar > button { flex-shrink: 0; white-space: nowrap; }
 .engine-status { min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
 .engine-status[data-tone="success"] { color: var(--success); }
 .engine-status[data-tone="error"] { color: var(--danger); }
@@ -292,7 +290,7 @@ form > fieldset {
 }
 .settings-group { display: grid; gap: 9px; padding: 11px; }
 .settings-group h2 { margin-bottom: 1px; }
-.settings-group label, label.exporter {
+.settings-group label {
   display: grid;
   gap: 4px;
   align-items: center;
