@@ -1,64 +1,157 @@
+<div align="center">
+
+<img src="packages/extension/assets/icons/128.png" width="76" height="76" alt="LinkSwift Next 图标" />
+
 # LinkSwift Next
 
-**LinkSwift Next** 是基于开源项目 [hmjz100/LinkSwift](https://github.com/hmjz100/LinkSwift)（© 2022 hmjz100，上游源自 [syhyz1990/baiduyun](https://github.com/syhyz1990/baiduyun) / 油小猴）重构升级的跨端浏览器下载系统，将原本 9,350 行的单文件油猴脚本拆解为 **TypeScript Chrome MV3 扩展 + Go 高并发本地下载引擎 + 离线 `MockDrive` 测试靶场**。
+**Chrome MV3 隔离扩展 · Go 高并发流式本地下载引擎 · 离线 MockDrive 测试靶场**
 
-本项目延续原仓库的 [GNU Affero General Public License v3.0 or later](LICENSE)（AGPL-3.0-or-later）开源协议。
+将原本 9,350 行单文件油猴脚本重构为现代化跨端浏览器下载系统，支持 9 家主流网盘与 6 种外部下载器/导出方式，全程无全局注入污染、无本地常驻端口、支持断点续传与全文件 SHA-256 校验。
 
----
+[![License: AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-355d90.svg)](LICENSE)
+[![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-355d90.svg)](#二架构设计与核心亮点)
+[![TypeScript](https://img.shields.io/badge/Extension-TypeScript-3178c6.svg)](packages/extension)
+[![Go 1.24+](https://img.shields.io/badge/Engine-Go%201.24%2B-00add8.svg)](engine)
+[![Node 26+](https://img.shields.io/badge/Runtime-Node.js%2026%2B-3c873a.svg)](package.json)
 
-## 一、核心架构与改造亮点
+[界面演示](#一界面演示) · [核心亮点](#二架构设计与核心亮点) · [支持范围](#三目录结构与功能覆盖) · [快速上手](#四快速上手与构建) · [端到端测试](#五端到端自动化验收e2e) · [调试模式](#六引擎调试模式参数)
 
-1. **Chrome MV3 隔离架构（替代单文件油猴注入）**
-   - 取消 `unsafeWindow.SL` 全局暴露与 `@connect *` 宽泛网络声明，区分 `classroom`（严格限制 `127.0.0.1/*`）和 `live`（仅列出 9 家目标网盘精确域名）双构建配置。
-   - 界面注入采用 **Closed Shadow DOM** 与纯 DOM API（`textContent` / `URL` 协议校验），彻底拦截恶意文件名引发的 DOM XSS；移除 `new Function` 动态执行与第三方外部 CDN 运行时依赖。
-   - 后台 Service Worker 通过 `chrome.cookies` 安全提取包括 `HttpOnly` 在内的受控会话凭证，日志模块自动脱敏 `Cookie`、`Authorization` 与签名参数。
-   - 内置独立 Popup 与 Side Panel（4 Hz 实时进度条、分片详情、暂停/恢复/取消与导出设置），替代跳转第三方网页配置 RPC 密钥的旧设计。
+<br />
 
-2. **Go 高并发流式本地下载引擎（替代浏览器内存 Blob 拼装）**
-   - 默认通过 **Chrome Native Messaging**（`stdin`/`stdout` 4 字节小端长度前缀 + JSON）按需拉起，**零本地端口监听**；可选开启 `--debug-http` 调试模式（`127.0.0.1` 绑定 + 启动随机 Bearer Secret + `Origin`/`Host` 严格校验）。
-   - Probe 阶段发送 `GET Range: bytes=0-0` 校验 `206`、`Content-Range` 与强 `ETag`，不支持分片或 0 字节文件自动安全降级；固定 4 MiB 分片 + 64 KiB 复用写缓冲 + `os.File.WriteAt` 磁盘写入。
-   - 严格三级并发上限：**全局 16 / 单源 8 / 单任务 4**；退避重试（`408/429/5xx`）先释放调度槽位再休眠并尊重 `Retry-After`；重定向最多 5 跳且跨 Origin 自动剥离 `Cookie`/`Authorization`/`Referer`。
-   - 原子持久化 Checkpoint（先 `Sync` `.part` 分片数据再更新完成位图），支持进程重启后无缝断点续传；完成后校验全文件 `SHA-256`，再通过硬链接或同卷禁止覆盖的重命名发布。
+<img src="docs/screenshots/hero-showcase.png" alt="LinkSwift Next 界面总览：网盘页内批量弹窗、侧边栏实时下载队列与深色模式设置中心" width="100%" />
 
-3. **原仓库缺陷修复清单**
-   - 修复阿里云盘批量取链响应写入整批文件导致链接覆盖的问题；
-   - 修复移动云盘 `Mcloud-Sign` 密钥前导 `"undefined"` 拼接与未定义 `getShareLink` 引用；
-   - 修复天翼云盘空选区回退 `undefined` 直接读取 `.length` 报错；
-   - 修复迅雷云盘 `get.mirror` 拼写错误（原为 `morror`）与未定义 `getAccessToken` 刷新分支；
-   - 修复光鸭云盘空键写入 `localStorage` 与 `init` 传参缺失；
-   - 修复百度云盘分享接口 `$bdstoken=` 查询串拼写错误；
-   - 修复 `base.setValue` 嵌套对象未初始化赋值及比特彗星 Web UI 异常吞错返回成功的问题。
+</div>
 
 ---
 
-## 二、目录结构与功能覆盖
+> **开源致谢与协议说明**  
+> **LinkSwift Next** 基于开源项目 [hmjz100/LinkSwift](https://github.com/hmjz100/LinkSwift)（© 2022 hmjz100，上游源自 [syhyz1990/baiduyun](https://github.com/syhyz1990/baiduyun) / 油小猴）重构升级，延续原仓库的 [GNU Affero General Public License v3.0 or later](LICENSE)（AGPL-3.0-or-later）开源协议。
+
+---
+
+## 一、界面演示
+
+> 以下均为真实 Chromium + MV3 扩展 + `MockDrive` 渲染截图，随 GitHub 浅色 / 深色主题自动切换。
+
+### 1. 网盘页内注入与批量下载弹窗
+
+在支持的网盘页面工具栏内通过 **Closed Shadow DOM** 注入 `LinkSwift` 入口；单文件一键触发下载或自动复制回退，多文件展开紧凑勾选列表。所有文件名均以纯 `textContent` 渲染（下图中 `<img src=x onerror=window.__xss=1>` 按字面量安全显示，彻底杜绝 DOM XSS）。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/batch-modal-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/batch-modal-light.png" />
+  <img src="docs/screenshots/batch-modal-light.png" alt="网盘页内注入工具条与 Closed Shadow DOM 批量下载弹窗" width="100%" />
+</picture>
+
+### 2. 侧边栏实时下载队列与分片详情
+
+内置独立 Popup 与 Side Panel，以 **4 Hz** 刷新下载进度、速率、剩余时间与分片计数，支持暂停 / 继续 / 取消与分页查看每个分片的字节区间、传输状态和重试次数。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/queue-chunks-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/queue-chunks-light.png" />
+  <img src="docs/screenshots/queue-chunks-light.png" alt="侧边栏实时下载队列与分片详情弹窗" width="100%" />
+</picture>
+
+### 3. 一站式设置中心与引擎连接引导
+
+统一收敛下载模式、外部下载器 RPC（Aria2 / Motrix / ABDM / IDM / BitComet）实时连通测试、Go 引擎状态检测与跨平台注册指引、系统目录选择及吸底保存栏，不再跳转外部第三方网页配置密钥。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/settings-light.png" />
+  <img src="docs/screenshots/settings-light.png" alt="设置中心：下载路由、Motrix RPC 连接测试、Go 引擎状态与吸底保存栏" width="100%" />
+</picture>
+
+### 4. 离线 MockDrive 靶场与本地 OAuth 授权流
+
+自带零重依赖的 `MockDrive` 离线模拟网盘，完整模拟 10 家网盘路由、HttpOnly Cookie、Referer 校验、故障注入与严格 CSP（`style-src 'self'`）下的本地 OAuth 授权确认流，无需真实网盘账号即可端到端验收。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mockdrive-oauth-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/mockdrive-oauth-light.png" />
+  <img src="docs/screenshots/mockdrive-oauth-light.png" alt="MockDrive 离线模拟网盘与本地 OAuth 授权页" width="100%" />
+</picture>
+
+---
+
+## 二、架构设计与核心亮点
+
+```mermaid
+flowchart LR
+  subgraph Browser["Chrome / Chromium (MV3)"]
+    CS["Content Script\nClosed Shadow DOM 工具条与批量弹窗"]
+    UI["Popup / Side Panel\n4 Hz 队列 · 分片详情 · 设置中心"]
+    SW["Service Worker\n9+1 适配器 · chrome.cookies · 路由调度"]
+    CS <--> SW
+    UI <--> SW
+  end
+
+  SW -- "Native Messaging (stdio)\n零本地端口监听" --> Engine["Go 下载引擎 (linkswift-host)\n4 MiB 分片 · 并发 16/8/4 · 原子断点 · SHA-256"]
+  SW -- "可选本地 RPC" --> RPC["外部下载器\nAria2 · Motrix · ABDM · IDM · BitComet"]
+  SW -- "自动回退" --> Fallback["浏览器下载 / 剪贴板直链 & CLI"]
+  Engine -- "Range 分片流式拉取" --> Drive["真实网盘 / 离线 MockDrive"]
+```
+
+### 1. Chrome MV3 隔离架构（替代单文件油猴注入）
+- **最小权限隔离**：取消 `unsafeWindow.SL` 全局暴露与 `@connect *` 宽泛声明，提供 `classroom`（严格限定 `127.0.0.1/*`）与 `live`（仅列出 9 家目标网盘精确域名）双构建配置。
+- **DOM XSS 防护**：注入界面采用 **Closed Shadow DOM** 与纯 DOM API（`textContent` / `URL` 协议白名单校验），移除 `new Function` 动态执行与第三方外部 CDN 运行时依赖。
+- **凭证安全与日志脱敏**：后台 Service Worker 通过 `chrome.cookies` 安全提取包括 `HttpOnly` 在内的受控会话凭证，日志模块自动脱敏 `Cookie`、`Authorization` 与签名参数。
+- **流式体验闭环**：默认采用**自动模式**——优先推送至已配置的外部下载器，其次使用已连接的 Go 下载引擎，否则自动复制直链至剪贴板；亦可在设置中显式锁定 Go 引擎或浏览器下载。
+
+### 2. Go 高并发流式本地下载引擎（替代浏览器内存 Blob 拼装）
+- **按需拉起、零常驻端口**：默认经 **Chrome Native Messaging**（`stdin`/`stdout` 4 字节小端长度前缀 + JSON）通信；仅在手动传入 `--debug-http` 时启用受限回环调试通道（`127.0.0.1` 绑定 + 启动随机 Bearer Secret + `Origin`/`Host` 校验）。
+- **流式分片与安全降级**：Probe 阶段发送 `GET Range: bytes=0-0` 校验 `206`、`Content-Range` 与强 `ETag`，不支持分片或 0 字节文件自动降级；固定 4 MiB 分片 + 64 KiB 复用写缓冲 + `os.File.WriteAt` 落盘。
+- **三级并发与智能重试**：严格限制 **全局 16 / 单源 8 / 单任务 4**；遇到 `408 / 429 / 5xx` 先释放调度槽位再退避休眠并遵循 `Retry-After`；重定向最多 5 跳，跨 Origin 自动剥离 `Cookie` / `Authorization` / `Referer`。
+- **原子断点与完整性发布**：先 `Sync` `.part` 分片数据再更新完成位图，支持进程重启后无缝续传；下载完成后校验全文件 `SHA-256`，再以硬链接或同卷防覆盖重命名发布。
+
+<details>
+<summary><strong>查看原仓库历史缺陷修复清单（7 项）</strong></summary>
+
+1. 修复阿里云盘批量取链响应写入整批文件导致链接覆盖的问题；
+2. 修复移动云盘 `Mcloud-Sign` 密钥前导 `"undefined"` 拼接与未定义 `getShareLink` 引用；
+3. 修复天翼云盘空选区回退 `undefined` 直接读取 `.length` 报错；
+4. 修复迅雷云盘 `get.mirror` 拼写错误（原为 `morror`）与未定义 `getAccessToken` 刷新分支；
+5. 修复光鸭云盘空键写入 `localStorage` 与 `init` 传参缺失；
+6. 修复百度云盘分享接口 `$bdstoken=` 查询串拼写错误；
+7. 修复 `base.setValue` 嵌套对象未初始化赋值及比特彗星 Web UI 异常吞错返回成功的问题。
+
+</details>
+
+---
+
+## 三、目录结构与功能覆盖
 
 | 目录 | 说明 |
 | :--- | :--- |
-| `packages/protocol/` | TypeScript 协议类型、JSON Schema v1 及 TS/Go 共用的合法/非法消息夹具 |
-| `packages/extension/` | MV3 扩展源码（Content Script、受限 MAIN 桥接、Service Worker、UI、9+1 适配器、6 个导出选项、单测与 E2E） |
-| `engine/` | Go 本地下载引擎（`ipc`、`httpdbg`、`policy`、`probe`、`queue`、`fetch`、`checkpoint`、`verify`）、集成测试与安装脚本 |
-| `mock-drive/` | 零重依赖 Node.js 离线模拟网盘靶场（含 OAuth/HttpOnly/Referer/XSS 测试用例、13 种流故障模式与 RPC 桩） |
+| `packages/protocol/` | TypeScript 协议类型、JSON Schema v1 及 TS / Go 共用的合法与非法消息夹具 |
+| `packages/extension/` | MV3 扩展源码（Content Script、受限 MAIN 桥接、Service Worker、UI、9+1 适配器、6 种导出器、单测与 E2E） |
+| `engine/` | Go 本地下载引擎（`ipc`、`httpdbg`、`policy`、`probe`、`queue`、`fetch`、`checkpoint`、`verify`）、集成测试与跨平台注册脚本 |
+| `mock-drive/` | 零重依赖 Node.js 离线模拟网盘靶场（OAuth / HttpOnly / Referer / XSS 用例、13 种流故障模式与 RPC 桩） |
+| `docs/screenshots/` | README 真实浏览器演示截图（浅色 / 深色双主题） |
 
 | 模块范围 | 具体覆盖 |
 | :--- | :--- |
 | **9 家真实网盘适配器** | 百度网盘、阿里云盘、中国移动云盘、天翼云盘、迅雷云盘、光鸭云盘、夸克网盘、UC 网盘、123 云盘 |
 | **1 个离线演示靶场** | `MockDrive`（一等公民适配器，无需真实账号即可完整验收全链路） |
-| **6 个导出选项** | Aria2、Motrix（均使用 Aria2 JSON-RPC）、AB Download Manager、IDM、比特彗星（`bc://http/` & Web UI）、CLI（`curl` / `aria2c`） |
+| **6 种外部导出方式** | Aria2、Motrix（Aria2 JSON-RPC）、AB Download Manager、IDM、比特彗星（`bc://http/` & Web UI）、CLI（`curl` / `aria2c`） |
 
 ---
 
-## 三、快速构建与本地运行（Node.js ≥ 26 & Go ≥ 1.24）
+## 四、快速上手与构建
 
-### Windows x64 预编译版（无需 Go）
+### 方式 A：Windows x64 预编译版（开箱即用，无需安装 Go）
 
-解压发布附件 `dist-windows-bundle.zip`，在浏览器扩展管理页开启开发者模式，加载包内的 `extension/` 并复制扩展 ID。双击 `install-host.bat` 并粘贴 ID。在扩展的「设置」中展开「安装下载引擎」，点击「重新检测连接」。发布者运行 `npm run build:windows-bundle` 可生成解压目录和 ZIP。
+1. 解压 Release 附件 `dist-windows-bundle.zip`（含已编译引擎与扩展目录）。
+2. 在浏览器打开 `chrome://extensions`，开启**开发者模式**，点击**加载已解压的扩展程序**并选择包内的 `extension/` 目录，复制生成的 **32 位扩展 ID**。
+3. 双击 `install-host.bat` 并粘贴扩展 ID 完成本地下载引擎注册。
+4. 打开扩展「设置」→ 展开「安装下载引擎」→ 点击「重新检测连接」，确认显示**下载引擎已连接**即可使用。
 
-在网盘页选中一个文件后点击 LinkSwift 即可下载。选中多个文件或展开出多个文件时，用批量弹窗勾选要下载的文件。下载模式、外部下载器连接、保存目录与安装指引都在扩展的「设置」中。
+> 维护者可运行 `npm run build:windows-bundle` 重新生成解压目录与 ZIP 发布包。
 
-默认使用自动模式，外部下载器默认关闭。自动模式优先推送至已配置的外部下载器，其次使用已连接的 Go 下载引擎，最后将直链复制到剪贴板。也可在「设置」中指定 Go 下载引擎或浏览器。浏览器模式使用浏览器的保存设置，遇到依赖自定义请求头或 Cookie 的链接时会请你确认。
+### 方式 B：从源码构建与本地体验（Node.js ≥ 26 & Go ≥ 1.24）
 
-### 1. 安装依赖、代码检查与单元测试
+#### 1. 安装依赖、代码检查与构建扩展
 
 ```sh
 export NPM_CONFIG_CACHE="$PWD/.cache/npm"
@@ -70,7 +163,7 @@ npm run build:classroom
 npm run build:live
 ```
 
-### 2. 编译 Go 下载引擎与测试
+#### 2. 编译 Go 下载引擎并运行测试
 
 ```sh
 export GOCACHE="$PWD/.cache/go-build"
@@ -82,29 +175,28 @@ npm run build:engine
 (cd engine && go test -count=1 -tags=integration ./test/integration/...)
 ```
 
-> 仓库根目录下提供了 `Dockerfile`，支持通过 `docker buildx build` 进行容器化跨平台复现编译。
+> 仓库根目录提供 [Dockerfile](Dockerfile)，支持通过 `docker buildx build` 进行容器化跨平台复现编译。
 
-### 3. 启动离线 `MockDrive` 并在浏览器体验（以 macOS `ego lite` 为例）
+#### 3. 启动离线 `MockDrive` 并在浏览器体验（以 macOS `ego lite` 为例）
 
 1. 启动离线模拟网盘：
    ```sh
    npm run start:mockdrive
    ```
-2. 打开 **`ego lite`**（或 Chrome / Chromium）访问 `chrome://extensions`，开启“开发者模式”，点击“加载已解压的扩展程序”，选择 `packages/extension/dist-classroom` 并复制生成的 **32 位扩展 ID**。
-3. 注册 Native Messaging Host（macOS 上 `ego lite 0.6.4.33` 实际读取 `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`，`--browser ego` 与 `--browser all` 均已自动覆盖该目录）：
+2. 打开 **`ego lite`**（或 Chrome / Chromium）访问 `chrome://extensions`，开启**开发者模式**，加载 `packages/extension/dist-classroom` 并复制 **32 位扩展 ID**。
+3. 注册 Native Messaging Host（macOS 上 `--browser ego` 与 `--browser all` 会自动覆盖 `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`）：
    ```sh
    ./engine/scripts/install-host.sh --browser ego <扩展ID>
    ```
-   > macOS 上，脚本会把 `linkswift-host` 安装到 `~/Library/Application Support/LinkSwift/bin/`。重新编译引擎后，请再运行一次注册脚本以更新副本。
-
-   > Windows 可在 PowerShell 运行 `./engine/scripts/install-host.ps1 <扩展ID> -Browser all`。
-4. 在浏览器中打开终端输出的 `MockDrive` 地址，勾选文件并点击页内 `LinkSwift` 按钮，即可在扩展 Popup / Side Panel 查看实时分片下载进度与导出功能。
+   > - macOS 上脚本会将 `linkswift-host` 安装至 `~/Library/Application Support/LinkSwift/bin/`，重新编译引擎后请再次执行注册脚本更新副本。  
+   > - Windows 可在 PowerShell 运行 `./engine/scripts/install-host.ps1 <扩展ID> -Browser all`。
+4. 在浏览器打开终端输出的 `MockDrive` 地址，勾选文件并点击页内 `LinkSwift` 按钮，即可在 Popup / Side Panel 查看实时分片下载进度与外部导出功能。
 
 ---
 
-## 四、端到端自动化验收（E2E）
+## 五、端到端自动化验收（E2E）
 
-在 macOS 上，`npm run test:e2e` 默认自动使用 `/Applications/ego lite.app`（以 `--headless=new` 及隔离临时配置运行，不会改动你日常使用的浏览器数据，也无需下载易在 macOS 闪退的 `Google Chrome for Testing.app`）：
+在 macOS 上，`npm run test:e2e` 默认自动使用 `/Applications/ego lite.app`（以 `--headless=new` 及隔离临时配置运行，不改动日常浏览器数据）：
 
 ```sh
 npm run build:classroom
@@ -112,7 +204,7 @@ npm run build:engine
 npm run test:e2e
 ```
 
-在 Linux 上默认使用 Playwright Chromium（可通过 `LINKSWIFT_E2E_BROWSER=chrome` 指定已安装 Chrome，或 `LINKSWIFT_E2E_HEADED=1` 打开可视化窗口）：
+在 Linux 上默认使用 Playwright Chromium（可通过 `LINKSWIFT_E2E_BROWSER=chrome` 指定本机 Chrome，或加 `LINKSWIFT_E2E_HEADED=1` 打开可视化窗口）：
 
 ```sh
 export NPM_CONFIG_CACHE="$PWD/.cache/npm"
@@ -125,14 +217,14 @@ LINKSWIFT_E2E_BROWSER=chromium npm run test:e2e
 
 ---
 
-## 五、引擎调试模式参数
+## 六、引擎调试模式参数
 
-默认情况下 `engine/bin/linkswift-host` 以 Native Messaging `stdio` 模式运行。若需脱离浏览器调试接口，可手动启用受限调试模式（默认关闭）：
+默认情况下 `engine/bin/linkswift-host` 以 Native Messaging `stdio` 模式运行。若需脱离浏览器调试本地接口，可手动启用受限回环调试模式（默认关闭）：
 
 ```sh
 ./engine/bin/linkswift-host --debug-http 127.0.0.1:8765
 ```
 
-- 启动时会在 `stderr` 仅打印一次随机生成的 Bearer 密钥；
+- 启动时仅在 `stderr` 打印一次随机生成的 Bearer 密钥；
 - `POST /v1/rpc` 需携带 `Authorization: Bearer <token>`；
 - `GET /v1/events` 升级为 WebSocket 后须在 3 秒内发送 `{"type":"auth","token":"<token>"}` 才可订阅任务进度。
