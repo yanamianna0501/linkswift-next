@@ -35,6 +35,7 @@ type Engine struct {
 	store    *checkpoint.Store
 	output   string
 	stateKey string
+	linkFile func(string, string) error
 	jobs     map[string]*job
 	sessions map[*Session]struct{}
 }
@@ -90,7 +91,7 @@ func open(store *checkpoint.Store, state, output string) (*Engine, error) {
 		return nil, err
 	}
 	e := &Engine{
-		client: policy.Client(), slots: newScheduler(), store: store, output: output,
+		client: policy.Client(), slots: newScheduler(), store: store, output: output, linkFile: os.Link,
 		stateKey: hex.EncodeToString(key[:16]), jobs: make(map[string]*job), sessions: make(map[*Session]struct{}),
 	}
 	if _, err := e.stagingDir(output, true); err != nil {
@@ -123,12 +124,14 @@ func (e *Engine) recover(r checkpoint.Record) error {
 		recovered.SaveDir = e.output
 	}
 	if !r.Published && r.PublishName != "" {
-		linked, err := e.recoverPublication(&recovered)
+		published, err := e.recoverPublication(&recovered)
 		if err != nil {
 			return err
 		}
-		if linked {
+		if published {
 			recovered.Published, recovered.Phase, recovered.Error = true, "completed", ""
+		} else if r.MovePending && r.Phase == "completed" {
+			recovered.Phase, recovered.Error = "needs_source", ""
 		}
 	}
 	switch recovered.Phase {
@@ -139,6 +142,7 @@ func (e *Engine) recover(r checkpoint.Record) error {
 	if recovered.Phase != "completed" {
 		recovered.PublishName, recovered.Digest = "", ""
 	}
+	recovered.MovePending = false
 	if recovered.Phase == "canceled" || recovered.Error == "HASH_MISMATCH" {
 		if err := e.removePart(&recovered); err != nil {
 			return err
@@ -146,7 +150,7 @@ func (e *Engine) recover(r checkpoint.Record) error {
 		recovered.Bitmap = nil
 	}
 	if recovered.Phase != r.Phase || recovered.PublishName != r.PublishName ||
-		recovered.Published != r.Published || recovered.SaveDir != r.SaveDir {
+		recovered.Published != r.Published || recovered.SaveDir != r.SaveDir || r.MovePending {
 		if err := e.store.Save(&recovered, nil); err != nil {
 			return err
 		}
@@ -467,6 +471,7 @@ func (e *Engine) remove(j *job) bool {
 
 func (e *Engine) clear(j *job) {
 	j.record.ETag, j.record.Digest, j.record.PublishName = "", "", ""
+	j.record.MovePending = false
 	j.record.Bitmap = nil
 	j.bytes, j.committed = 0, 0
 	j.resetAttempts()

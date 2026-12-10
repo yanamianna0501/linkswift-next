@@ -19,6 +19,7 @@
     "test:e2e": "playwright test -c packages/extension/playwright.config.ts",
     "build:classroom": "npm run build -w @linkswift/extension -- classroom",
     "build:live": "npm run build -w @linkswift/extension -- live",
+    "build:windows-bundle": "node scripts/build-windows-bundle.mjs",
     "build:engine": "node engine/scripts/build.mjs",
     "start:mockdrive": "node mock-drive/src/server.mjs"
   },

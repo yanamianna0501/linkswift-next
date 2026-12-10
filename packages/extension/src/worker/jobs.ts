@@ -1,4 +1,4 @@
-import { isProvider, isSnapshot, isUUID } from '@linkswift/protocol';
+import { isProvider, isSnapshot, isSpec, isUUID } from '@linkswift/protocol';
 import type { Event, Request, Source, Spec, Snapshot } from '@linkswift/protocol';
 import type { Selection, TempSaved } from '../adapters';
 import type { PublicJob } from '../shared/messages';
@@ -23,10 +23,11 @@ type StoredJob = {
 };
 type Job = StoredJob & { problem?: PublicJob['problem']; subscribed: boolean; retryAt?: number };
 type Body = Request extends infer Msg ? Msg extends Request ? Omit<Msg, 'v' | 'id'> : never : never;
+type Submission = 'submitted' | 'offline' | 'rejected';
 
 export class JobQueue {
   private rows = new Map<string, Job>();
-  private submitting = new Map<string, Promise<boolean>>();
+  private submitting = new Map<string, Promise<Submission>>();
   private ready = this.restore();
   private persistence: Promise<unknown> = Promise.resolve();
   private reconnect: Promise<void> | null = null;
@@ -124,7 +125,7 @@ export class JobQueue {
     }));
   }
 
-  submit(route: Route, tabId: number, rowId: string, file: Selection, source: Source, saveDir?: string): Promise<boolean> {
+  submit(route: Route, tabId: number, rowId: string, file: Selection, source: Source, saveDir?: string): Promise<Submission> {
     const current = this.submitting.get(rowId);
     if (current) return current;
     const submission = this.submitJob(route, tabId, rowId, file, source, saveDir)
@@ -135,16 +136,17 @@ export class JobQueue {
 
   private async submitJob(
     route: Route, tabId: number, rowId: string, file: Selection, source: Source, saveDir?: string,
-  ): Promise<boolean> {
+  ): Promise<Submission> {
     await this.ready;
     const existing = this.rows.get(rowId);
-    if (existing?.snapshot) return true;
+    if (existing?.snapshot) return 'submitted';
     const spec: Spec = {
       jobId: rowId, provider: route.provider, fileId: file.id, fileName: file.name,
       expectedBytes: file.size, expectedSha256: file.sha256 ?? null,
       ...(saveDir ? { saveDir } : {}),
       ...(file.relativePath ? { relativePath: file.relativePath } : {}),
     };
+    if (!isSpec(existing?.spec ?? spec)) return 'rejected';
     const fileMeta = Object.fromEntries(['driveId', 'drive_id', 'contentID', 'contentSuffix', 'shareId', 'FileId',
       'S3KeyFlag', 'Etag', 'Type', 'ShareKey', 'resType', 'kind'].flatMap((key) => {
       const field = file.meta?.[key];
@@ -161,14 +163,15 @@ export class JobQueue {
       if (reply.ok && 'snapshot' in reply && this.snapshot(job, reply.snapshot)) {
         await this.persist();
         void this.subscribe(job);
-        return true;
+        return 'submitted';
       }
-      if (job.snapshot) return true;
+      if (job.snapshot) return 'submitted';
       job.problem = 'engine';
     } catch {
       job.problem = 'offline';
+      return 'offline';
     }
-    return false;
+    return 'rejected';
   }
 
   async control(jobId: string, action: 'pause' | 'resume' | 'cancel') {
@@ -195,7 +198,7 @@ export class JobQueue {
           job.problem = 'source';
           return false;
         }
-        if (!job.snapshot) return await this.submit(route, job.providerTab, jobId, file, source);
+        if (!job.snapshot) return await this.submit(route, job.providerTab, jobId, file, source) === 'submitted';
         reply = await this.send({ op: 'resume', jobId, source });
       } else if (action === 'cancel' && !job.snapshot) {
         this.rows.delete(jobId);

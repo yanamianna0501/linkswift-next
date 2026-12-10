@@ -140,13 +140,21 @@ export function isSaveDir(value: unknown): value is string {
   })
 }
 
+function isPortableComponent(segment: string): boolean {
+  // eslint-disable-next-line no-control-regex -- Portable path components exclude Unicode controls.
+  return segment.length > 0 && segment.isWellFormed() && !/[<>:"|?*\u0000-\u001f\u007f-\u009f]/.test(segment)
+    && !segment.endsWith('.') && !segment.endsWith(' ')
+    && !reservedDevice.test(segment.split('.', 1)[0]!.replace(/ +$/, ''))
+}
+
+// Mirrors the engine's ValidBasename, including its UTF-8 byte limit.
+export function isPortableBasename(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 255 && !pathSeparator.test(value) && isPortableComponent(value)
+    && new TextEncoder().encode(value).length <= 255
+}
+
 export function isRelativePath(value: unknown): value is string {
-  return typeof value === 'string' && value.split(pathSeparator).every(segment => {
-    // eslint-disable-next-line no-control-regex -- Portable path components exclude Unicode controls.
-    return segment.length > 0 && !/[<>:"|?*\u0000-\u001f\u007f-\u009f]/.test(segment)
-      && !segment.endsWith('.') && !segment.endsWith(' ')
-      && !reservedDevice.test(segment.split('.', 1)[0]!.replace(/ +$/, ''))
-  })
+  return typeof value === 'string' && value.split(pathSeparator).every(isPortableComponent)
 }
 
 function isOneOf<T>(value: unknown, choices: readonly T[]): value is T {

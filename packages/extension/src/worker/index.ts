@@ -9,6 +9,7 @@ import type { ExportFile, RpcError } from '../exports';
 import type { ModalSettings, PublicRow, ReplyData, SettingsDirectoryUpdate } from '../shared/messages';
 import type { Route } from '../shared/routes';
 import { profile, safeUrl } from '../shared/routes';
+import { browserDownload } from './browser-download';
 import { exportHeaders } from './export-headers';
 import { browserFetch } from './http';
 import { JobQueue } from './jobs';
@@ -18,7 +19,7 @@ import { cleanupTempFiles, loadProjection, resolveProvider, selections } from '.
 import { contentSender, oauthSender, uiSender } from './sender';
 import { directoryTarget, invalidDirectoryPatch, object, probeProfile, rpcExporter, SettingsStore, validDirectory, validSecret } from './settings';
 import type { Exporter, Settings } from './settings';
-import { DebugTransport, NativeTransport, pickDirectory } from './transport';
+import { DebugTransport, NativeTransport, nativeHostName, pickDirectory, probeEngine } from './transport';
 import type { Transport } from './transport';
 
 const log = createLogger((entry) => console.warn('[LinkSwift]', entry));
@@ -67,10 +68,14 @@ function event(event: Event) {
 }
 
 const native = new NativeTransport(
-  () => chrome.runtime.connectNative('org.linkswift.engine'),
+  () => chrome.runtime.connectNative(nativeHostName),
   event,
-  () => queue.disconnected(),
+  () => { if (currentTransport === native) queue.disconnected(); },
 );
+
+async function engineStatus(): Promise<ReplyData> {
+  return { ok: true, engine: await probeEngine(native, chrome.runtime.id) };
+}
 
 let currentTransport: Transport = native;
 let debugConfiguration = '';
@@ -234,6 +239,7 @@ async function exportRow(
 
 async function fromPage(message: Record<string, unknown>, sender: chrome.runtime.MessageSender, route: Route): Promise<ReplyData> {
   const tab = sender.tab!.id!;
+  if (message.type === 'engine.probe') return engineStatus();
   if (message.type === 'pick_directory') return chooseDirectory(message, false);
   if (message.type === 'rpc.test') return testRpc(message.target);
   if (message.type === 'oauth.begin') {
@@ -260,6 +266,23 @@ async function fromPage(message: Record<string, unknown>, sender: chrome.runtime
       needsOAuth: ['baidu', 'mockdrive'].includes(route.provider) && rows.some((row) => row.error === 'AUTH_REQUIRED'),
     };
   }
+  function findEntry(id: string) {
+    const entry = resolved.get(id);
+    return entry && boundTo(entry, page) && entry.expires > Date.now() &&
+      entry.result.source && !tempActions.has(id) ? entry.result : undefined;
+  }
+
+  if (message.type === 'browser.download') {
+    const ids: unknown = message.rowIds;
+    if (!Array.isArray(ids) || !ids.length || !ids.every(isUUID)) return fail('文件引用无效。');
+    const rows = [];
+    for (const id of new Set(ids)) {
+      const result = findEntry(id);
+      if (!result) return fail('请重新解析文件后再试。');
+      rows.push({ id, result });
+    }
+    return browserDownload(route, rows, message.forceBrowserDownload === true);
+  }
   if (!isUUID(message.rowId)) return fail('文件引用无效。');
   const id = message.rowId;
   const entry = resolved.get(id);
@@ -272,28 +295,32 @@ async function fromPage(message: Record<string, unknown>, sender: chrome.runtime
     return action;
   }
   if (!['submit', 'export', 'push', 'copy_direct', 'copy_cli', 'mirrors'].includes(String(message.type))) return fail('无效操作。');
-  if (!entry || !boundTo(entry, page) || entry.expires <= Date.now() || !entry.result.source || tempActions.has(id)) {
-    return fail('请重新解析文件后再试。');
-  }
+  const result = findEntry(id);
+  if (!result?.source) return fail('请重新解析文件后再试。');
   if (message.type === 'mirrors') {
-    const urls = entry.result.mirror?.filter((value) => safeUrl(value));
+    const urls = result.mirror?.filter((value) => safeUrl(value));
     return urls?.length ? { ok: true, copy: urls.join('\r\n') } : fail('暂无可用的备用镜像链接。');
   }
   if (message.type === 'copy_direct') {
-    const url = safeUrl(entry.result.source.url);
+    const url = safeUrl(result.source.url);
     return url ? { ok: true, copy: url.href } : fail('直链地址无效。');
   }
   const dir = message.batchSaveDir;
   if (dir !== undefined && !validDirectory(dir)) return fail('请输入有效的绝对下载目录。');
   const settings = await prefs.get();
   if (message.type === 'push') {
-    return rpcExporter(message.target) ? exportRow(entry.result, route, settings, message.target, dir) : fail('所选下载器无效。');
+    return rpcExporter(message.target) ? exportRow(result, route, settings, message.target, dir) : fail('所选下载器无效。');
   }
   if (message.type === 'export' || message.type === 'copy_cli') {
-    return exportRow(entry.result, route, settings, message.type === 'copy_cli' ? 'cli' : settings.exporter, dir);
+    return exportRow(result, route, settings, message.type === 'copy_cli' ? 'cli' : settings.exporter, dir);
   }
-  return await queue.submit(route, tab, id, entry.result.file, entry.result.source, dir || settings.engine.downloadDir)
-    ? { ok: true } : fail('本地下载引擎暂不可用，请检查 LinkSwift 下载队列或确认已注册宿主程序。');
+  const submission = await queue.submit(route, tab, id, result.file, result.source, dir || settings.engine.downloadDir);
+  if (submission === 'submitted') return { ok: true };
+  if (submission === 'offline') {
+    if (settings.debug.enabled) return fail('无法连接调试下载引擎，请检查扩展设置。');
+    return { ok: false, engineOffline: true, error: '无法连接本地下载引擎，请安装或重新注册引擎。' };
+  }
+  return fail('本地下载引擎无法接收该任务，请检查文件名、保存目录或 LinkSwift 下载队列。');
 }
 
 async function updateTempFile(
@@ -339,6 +366,7 @@ async function dispatch(value: unknown, sender: chrome.runtime.MessageSender): P
   const route = contentSender(sender, chrome.runtime.id);
   if (route) return fromPage(message, sender, route);
   if (!uiSender(sender, chrome.runtime.id)) return fail('未识别的请求来源。');
+  if (message.type === 'engine.probe') return engineStatus();
   if (message.type === 'queue') return { ok: true, jobs: await queue.list() };
   if (message.type === 'settings') return { ok: true, settings: await prefs.get() };
   if (message.type === 'pick_directory') return chooseDirectory(message, true);

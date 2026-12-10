@@ -157,7 +157,7 @@ describe('read-only projection and Shadow DOM safety', () => {
     expect(domSelection(document)).toMatchObject([{ id: 'selected', name: malicious }]);
     const send = vi.fn().mockResolvedValueOnce({
       ok: true, rows: [{ id: 'opaque-row', name: malicious }],
-    }).mockResolvedValueOnce({ ok: false, error: malicious });
+    }).mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce({ ok: false, error: malicious });
     const cleanup = mountToolbar(mount, detectRoute(location.href)!, send);
     const shadow = readShadow();
     const dialog = shadow.querySelector('dialog')!;
@@ -175,7 +175,7 @@ describe('read-only projection and Shadow DOM safety', () => {
     await flush();
     expect(shadow.querySelector('.status')?.textContent).toBe(malicious);
     expect(shadow.querySelector('img')).toBeNull();
-    expect(shadow.querySelector('a')).toBeNull();
+    expect(row?.querySelector('a')).toBeNull();
     expect(shadow.querySelector('style')!.textContent).toContain('prefers-color-scheme: dark');
     expect(mount.querySelector('linkswift-toolbar')?.shadowRoot).toBeNull();
     cleanup();
@@ -193,6 +193,7 @@ describe('read-only projection and Shadow DOM safety', () => {
         { id: 'locked', name: 'locked.txt', error: 'AUTH_REQUIRED' },
         { id: 'two', name: 'two.txt' },
       ] })
+      .mockResolvedValueOnce({ ok: true })
       .mockReturnValueOnce(first.promise)
       .mockResolvedValueOnce({ ok: false, error: '引擎暂不可用。' })
       .mockResolvedValueOnce({ ok: true });
@@ -215,21 +216,91 @@ describe('read-only projection and Shadow DOM safety', () => {
     batch.click();
     expect(batch.disabled).toBe(true);
     expect(rowButtons.every((button) => button.disabled)).toBe(true);
-    expect(send.mock.calls.slice(1)).toEqual([[{ type: 'submit', rowId: 'one' }]]);
+    expect(send.mock.calls.slice(2)).toEqual([[{ type: 'submit', rowId: 'one' }]]);
     first.resolve({ ok: true });
     await flush();
-    expect(send.mock.calls.slice(1)).toEqual([[{ type: 'submit', rowId: 'one' }], [{ type: 'submit', rowId: 'two' }]]);
+    expect(send.mock.calls.slice(2)).toEqual([[{ type: 'submit', rowId: 'one' }], [{ type: 'submit', rowId: 'two' }]]);
     expect(shadow.querySelector('.status')?.textContent).toBe('已加入队列 1 个文件，1 个失败。引擎暂不可用。');
     expect(rowButtons[0].disabled).toBe(true);
     expect(rowButtons[1].disabled).toBe(false);
 
     batch.click();
     await flush();
-    expect(send).toHaveBeenCalledTimes(4);
+    expect(send).toHaveBeenCalledTimes(5);
     expect(send).toHaveBeenLastCalledWith({ type: 'submit', rowId: 'two' });
     expect(shadow.querySelector('.status')?.textContent).toBe('已加入 LinkSwift 下载队列。');
     expect(batch.disabled).toBe(true);
     cleanup();
+  });
+
+  it('offers inline browser confirmation, installation, partial batch retry and single-file download', async () => {
+    fixture('/ui/quark/home');
+    const readShadow = inspectShadow();
+    const mount = document.body.appendChild(document.createElement('div'));
+    let connected = false;
+    const send = vi.fn(async (message: PageMessage): Promise<ReplyData> => {
+      switch (message.type) {
+        case 'resolve': return { ok: true, rows: [
+          { id: 'one', name: 'a.txt' }, { id: 'two', name: 'b.txt', requiredHeaders: ['cookie'] },
+          { id: 'locked', name: 'c.txt', error: 'AUTH_REQUIRED' },
+        ] };
+        case 'engine.probe': return { ok: true, engine: { connected, hostName: 'org.linkswift.engine', extensionId: '' } };
+        case 'browser.download':
+          if (message.forceBrowserDownload) return { ok: true, browserDownloads: { failedRowIds: ['two'] } };
+          return message.rowIds.length === 2 ? { ok: false, needsConfirmation: true, error: '需要隔离的 Cookie' } :
+            { ok: true, browserDownloads: { failedRowIds: [] } };
+        case 'submit': return { ok: false, engineOffline: true, error: '无法连接本地下载引擎' };
+        default: throw new Error('Unexpected request');
+      }
+    });
+    const unmount = mountToolbar(mount, detectRoute(location.href)!, send);
+    const shadow = readShadow();
+    const dialog = shadow.querySelector('dialog')!;
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+    const byAction = (action: string, scope: ParentNode = shadow) =>
+      scope.querySelector<HTMLButtonElement>(`button[data-action="${action}"]`)!;
+    const button = (label: string) => [...shadow.querySelectorAll('button')].find((item) => item.textContent === label)!;
+    const guide = shadow.querySelector<HTMLDetailsElement>('.engine-guide')!;
+    const warning = shadow.querySelector<HTMLElement>('.browser-warning')!;
+    shadow.querySelector<HTMLButtonElement>('.primary')!.click();
+    await flush();
+    expect(shadow.querySelector('.engine-status')?.textContent).toBe('下载引擎未连接');
+    expect(shadow.querySelector('.browser-note')?.textContent).toContain('SHA-256');
+    expect(byAction('browser-download').textContent).toBe('用浏览器下载');
+    expect(shadow.querySelector('[data-row="locked"] button')).toBeNull();
+
+    byAction('browser-download-all').click();
+    await flush();
+    expect(send).toHaveBeenLastCalledWith({ type: 'browser.download', rowIds: ['one', 'two'] });
+    expect(warning.hidden).toBe(false);
+    expect(warning.textContent).toContain('需要隔离的 Cookie');
+    button('安装下载引擎').click();
+    expect(guide.open).toBe(true);
+    expect(guide.textContent).toContain('无需安装 Go');
+    connected = true;
+    button('重新检测连接').click();
+    await flush();
+    expect(shadow.querySelector('.engine-status')?.textContent).toBe('下载引擎已连接');
+
+    button('仍尝试浏览器下载').click();
+    await flush();
+    expect(send).toHaveBeenLastCalledWith({ type: 'browser.download', rowIds: ['one', 'two'], forceBrowserDownload: true });
+    expect(warning.hidden).toBe(true);
+    expect(byAction('browser-download').disabled).toBe(true);
+    const second = shadow.querySelector('[data-row="two"]')!;
+    expect(second.querySelector('.row-result')?.textContent).toBe('浏览器未能启动下载。');
+    byAction('browser-download', second).click();
+    await flush();
+    expect(send).toHaveBeenLastCalledWith({ type: 'browser.download', rowIds: ['two'] });
+    expect(byAction('browser-download-all').disabled).toBe(true);
+
+    guide.open = false;
+    byAction('download', second).click();
+    await flush();
+    expect(guide.open).toBe(true);
+    expect(shadow.querySelector('.engine-status')?.textContent).toBe('下载引擎未连接');
+    unmount();
   });
 
   it('offers one-click transfer and cleanup actions for an Aliyun share row', async () => {
@@ -239,6 +310,7 @@ describe('read-only projection and Shadow DOM safety', () => {
     const item = { id: 'row', name: 'file.txt', relativePath: 'Folder/Subdir' };
     const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
       .mockResolvedValueOnce({ ok: true, rows: [{ ...item, error: 'SHARE_SAVE_REQUIRED' }] })
+      .mockResolvedValueOnce({ ok: true })
       .mockResolvedValueOnce({ ok: true, rows: [{ ...item, tempSaved: {
         driveId: 'drive', fileId: 'copy', name: 'file.txt', folderName: 'LinkSwift转存',
       } }] })
@@ -252,15 +324,15 @@ describe('read-only projection and Shadow DOM safety', () => {
 
     shadow.querySelector<HTMLButtonElement>('button.primary')!.click();
     await flush();
-    expect(shadow.querySelector('li')?.textContent).toContain('Folder/Subdir');
-    expect(shadow.querySelector('li')?.textContent).toContain('file.txt');
+    expect(shadow.querySelector('li[data-row]')?.textContent).toContain('Folder/Subdir');
+    expect(shadow.querySelector('li[data-row]')?.textContent).toContain('file.txt');
     findButton('转存至 /LinkSwift转存 并取链').click();
     await flush();
     expect(send).toHaveBeenLastCalledWith({ type: 'saveShareToDrive', rowId: 'row' });
     findButton('清理临时转存').click();
     await flush();
     expect(send).toHaveBeenLastCalledWith({ type: 'cleanup_temp_save', rowId: 'row' });
-    expect(shadow.querySelector('li')).toBeNull();
+    expect(shadow.querySelector('li[data-row]')).toBeNull();
     unmount();
   });
 
@@ -282,6 +354,7 @@ describe('read-only projection and Shadow DOM safety', () => {
         },
         rows: [savedRow, { id: 'two', name: 'b.bin', error: 'SHARE_SAVE_REQUIRED' }],
       })
+      .mockResolvedValueOnce({ ok: true })
       .mockResolvedValueOnce({ ok: true, directory: { path: '/tmp/override', cancelled: false } })
       .mockResolvedValueOnce({ ok: true, connection: 'Aria2 1.37.0' })
       .mockResolvedValueOnce({ ok: true, rows: [{ ...savedRow, id: 'two', name: 'b.bin' }] })

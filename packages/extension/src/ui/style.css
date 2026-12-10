@@ -87,6 +87,21 @@ header { justify-content: space-between; }
 .brand img { display: block; }
 .controls, .settings-footer { flex-wrap: wrap; }
 header > button { white-space: nowrap; }
+.engine-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; }
+.engine-status { color: var(--muted); }
+.engine-status[data-tone="success"] { color: var(--success); }
+.engine-status[data-tone="error"] { color: var(--danger); }
+.engine-guide { padding: 11px; margin-bottom: 10px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.engine-guide summary { cursor: pointer; font-weight: 650; }
+.engine-guide ol { padding-inline-start: 20px; }
+.engine-guide li + li { margin-top: 4px; }
+.engine-guide a { color: var(--accent); }
+.engine-guide p { overflow-wrap: anywhere; }
+.engine-commands { display: grid; gap: 8px; margin-block: 8px; }
+.engine-commands > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; align-items: center; }
+.engine-commands strong { grid-column: 1 / -1; }
+.engine-commands code { overflow-wrap: anywhere; user-select: all; }
+.engine-guide > button + span { margin-inline-start: 6px; }
 
 button, select, input:not([type="checkbox"]) {
   min-height: 30px;

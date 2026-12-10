@@ -1,4 +1,4 @@
-import { isRelativePath, isSaveDir } from '@linkswift/protocol'
+import { isPortableBasename, isRelativePath, isSaveDir } from '@linkswift/protocol'
 
 export interface ExportFile {
   url: string
@@ -49,7 +49,7 @@ export function endpoint(value: string, path: string, exact = false): URL | null
 }
 
 export function validFile(file: ExportFile): boolean {
-  return Boolean(safeAddress(file.url)) && file.name.length > 0 && !file.name.includes('\0') &&
+  return Boolean(safeAddress(file.url)) && isPortableBasename(file.name) &&
     Object.entries(file.headers ?? {}).every(([name, value]) =>
       /^[!#$%&'*+.^_`|~0-9a-z-]+$/iu.test(name) && !/[\r\n\0]/u.test(value),
     )
@@ -64,15 +64,16 @@ export function headerLines(file: ExportFile): string[] {
 }
 
 export function joinSaveDirectory(saveDir?: string, relativePath?: string): string | undefined | null {
-  if (relativePath && !isRelativePath(relativePath)) return null
-  if (!saveDir) return undefined
+  const relative = relativePath || undefined
+  if (relative && !isRelativePath(relative)) return null
+  if (!saveDir) return relative?.replaceAll('\\', '/')
   if (!isSaveDir(saveDir)) return null
-  if (!relativePath) return saveDir
+  if (!relative) return saveDir
   const windows = !/^\/(?![/\\])/u.test(saveDir)
   const separator = windows ? '\\' : '/'
   const base = windows ? saveDir.replaceAll('/', separator) : saveDir
   const path = base.replace(windows ? /\\+$/u : /\/+$/u, '') + separator +
-    relativePath.split(/[/\\]/u).join(separator)
+    relative.split(/[/\\]/u).join(separator)
   return isSaveDir(path) ? path : null
 }
 
@@ -110,8 +111,4 @@ export async function rpcRequest<Value>(
 export function base64(value: string): string {
   const bytes = new TextEncoder().encode(value)
   return btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''))
-}
-
-export function fixFilename(value: string): string {
-  return value.replace(/[!?&|`"'*/:<>\\]/gu, '_')
 }

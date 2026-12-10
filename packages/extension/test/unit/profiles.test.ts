@@ -19,6 +19,7 @@ describe('MV3 permission profiles', () => {
       /^https:\/\/[a-z0-9.-]+\//.test(origin))).toBe(true);
     expect(live.optional_host_permissions).toEqual(classroom.host_permissions);
     for (const manifest of [classroom, live]) {
+      expect(manifest.permissions).toContain('downloads');
       expect(manifest.background.service_worker).toBe('worker.js');
       expect(manifest.action.default_popup).toBe('popup.html');
       expect(manifest.side_panel.default_path).toBe('sidepanel.html');

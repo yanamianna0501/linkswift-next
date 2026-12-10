@@ -18,7 +18,7 @@
    - 默认通过 **Chrome Native Messaging**（`stdin`/`stdout` 4 字节小端长度前缀 + JSON）按需拉起，**零本地端口监听**；可选开启 `--debug-http` 调试模式（`127.0.0.1` 绑定 + 启动随机 Bearer Secret + `Origin`/`Host` 严格校验）。
    - Probe 阶段发送 `GET Range: bytes=0-0` 校验 `206`、`Content-Range` 与强 `ETag`，不支持分片或 0 字节文件自动安全降级；固定 4 MiB 分片 + 64 KiB 复用写缓冲 + `os.File.WriteAt` 磁盘写入。
    - 严格三级并发上限：**全局 16 / 单源 8 / 单任务 4**；退避重试（`408/429/5xx`）先释放调度槽位再休眠并尊重 `Retry-After`；重定向最多 5 跳且跨 Origin 自动剥离 `Cookie`/`Authorization`/`Referer`。
-   - 原子持久化 Checkpoint（先 `Sync` `.part` 分片数据再更新完成位图），支持进程重启后无缝断点续传；完成时顺序计算全文件 `SHA-256`，校验通过才原子移动发布。
+   - 原子持久化 Checkpoint（先 `Sync` `.part` 分片数据再更新完成位图），支持进程重启后无缝断点续传；完成后校验全文件 `SHA-256`，再通过硬链接或同卷禁止覆盖的重命名发布。
 
 3. **原仓库缺陷修复清单**
    - 修复阿里云盘批量取链响应写入整批文件导致链接覆盖的问题；
@@ -49,6 +49,12 @@
 ---
 
 ## 三、快速构建与本地运行（Node.js ≥ 26 & Go ≥ 1.24）
+
+### Windows x64 预编译版（无需 Go）
+
+解压发布附件 `dist-windows-bundle.zip`，在浏览器扩展管理页开启开发者模式，加载包内的 `extension/` 并复制扩展 ID。双击 `install-host.bat` 并粘贴 ID。打开扩展的「安装下载引擎」，点击「重新检测连接」。发布者运行 `npm run build:windows-bundle` 可生成解压目录和 ZIP。
+
+只装扩展时，可在网盘页的 LinkSwift 弹窗选择「用浏览器下载」，也可批量下载。浏览器使用自己的保存设置，不提供多分片并发或 SHA-256 校验。文件依赖自定义请求头或隔离的 Cookie 时，弹窗会提示安装引擎，也可以选择「仍尝试浏览器下载」。
 
 ### 1. 安装依赖、代码检查与单元测试
 

@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -60,4 +62,35 @@ func Linked(part, destination string) bool {
 	}
 	target, err := os.Lstat(destination)
 	return err == nil && os.SameFile(staged, target)
+}
+
+// MatchesFile confirms a moved publication after a crash interrupted its checkpoint.
+func MatchesFile(ctx context.Context, path string, size int64, digest string) (bool, error) {
+	entry, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if digest == "" || !entry.Mode().IsRegular() || entry.Size() != size {
+		return false, nil
+	}
+	file, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !os.SameFile(entry, opened) || opened.Size() != size {
+		return false, nil
+	}
+	actual, err := SHA256(ctx, file, size)
+	return actual == digest, err
 }

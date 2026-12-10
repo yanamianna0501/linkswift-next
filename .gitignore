@@ -1,6 +1,7 @@
 .cache/
 node_modules/
 dist*/
+/dist-windows-bundle.zip
 *.log
 coverage/
 engine/bin/

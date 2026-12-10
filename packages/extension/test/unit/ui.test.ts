@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { idmDirectoryNotice } from '../../src/shared/download-controls';
+import { installCommands } from '../../src/shared/engine-install';
 import type { PublicJob, ReplyData, UIMessage } from '../../src/shared/messages';
 import { migrateSettings } from '../../src/worker/settings';
 
@@ -69,6 +70,50 @@ afterEach(() => {
 });
 
 describe('extension tabs and downloads', () => {
+  it.each(['popup', 'sidepanel'])('shows the engine guide and rechecks registration in the %s', async (view) => {
+    const extensionId = 'abcdefghijklmnopabcdefghijklmnop';
+    document.body.className = view;
+    vi.stubGlobal('chrome', {
+      runtime: { id: extensionId, sendMessage: send },
+      tabs: { query: async () => [] },
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    let connected = false;
+    await mount((message) => message.type === 'engine.probe' ?
+      { ok: true, engine: { connected, hostName: 'org.linkswift.engine', extensionId } } : { ok: true });
+    await vi.waitFor(() => expect(get('.engine-status').textContent).toBe('下载引擎未连接'));
+    button('安装下载引擎').click();
+    const guide = get<HTMLDetailsElement>('.engine-guide');
+    expect(guide.open).toBe(true);
+    expect(get('#settings-tab').getAttribute('aria-selected')).toBe('true');
+    expect(guide.textContent).toContain('无需安装 Go');
+    const expected = [
+      'install-host.bat ' + extensionId,
+      'powershell -NoProfile -ExecutionPolicy Bypass -File .\\engine\\scripts\\install-host.ps1 -ExtensionId ' + extensionId,
+      './engine/scripts/install-host.sh ' + extensionId,
+    ];
+    expect([...guide.querySelectorAll('code')].map((node) => node.textContent)).toEqual(expected);
+    const copy = [...guide.querySelectorAll('button')].filter((node) => node.textContent === '复制');
+    for (let i = 0; i < copy.length; i++) {
+      copy[i].click();
+      expect(writeText).toHaveBeenLastCalledWith(expected[i]);
+    }
+    connected = true;
+    button('重新检测连接', guide).click();
+    await vi.waitFor(() => expect(get('.engine-status').textContent).toBe('下载引擎已连接'));
+  });
+
+  it('formats safe placeholders if the runtime has no valid extension ID', async () => {
+    await mount();
+    await openSettings();
+    expect(get('.engine-guide').textContent).toContain('替换命令里的 <扩展ID>');
+    expect(installCommands(undefined).map(([, command]) => command)).toEqual(
+      installCommands('malformed-extension-id').map(([, command]) => command),
+    );
+    expect(installCommands(undefined).every(([, command]) => command.endsWith('<扩展ID>'))).toBe(true);
+  });
+
   it('opens on the queue, shows an active count, and switches tabs by keyboard and click', async () => {
     await mount((message) => message.type === 'queue' ? { ok: true, jobs: [job] } : { ok: true });
     const queue = get<HTMLButtonElement>('#queue-tab');
@@ -258,9 +303,9 @@ describe('settings', () => {
     send.mockReturnValueOnce(initialRead.promise);
     await import('../../src/ui/index');
     get<HTMLButtonElement>('#settings-tab').click();
-    expect(get('#settings-panel [role="status"]').textContent).toBe('正在加载设置…');
+    expect(get('#settings-panel .panel-state[role="status"]').textContent).toBe('正在加载设置…');
     initialRead.resolve({ ok: false, error: '读取失败。' });
-    await vi.waitFor(() => expect(get('#settings-panel [role="status"]').textContent).toBe('无法加载设置。读取失败。'));
+    await vi.waitFor(() => expect(get('#settings-panel .panel-state[role="status"]').textContent).toBe('无法加载设置。读取失败。'));
     button('重试').click();
     await vi.waitFor(() => expect(document.querySelector('form')).not.toBeNull());
   });

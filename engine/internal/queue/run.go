@@ -251,11 +251,11 @@ func (e *Engine) publish(ctx context.Context, j *job, digest string) *fetch.Fail
 	}
 	for collision := 0; collision < 10_000; collision++ {
 		name := verify.Candidate(j.record.Spec.FileName, collision)
-		j.record.PublishName = name
+		j.record.PublishName, j.record.MovePending = name, false
 		if err := e.store.Save(&j.record, nil); err != nil {
 			return fetch.Fault("IO")
 		}
-		err := os.Link(part, filepath.Join(dir, name))
+		err := e.publishCandidate(&j.record, part, filepath.Join(dir, name))
 		if errors.Is(err, fs.ErrExist) {
 			continue
 		}
@@ -263,11 +263,10 @@ func (e *Engine) publish(ctx context.Context, j *job, digest string) *fetch.Fail
 			return fetch.Fault("IO")
 		}
 
-		// The link is the atomic publication point. Keep the recovery marker
-		// and staging link if the completion checkpoint cannot be recorded.
+		// Keep the recovery intent if syncing the publication fails.
 		j.record.Phase = "completed"
-		if checkpoint.SyncDir(dir) == nil {
-			j.record.Published = true
+		if syncPublication(part, dir, j.record.MovePending) == nil {
+			j.record.Published, j.record.MovePending = true, false
 			if e.store.Save(&j.record, nil) == nil {
 				e.remove(j)
 			}

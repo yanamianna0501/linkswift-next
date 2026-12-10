@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory, Position = 0)]
     [string]$ExtensionId,
 
-    [ValidateSet('all', 'chrome', 'chromium')]
+    [ValidateSet('all', 'chrome', 'chromium', 'edge')]
     [string]$Browser = 'all'
 )
 
@@ -16,7 +16,7 @@ if ($ExtensionId -cnotmatch '\A[a-p]{32}\z') {
 $hostName = 'org.linkswift.engine'
 $hostBinary = Join-Path (Split-Path -Parent $PSScriptRoot) 'bin\linkswift-host.exe'
 if (-not (Test-Path -LiteralPath $hostBinary -PathType Leaf)) {
-    throw "Build the native host with npm run build:engine. Expected executable at $hostBinary"
+    throw "Missing $hostBinary. Extract the complete Windows release bundle or build the native host with npm run build:engine."
 }
 $hostBinary = (Resolve-Path -LiteralPath $hostBinary).ProviderPath
 $json = [ordered]@{
@@ -30,8 +30,9 @@ $json = [ordered]@{
 $registryRoots = @{
     chrome = 'HKCU:\Software\Google\Chrome\NativeMessagingHosts'
     chromium = 'HKCU:\Software\Chromium\NativeMessagingHosts'
+    edge = 'HKCU:\Software\Microsoft\Edge\NativeMessagingHosts'
 }
-$browsers = if ($Browser -eq 'all') { @('chrome', 'chromium') } else { @($Browser) }
+$browsers = if ($Browser -eq 'all') { @('chrome', 'chromium', 'edge') } else { @($Browser) }
 foreach ($selected in $browsers) {
     $manifestDir = Join-Path $env:LOCALAPPDATA "LinkSwift\NativeMessagingHosts\$selected"
     $manifestPath = Join-Path $manifestDir "$hostName.json"

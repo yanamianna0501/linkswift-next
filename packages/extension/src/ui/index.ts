@@ -1,5 +1,6 @@
 import './style.css';
 import type { Chunk, ErrorCode, Phase } from '@linkswift/protocol';
+import { engineInstallGuide } from '../shared/engine-install';
 import type { PublicJob, ReplyData, SettingsDirectoryUpdate, UIMessage } from '../shared/messages';
 import { loadSettings } from './settings';
 import type { SettingsPanel } from './settings';
@@ -85,6 +86,14 @@ nav.setAttribute('role', 'tablist');
 nav.setAttribute('aria-label', 'LinkSwift');
 const queue = element('section');
 const settings: SettingsPanel = element('section');
+const engine = engineInstallGuide(document, () => send({ type: 'engine.probe' }));
+const install = action('安装下载引擎', () => {
+  activateTab(1);
+  engine.open();
+});
+const engineBar = element('div');
+engineBar.className = 'engine-bar';
+engineBar.append(engine.status, install);
 const panels = [queue, settings];
 const tabs = ['下载队列', '设置'].map((label, index) => {
   const panel = panels[index];
@@ -100,6 +109,7 @@ const tabs = ['下载队列', '设置'].map((label, index) => {
   return tab;
 });
 function activateTab(index: number, focus = false) {
+  install.hidden = index === 1;
   tabs.forEach((tab, i) => {
     tab.setAttribute('aria-selected', String(i === index));
     tab.tabIndex = i === index ? 0 : -1;
@@ -146,7 +156,7 @@ path.setAttribute('d', 'M12 3v12m-4-4 4 4 4-4M5 15v4a2 2 0 0 0 2 2h10a2 2 0 0 0 
 svg.append(path);
 empty.append(svg, element('h2', '当前队列为空'), element('p', '在网盘页面勾选文件，然后点击 LinkSwift 添加下载。'));
 queue.append(empty);
-app.append(header, nav, status, queue, settings);
+app.append(header, nav, engineBar, status, queue, settings);
 
 const history = new Map<string, ReturnType<typeof createJob>>();
 const bytes = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
@@ -355,7 +365,8 @@ function onRuntimeMessage(message: SettingsDirectoryUpdate, sender: chrome.runti
   }
 }
 chrome.runtime.onMessage?.addListener(onRuntimeMessage);
-void loadSettings(settings, send);
+void loadSettings(settings, send, engine.panel);
+void engine.check();
 
 let polling = false;
 function poll() {

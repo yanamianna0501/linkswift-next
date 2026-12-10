@@ -1,10 +1,24 @@
 import { isEvent, isReply, isRequest, isSaveDir, MAX_FRAME_BYTES } from '@linkswift/protocol';
 import type { Event, Reply, Request } from '@linkswift/protocol';
+import type { EngineStatus } from '../shared/messages';
 import { loopback } from '../shared/routes';
+
+export const nativeHostName = 'org.linkswift.engine';
 
 export interface Transport {
   send(request: Request): Promise<Reply>;
   close(): void;
+}
+
+export async function probeEngine(transport: Transport, extensionId: string): Promise<EngineStatus> {
+  // A read-only lookup works with existing hosts. NOT_FOUND confirms the host answered.
+  try {
+    const reply = await transport.send({ v: 1, id: crypto.randomUUID(), op: 'get', jobId: crypto.randomUUID() });
+    if (reply.ok || reply.error === 'NOT_FOUND') return { connected: true, hostName: nativeHostName, extensionId };
+  } catch {
+    // Chrome's disconnect error may include native paths.
+  }
+  return { connected: false, hostName: nativeHostName, extensionId, error: '未连接本地下载引擎。' };
 }
 
 export async function pickDirectory(transport: Transport, initialDir: unknown) {

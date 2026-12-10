@@ -21,22 +21,44 @@ export function buildCliArgv(file: ExportFile, tool: CliTool, shell: CliShell = 
 }
 
 export function serializeCli(argv: readonly string[], shell: CliShell): string {
-  return argv.map((arg) => {
-    if (arg.includes('\0')) throw new RangeError('Invalid CLI argument')
-    if (/^[A-Za-z0-9._/-]+$/u.test(arg)) return arg
-    if (shell === 'powershell') {
-      // PowerShell treats typographic apostrophes as delimiters inside single-quoted strings.
-      return "'" + arg.replace(/['‘’‚‛]/gu, '$&$&') + "'"
-    }
-    return "'" + arg.replaceAll("'", "'\"'\"'") + "'"
-  }).join(' ')
+  if (argv.some((arg) => arg.includes('\0'))) throw new RangeError('Invalid CLI argument')
+  if (shell === 'bash') return argv.map(quoteBash).join(' ')
+  const [program, ...args] = argv
+  if (program === undefined) return ''
+  const commandLine = args.map(quoteWindowsArgument).join(' ')
+  // Pass one pre-encoded command line to CreateProcess in both PowerShell 5.1 and 7+.
+  // Direct native invocation in 5.1 can strip embedded quotes and drop empty arguments.
+  return `$LASTEXITCODE = (Start-Process -FilePath ${quotePowerShell(program)}` +
+    (commandLine ? ` -ArgumentList ${quotePowerShell(commandLine)}` : '') +
+    ' -WorkingDirectory $PWD.ProviderPath -NoNewWindow -Wait -PassThru -ErrorAction Stop).ExitCode'
+}
+
+function quoteBash(arg: string): string {
+  return /^[A-Za-z0-9._/-]+$/u.test(arg) ? arg : "'" + arg.replaceAll("'", "'\"'\"'") + "'"
+}
+
+function quotePowerShell(arg: string): string {
+  // PowerShell also recognizes typographic apostrophes as string delimiters.
+  return "'" + arg.replace(/['‘’‚‛]/gu, '$&$&') + "'"
+}
+
+function quoteWindowsArgument(arg: string): string {
+  if (arg && !/[\s"]/u.test(arg)) return arg
+  // Double backslashes before literal quotes and before the closing delimiter.
+  return '"' + arg.replace(/(\\*)"/gu, '$1$1\\"').replace(/\\+$/u, '$&$&') + '"'
 }
 
 export function buildCliCommand(file: ExportFile, tool: CliTool, shell: CliShell): string {
   const command = serializeCli(buildCliArgv(file, tool, shell), shell)
   const dir = tool === 'curl' ? joinSaveDirectory(file.saveDir, file.relativePath) : undefined
   if (!dir) return command
-  const path = serializeCli([dir], shell)
-  return shell === 'bash' ? `cd -- ${path} && ${command}` :
-    `Set-Location -LiteralPath ${path}; if ($?) { ${command} }`
+  // An explicit relative path also avoids shell shortcuts such as "cd -".
+  const directory = file.saveDir ? dir : './' + dir
+  if (shell === 'bash') {
+    const path = quoteBash(directory)
+    return `mkdir -p -- ${path} && cd -- ${path} && ${command}`
+  }
+  const path = quotePowerShell(directory)
+  return `[void][System.IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(${path})); ` +
+    `if ($?) { Set-Location -LiteralPath ${path} -ErrorAction Stop; ${command} }`
 }

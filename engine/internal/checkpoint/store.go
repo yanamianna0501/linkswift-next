@@ -27,6 +27,8 @@ type Record struct {
 	Digest      string
 	Error       string
 	PublishName string
+	// MovePending records an exclusive rename intent before the staging file is moved.
+	MovePending bool `json:",omitempty"`
 	// Once set, the completed destination was synced before staging removal.
 	Published bool
 }

@@ -57,18 +57,18 @@ function note(text: string) {
   return node;
 }
 
-export async function loadSettings(panel: SettingsPanel, send: Send) {
+export async function loadSettings(panel: SettingsPanel, send: Send, guide: HTMLElement) {
   panel.setAttribute('aria-busy', 'true');
   const state = document.createElement('p');
   state.className = 'panel-state';
   state.setAttribute('role', 'status');
   state.textContent = '正在加载设置…';
-  panel.replaceChildren(state);
+  panel.replaceChildren(guide, state);
   let error: string;
   try {
     const result = await send({ type: 'settings' });
     if (result.ok && result.settings) {
-      renderSettings(panel, result.settings, send);
+      renderSettings(panel, result.settings, send, state);
       return;
     }
     error = result.ok ? '未收到设置。' : result.error;
@@ -82,11 +82,11 @@ export async function loadSettings(panel: SettingsPanel, send: Send) {
   const retry = document.createElement('button');
   retry.type = 'button';
   retry.textContent = '重试';
-  retry.onclick = () => void loadSettings(panel, send);
+  retry.onclick = () => void loadSettings(panel, send, guide);
   panel.append(retry);
 }
 
-function renderSettings(panel: SettingsPanel, initial: Settings, send: Send) {
+function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, state: HTMLElement) {
   let settings = initial;
   const form = document.createElement('form');
   const controls = document.createElement('fieldset');
@@ -218,7 +218,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send) {
   footer.append(save, feedback);
   controls.append(exporter.wrapper, rpc, engine, cli, advanced, footer);
   form.append(controls);
-  panel.replaceChildren(form);
+  state.replaceWith(form);
 
   function report(text: string, tone = '') {
     feedback.textContent = text;

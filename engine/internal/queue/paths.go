@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -110,8 +111,18 @@ func (e *Engine) recoverPublication(record *checkpoint.Record) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !verify.Linked(part, filepath.Join(dir, record.PublishName)) {
+	dst := filepath.Join(dir, record.PublishName)
+	if record.MovePending {
+		// If the source still exists, the exclusive move never happened.
+		if _, err := os.Lstat(part); !errors.Is(err, fs.ErrNotExist) {
+			return false, err
+		}
+		matches, err := verify.MatchesFile(context.Background(), dst, record.Size, record.Digest)
+		if err != nil || !matches {
+			return false, err
+		}
+	} else if !verify.Linked(part, dst) {
 		return false, nil
 	}
-	return true, checkpoint.SyncDir(dir)
+	return true, syncPublication(part, dir, record.MovePending)
 }

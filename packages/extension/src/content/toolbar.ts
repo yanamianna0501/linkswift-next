@@ -1,6 +1,7 @@
 import type { ModalSettings, PageMessage, PublicRow, ReplyData } from '../shared/messages';
 import type { AdapterCode, Selection } from '../adapters';
 import { credentialLabels, directoryControl, idmDirectoryNotice, rpcNames } from '../shared/download-controls';
+import { engineInstallGuide } from '../shared/engine-install';
 import type { Route } from '../shared/routes';
 import { rpcExporter, validDirectory } from '../worker/settings';
 
@@ -106,6 +107,21 @@ const stylesheet = `
   header, .actions, .batch-bar, .modal-controls, .directory-control { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   header { justify-content: space-between; }
   .batch-bar, .modal-controls { margin-top: 9px; }
+  .engine-install, .browser-warning { margin-top: 9px; }
+  .engine-guide { margin-top: 4px; }
+  .engine-guide summary { cursor: pointer; font-weight: 650; }
+  .engine-guide[open], .browser-warning { padding: 9px; border-radius: 10px; background: var(--subtle); }
+  .engine-guide ol { padding-inline-start: 20px; }
+  .engine-guide ol li { display: list-item; padding: 2px 0; border: 0; }
+  .engine-guide a { color: var(--accent); }
+  .engine-commands { display: grid; gap: 8px; margin-block: 8px; }
+  .engine-commands > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; align-items: center; }
+  .engine-commands strong { grid-column: 1 / -1; }
+  .engine-commands code { overflow-wrap: anywhere; user-select: all; }
+  .engine-guide > button + span { margin-inline-start: 6px; }
+  .engine-status[data-tone="success"] { color: var(--success); }
+  .browser-note, .browser-warning p { margin: 0 0 5px; }
+  .browser-note { flex-basis: 100%; color: var(--muted); }
   .directory-control { flex: 1 1 100%; }
   .directory-control label { display: flex; align-items: center; flex: 1 1 260px; gap: 6px; }
   .directory-control input { flex: 1; width: 100%; min-width: 0; }
@@ -271,6 +287,10 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   dialog.setAttribute('aria-labelledby', heading.id);
   const title = doc.createElement('header');
   title.append(heading, button('关闭', () => dialog.close()));
+  const engine = engineInstallGuide(doc, () => send({ type: 'engine.probe' }));
+  const install = doc.createElement('div');
+  install.className = 'engine-install';
+  install.append(engine.status, engine.panel);
   const list = doc.createElement('ul');
   const controls = doc.createElement('div');
   controls.className = 'modal-controls';
@@ -308,19 +328,33 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   all.type = 'checkbox';
   allLabel.append(all, ' 全选');
   const download = button('批量下载', () => void runRows('submit', selected('submit')));
+  const browser = button('用浏览器下载所选文件', () => void downloadInBrowser(selected('browser')));
   const push = button('全部推送至下载器', () => void runRows('push', selected('push')));
   const saveAll = button('全部转存并取链', () => void runRows('saveShareToDrive', needingSave()));
   const cleanAll = button('清理全部临时转存', () => void runRows('cleanup_temp_save', havingCopies()));
   download.dataset.action = 'download-all';
+  browser.dataset.action = 'browser-download-all';
   push.dataset.action = 'push-all';
   saveAll.dataset.action = 'save-all';
   cleanAll.dataset.action = 'clean-all';
-  batchBar.append(allLabel, download, push, saveAll, cleanAll);
-  controls.hidden = batchBar.hidden = allLabel.hidden = download.hidden = push.hidden = saveAll.hidden = cleanAll.hidden = true;
+  const browserNote = doc.createElement('p');
+  browserNote.className = 'browser-note';
+  browserNote.textContent = '浏览器下载使用浏览器的保存设置，不提供多分片并发或 SHA-256 校验。';
+  batchBar.append(allLabel, download, browser, push, saveAll, cleanAll, browserNote);
+  const warning = doc.createElement('div');
+  warning.className = 'browser-warning';
+  warning.hidden = true;
+  const warningText = doc.createElement('p');
+  warningText.setAttribute('role', 'status');
+  const warningActions = doc.createElement('div');
+  warningActions.className = 'actions';
+  warningActions.append(button('安装下载引擎', () => engine.open()),
+    button('仍尝试浏览器下载', () => void downloadInBrowser(browserConfirmation, true)));
+  warning.append(warningText, warningActions);
   const auth = button('前往授权', () => void copyOrAuthorize(auth, { type: 'oauth.begin' },
     '请在新打开的标签页完成授权，然后重新解析所选文件。'));
   auth.hidden = true;
-  dialog.append(title, status, controls, batchBar, list, auth);
+  dialog.append(title, status, install, controls, batchBar, warning, list, auth);
   root.append(trigger, dialog);
   shadow.append(style, root);
   anchor[route.placement](host);
@@ -332,10 +366,12 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     feedback: HTMLSpanElement;
     check?: HTMLInputElement;
     download?: HTMLButtonElement;
+    browser?: HTMLButtonElement;
     push?: HTMLButtonElement;
     save?: HTMLButtonElement;
     clean?: HTMLButtonElement;
     queued: boolean;
+    browserStarted: boolean;
     pushed: Set<string>;
   };
   const headerNames = { referer: 'Referer', cookie: 'Cookie', userAgent: 'User-Agent' };
@@ -344,6 +380,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   let generation = 0;
   let probe = 0;
   let running = false;
+  let browserConfirmation: Row[] = [];
 
   function report(message: string, tone = '') {
     status.textContent = message;
@@ -364,10 +401,14 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     return JSON.stringify([rpcTarget(), directory.input.value || settings?.rpcDirs[rpcTarget()] || '']);
   }
 
-  function selected(action: 'submit' | 'push') {
+  function selected(action: 'submit' | 'push' | 'browser') {
     const key = pushKey();
-    return [...rows.values()].filter((row) => row.check?.checked &&
-      (action === 'submit' ? !row.queued : !row.pushed.has(key)));
+    return [...rows.values()].filter((row) => {
+      if (!row.check?.checked) return false;
+      if (action === 'submit') return !row.queued;
+      if (action === 'browser') return !row.browserStarted;
+      return !row.pushed.has(key);
+    });
   }
 
   function needingSave() {
@@ -387,11 +428,12 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     all.indeterminate = checked > 0 && checked < eligible.length;
     all.disabled = running || !eligible.length;
     download.disabled = running || !selected('submit').length;
+    browser.disabled = running || !selected('browser').length;
     push.disabled = running || !selected('push').length;
     saveAll.disabled = cleanAll.disabled = running;
     saveAll.hidden = !saves;
     cleanAll.hidden = copies < 2;
-    allLabel.hidden = download.hidden = push.hidden = !eligible.length;
+    allLabel.hidden = download.hidden = browser.hidden = push.hidden = browserNote.hidden = !eligible.length;
     batchBar.hidden = !eligible.length && !saves && copies < 2;
 
     const key = pushKey();
@@ -403,6 +445,10 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
         const pushed = row.pushed.has(key);
         row.push.disabled = running || pushed;
         row.push.textContent = pushed ? '已推送' : '一键推送';
+      }
+      if (row.browser) {
+        row.browser.disabled = running || row.browserStarted;
+        row.browser.textContent = row.browserStarted ? '已交给浏览器' : '用浏览器下载';
       }
       if (row.save) row.save.disabled = running;
       if (row.clean) row.clean.disabled = running;
@@ -438,6 +484,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   };
   all.onchange = () => {
     for (const { check } of rows.values()) if (check) check.checked = all.checked;
+    clearBrowserWarning();
     updateControls();
   };
 
@@ -468,12 +515,16 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     list.replaceChildren();
     list.setAttribute('aria-busy', 'true');
     controls.hidden = batchBar.hidden = auth.hidden = true;
+    engine.panel.open = false;
+    clearBrowserWarning();
     resetConnection();
     status.setAttribute('data-loading', '');
     report('正在解析直链…');
     if (!dialog.open) dialog.showModal();
     try {
-      const result = await send({ type: 'resolve', files: domSelection(doc) });
+      const resolution = send({ type: 'resolve', files: domSelection(doc) });
+      void engine.check();
+      const result = await resolution;
       if (!active) return;
       if (!result.ok) {
         report(result.error, 'error');
@@ -517,13 +568,19 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     const feedback = doc.createElement('span');
     feedback.className = 'row-result';
     feedback.setAttribute('role', 'status');
-    const row: Row = { item, node, feedback, queued: previous?.queued ?? false, pushed: previous?.pushed ?? new Set() };
+    const row: Row = {
+      item, node, feedback, queued: previous?.queued ?? false, browserStarted: previous?.browserStarted ?? false,
+      pushed: previous?.pushed ?? new Set(),
+    };
     if (!item.error) {
       const check = doc.createElement('input');
       check.type = 'checkbox';
       check.checked = previous?.check?.checked ?? true;
       check.setAttribute('aria-label', '选择 ' + item.name);
-      check.onchange = updateControls;
+      check.onchange = () => {
+        clearBrowserWarning();
+        updateControls();
+      };
       row.check = check;
       node.append(check);
     }
@@ -554,9 +611,11 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     } else {
       row.download = button('下载', () => void runRows('submit', [row]));
       row.download.dataset.action = 'download';
+      row.browser = button('用浏览器下载', () => void downloadInBrowser([row]));
+      row.browser.dataset.action = 'browser-download';
       row.push = button('一键推送', () => void runRows('push', [row]));
       row.push.dataset.action = 'push';
-      actions.append(row.download, row.push);
+      actions.append(row.download, row.browser, row.push);
       for (const [type, label] of [
         ['copy_direct', '复制直链'], ['copy_cli', '复制 CLI'],
         ...(item.hasMirrors ? [['mirrors', '复制备用地址'] as const] : []),
@@ -588,6 +647,53 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     return null;
   }
 
+  function clearBrowserWarning() {
+    browserConfirmation = [];
+    warning.hidden = true;
+  }
+
+  async function downloadInBrowser(entries: Row[], force = false) {
+    if (running || !entries.length) return;
+    clearBrowserWarning();
+    running = trigger.disabled = true;
+    updateControls();
+    report('正在启动浏览器下载…');
+    try {
+      const result = await send({
+        type: 'browser.download', rowIds: entries.map(({ item }) => item.id),
+        ...(force ? { forceBrowserDownload: true } : {}),
+      });
+      if (!active) return;
+      if (!result.ok) {
+        if (result.needsConfirmation && !force) {
+          browserConfirmation = entries;
+          warningText.textContent = result.error;
+          warning.hidden = false;
+          report('');
+        } else report(result.error, 'error');
+        return;
+      }
+      if (!result.browserDownloads) {
+        report('无法启动浏览器下载。', 'error');
+        return;
+      }
+      const failed = new Set(result.browserDownloads.failedRowIds);
+      for (const row of entries) {
+        row.browserStarted = !failed.has(row.item.id);
+        row.feedback.textContent = row.browserStarted ? '已交给浏览器下载。' : '浏览器未能启动下载。';
+        row.feedback.dataset.tone = row.browserStarted ? '' : 'error';
+      }
+      const started = entries.length - failed.size;
+      report(`已交给浏览器下载 ${started} 个文件${failed.size ? `，${failed.size} 个未能启动` : ''}。`,
+        failed.size ? 'error' : 'success');
+    } catch {
+      if (active) report('无法启动浏览器下载。', 'error');
+    } finally {
+      running = trigger.disabled = false;
+      if (active) updateControls();
+    }
+  }
+
   const actionLabels: Record<RowAction, { pending: string; success: string; count: string }> = {
     submit: { pending: '正在加入下载队列…', success: '已加入 LinkSwift 下载队列。', count: '已加入队列' },
     push: { pending: '正在推送至下载器…', success: '已推送至下载器。', count: '已推送' },
@@ -600,6 +706,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     const dest = rpcTarget();
     const dir = type === 'submit' || (type === 'push' && dest !== 'idm') ? readDirectory() : '';
     if (dir === null) return;
+    clearBrowserWarning();
     const key = pushKey();
     const options = dir ? { batchSaveDir: dir } : {};
     const labels = actionLabels[type];
@@ -624,7 +731,13 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
           else message = { type: 'cleanup_temp_save', rowId };
           const result = await send(message);
           if (!active) return;
-          if (!result.ok) error = result.error;
+          if (!result.ok) {
+            error = result.error;
+            if (result.engineOffline) {
+              engine.showStatus(false);
+              if (dialog.open && !engine.panel.open) engine.open();
+            }
+          }
           else if (type === 'submit') row.queued = true;
           else if (type === 'push') row.pushed.add(key);
           else if (type === 'cleanup_temp_save') {

@@ -1,4 +1,5 @@
-import { base64, endpoint, fail, fixFilename, joinSaveDirectory, ok, postRpc, rpcRequest, validFile } from './common'
+import { isPortableBasename } from '@linkswift/protocol'
+import { base64, endpoint, fail, joinSaveDirectory, ok, postRpc, rpcRequest, validFile } from './common'
 import type { ExportFile, Fetcher, RpcConfig, RpcResult } from './common'
 
 export interface BitCometConfig extends RpcConfig {
@@ -35,8 +36,9 @@ export function buildBitCometLink(file: ExportFile, fields?: Readonly<Record<str
   if (!validFile(file)) throw new RangeError('Invalid BitComet input')
   const params = new URLSearchParams()
   applyFields(params, file, fields)
+  if (params.has('file_name') && !isPortableBasename(params.get('file_name'))) throw new RangeError('Invalid BitComet input')
   const extra = params.toString()
-  const body = `AA/${encodeURIComponent(fixFilename(file.name))}/?url=${encodeURIComponent(file.url)}${extra ? '&' + extra : ''}ZZ`
+  const body = `AA/${encodeURIComponent(file.name)}/?url=${encodeURIComponent(file.url)}${extra ? '&' + extra : ''}ZZ`
   return 'bc://http/' + base64(body)
 }
 
@@ -49,6 +51,7 @@ export async function sendBitComet(
   if (!url) return fail('configuration')
   const params = new URLSearchParams({ url: file.url, file_name: file.name, connection: '200' })
   applyFields(params, file, config.fields)
+  if (!isPortableBasename(params.get('file_name'))) return fail('configuration')
   if (dir) params.set('save_path', dir)
   return postRpc(config, url, {
     headers: {

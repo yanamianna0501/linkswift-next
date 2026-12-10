@@ -1,6 +1,9 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { startMockDrive } from '../../../../mock-drive/src/server.mjs'
 import {
   buildBitCometLink, buildCliArgv, buildCliCommand, createIdmExporter, getAria2Version, pingAbdm,
@@ -11,6 +14,8 @@ import { joinSaveDirectory } from '../../src/exports/common'
 
 let fixture: Awaited<ReturnType<typeof startMockDrive>>
 const run = promisify(execFile)
+const windows = process.platform === 'win32'
+const hasPwsh = windows && spawnSync('pwsh.exe', ['-NoProfile', '-Command', 'exit 0']).status === 0
 const file: ExportFile = {
   url: 'https://files.example.test/example.bin?q=signed',
   name: '课件,示例.bin',
@@ -24,10 +29,10 @@ const file: ExportFile = {
   },
 }
 
-beforeAll(async () => { fixture = await startMockDrive() })
-afterAll(async () => { await fixture?.close() })
-
 describe('downloader exporters', () => {
+  beforeAll(async () => { fixture = await startMockDrive() })
+  afterAll(async () => { await fixture?.close() })
+
   it('sends Aria2 JSON-RPC version and add URI with optional secret and download options', async () => {
     const endpoint = fixture.origin + '/jsonrpc'
     await expect(getAria2Version({ endpoint })).resolves.toEqual({
@@ -103,10 +108,11 @@ describe('downloader exporters', () => {
   })
 
   it('exports BitComet link payload and form, and reports rejection', async () => {
-    const address = buildBitCometLink({ ...file, name: '文件:样例.bin' }, { connection: '1', user_agent: 'Override' })
+    const name = "文件&样例'`.bin"
+    const address = buildBitCometLink({ ...file, name }, { connection: '1', user_agent: 'Override' })
     expect(address.startsWith('bc://http/')).toBe(true)
     expect(Buffer.from(address.slice('bc://http/'.length), 'base64').toString('utf8')).toBe(
-      `AA/${encodeURIComponent('文件_样例.bin')}/?url=${encodeURIComponent(file.url)}` +
+      `AA/${encodeURIComponent(name)}/?url=${encodeURIComponent(file.url)}` +
       '&user_agent=Override&referrer=https%3A%2F%2Fpan.example.test%2Fshare&cookie=mock_session%3Dclassroom&connection=1ZZ',
     )
     const endpoint = fixture.origin + '/panel/task_add_httpftp_result'
@@ -127,6 +133,19 @@ describe('downloader exporters', () => {
       .resolves.toEqual({ ok: false, error: 'rejected' })
     await expect(sendBitComet({ endpoint }, file, async () => { throw new Error('fixture failure') }))
       .resolves.toEqual({ ok: false, error: 'network' })
+  })
+
+  it('accepts nested relative paths in RPC exports without a base directory', async () => {
+    const input = { ...file, relativePath: '数学/第一讲', saveDir: '' }
+    const endpoint = fixture.origin
+    await sendAria2({ endpoint }, input)
+    expect(fixture.records.rpc.at(-1)?.body).toMatchObject({
+      params: [[input.url], expect.objectContaining({ dir: '数学/第一讲' })],
+    })
+    await sendAbdm({ endpoint }, input)
+    expect(fixture.records.rpc.at(-1)?.body).toMatchObject({ folder: '数学/第一讲' })
+    await sendBitComet({ endpoint }, input)
+    expect(fixture.records.rpc.at(-1)?.body).toMatchObject({ save_path: '数学/第一讲' })
   })
 
   it('returns structured preflight, malformed, HTTP, and timeout errors', async () => {
@@ -155,9 +174,63 @@ describe('downloader exporters', () => {
     )
   })
 
+  it.skipIf(process.platform === 'win32')('runs curl against the CLI stub', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'linkswift-cli-'))
+    const input = {
+      url: fixture.origin + '/rpc/cli', name: 'output.bin', headers: { 'X-Value': 'fixture cli' },
+      relativePath: "Course\\Week '1",
+    }
+    try {
+      await run('/bin/bash', ['-c', buildCliCommand(input, 'curl', 'bash')], { cwd })
+      expect(fixture.records.rpc.at(-1)).toMatchObject({ path: '/rpc/cli', headers: { 'x-value': 'fixture cli' } })
+      expect(JSON.parse(await readFile(join(cwd, 'Course', "Week '1", input.name), 'utf8'))).toEqual({ ok: true })
+    } finally {
+      await rm(cwd, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('export preflight and CLI commands', () => {
+  it.each([
+    '', '.', '..', '../escape', 'dir/file', 'dir\\file', 'CON', 'nul', 'COM1.txt', 'lpt².log',
+    'AUX .txt', 'CONIN$', 'CONOUT$.txt', 'drive:stream', 'a<b', 'a>b', 'a"b', 'a|b', 'a?b', 'a*b',
+    'a\0b', 'a\nb', 'a\u0001b', 'a\u007fb', 'a\u0085b', 'end.', 'end ', '例'.repeat(86), '\ud800',
+  ].map((name) => [JSON.stringify(name), name]))('rejects unsafe filename %s in every exporter', async (_label, name) => {
+    const invalid = { ...file, name }
+    const endpoint = 'http://127.0.0.1:8080'
+    const fetcher = vi.fn()
+    expect(() => buildCliCommand(invalid, 'curl', 'bash')).toThrow(RangeError)
+    expect(() => buildCliArgv(invalid, 'aria2c', 'powershell')).toThrow(RangeError)
+    expect(() => serializeIdm(invalid, 1)).toThrow(RangeError)
+    expect(() => buildBitCometLink(invalid)).toThrow(RangeError)
+    const results = await Promise.all([
+      sendAria2({ endpoint }, invalid, fetcher),
+      sendAbdm({ endpoint }, invalid, fetcher),
+      sendIdm({ endpoint, clientId: 'fixture-idm' }, invalid, fetcher),
+      sendBitComet({ endpoint }, invalid, fetcher),
+    ])
+    for (const result of results) expect(result).toEqual({ ok: false, error: 'configuration' })
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+
+  it('validates the BitComet filename override', async () => {
+    const fields = { file_name: 'NUL.txt' }
+    const fetcher = vi.fn()
+    expect(() => buildBitCometLink(file, fields)).toThrow(RangeError)
+    const endpoint = 'http://127.0.0.1:8080'
+    await expect(sendBitComet({ endpoint, fields }, file, fetcher))
+      .resolves.toEqual({ ok: false, error: 'configuration' })
+    expect(fetcher).not.toHaveBeenCalled()
+    await expect(sendBitComet({ endpoint, fields: { file_name: '.课件.bin' } }, file, async (_url, init) => {
+      expect(init.body).toBeInstanceOf(URLSearchParams)
+      expect((init.body as URLSearchParams).get('file_name')).toBe('.课件.bin')
+      return new Response('Add task successfully!')
+    })).resolves.toEqual({ ok: true, value: 'accepted' })
+  })
+
   it('generates CLI argv and preserves literals in Bash and PowerShell', () => {
     const input = {
-      ...file, url: fixture.origin + '/rpc/cli?q=%24legacy',
+      ...file, url: file.url + '&q=%24legacy',
       name: "课堂'$file&.bin", headers: { 'X-Value': '课堂 "$(printf literal)"' },
     }
     expect(buildCliArgv(input, 'curl')).toEqual([
@@ -168,46 +241,118 @@ describe('downloader exporters', () => {
     expect(iri).toEqual(['aria2c', '--out=' + input.name, '--header=X-Value: 课堂 "$(printf literal)"', '--', input.url])
     const bash = buildCliCommand(input, 'curl', 'bash')
     expect(bash).toContain(`'课堂'"'"'$file&.bin'`)
-    const powershell = buildCliCommand(input, 'curl', 'powershell')
-    expect(powershell).toBe(
-      `curl.exe -L -C - --globoff -o '课堂''$file&.bin' -H 'X-Value: 课堂 "$(printf literal)"' -- '${input.url}'`,
+    expect(buildCliCommand(input, 'curl', 'powershell')).toContain(
+      String.raw`-FilePath 'curl.exe' -ArgumentList '-L -C - --globoff -o 课堂''$file&.bin -H "X-Value: 课堂 \"$(printf literal)\"" -- ${input.url}'`,
+    )
+    expect(buildCliCommand(input, 'aria2c', 'powershell')).toContain(
+      String.raw`-FilePath 'aria2c' -ArgumentList '--out=课堂''$file&.bin "--header=X-Value: 课堂 \"$(printf literal)\"" -- ${input.url}'`,
     )
   })
 
-  it.skipIf(process.platform === 'win32')('runs literal arguments and the CLI stub through Bash', async () => {
+  it('encodes empty arguments, typographic quotes and backslashes for Windows native programs', () => {
+    const args = ['', 'a“b”’, $x & `', String.raw`a\"b`, 'end with slash\\', 'plain\\']
+    expect(serializeCli(['tool.exe', ...args], 'powershell')).toBe(
+      '$LASTEXITCODE = (Start-Process -FilePath \'tool.exe\' -ArgumentList \'"" "a“b”’’, $x & `" ' +
+      String.raw`"a\\\"b" "end with slash\\" plain` + "\\' " +
+      '-WorkingDirectory $PWD.ProviderPath -NoNewWindow -Wait -PassThru -ErrorAction Stop).ExitCode',
+    )
+  })
+
+  it.each(['a'.repeat(255), '例'.repeat(85), '.hidden', "课堂'$file&.bin"])('accepts portable filename %s', (name) => {
+    expect(buildCliArgv({ ...file, name }, 'curl')).toContain(name)
+  })
+
+  async function checkPowerShellExport(shell: string) {
+    const args = ['', 'a“b”’, $x & `', String.raw`a\"b`, 'end with slash\\', 'plain\\']
+    const native = serializeCli([process.execPath, '-e', 'console.log(JSON.stringify(process.argv.slice(1)))', '--', ...args], 'powershell')
+    const curl = buildCliCommand({ ...file, relativePath: "Course\\Week [1]'s" }, 'curl', 'powershell')
+    const script = [
+      'function Start-Process {',
+      '  [CmdletBinding()] param($FilePath, $ArgumentList, $WorkingDirectory, [switch]$NoNewWindow, [switch]$Wait, [switch]$PassThru)',
+      "  [IO.File]::WriteAllText([IO.Path]::Combine($WorkingDirectory, 'called'), $FilePath)",
+      '  [pscustomobject]@{ ExitCode = 0 }',
+      '}',
+      curl,
+      'Remove-Item Function:\\Start-Process',
+      native,
+      'exit $LASTEXITCODE',
+    ].join('\n')
+    const encoded = Buffer.from(script, 'utf16le').toString('base64')
+    const cwd = await mkdtemp(join(tmpdir(), 'linkswift-powershell-'))
+    try {
+      const { stdout } = await run(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { cwd })
+      expect(JSON.parse(stdout)).toEqual(args)
+      expect(await readFile(join(cwd, 'Course', "Week [1]'s", 'called'), 'utf8')).toBe('curl.exe')
+    } finally {
+      await rm(cwd, { recursive: true, force: true })
+    }
+  }
+
+  it.runIf(windows)('creates directories and passes literal native arguments through Windows PowerShell 5.1', async () => {
+    await checkPowerShellExport('powershell.exe')
+  })
+
+  it.runIf(hasPwsh)('creates directories and passes literal native arguments through PowerShell 7', async () => {
+    await checkPowerShellExport('pwsh.exe')
+  })
+
+  it.skipIf(process.platform === 'win32')('runs literal arguments and creates nested directories before curl in Bash', async () => {
     const argv = buildCliArgv({
-      url: fixture.origin + '/rpc/cli?q=%24legacy',
+      url: file.url + '&q=%24legacy',
       name: "课堂'$file&.bin", headers: { 'X-Value': '课堂 "$(printf literal)"' },
     }, 'aria2c')
     const script = 'printf "%s\\0" ' + serializeCli(argv.slice(1), 'bash')
     const execution = await run('/bin/bash', ['-c', script])
     expect(execution.stdout.split('\0').slice(0, -1)).toEqual(argv.slice(1))
-    const command = buildCliCommand({
-      url: fixture.origin + '/rpc/cli', name: '/dev/null', headers: { 'X-Value': 'fixture cli' },
-    }, 'curl', 'bash')
-    await run('/bin/bash', ['-c', command])
-    expect(fixture.records.rpc.at(-1)).toMatchObject({ path: '/rpc/cli', headers: { 'x-value': 'fixture cli' } })
+    const cwd = await mkdtemp(join(tmpdir(), 'linkswift-cli-'))
+    const input = {
+      url: file.url, name: 'output.bin', headers: { 'X-Value': 'fixture cli' },
+      relativePath: "Course\\Week '1",
+    }
+    try {
+      const stub = 'curl() { printf "%s\\0" "$@" > output.bin; }\n'
+      await run('/bin/bash', ['-c', stub + buildCliCommand(input, 'curl', 'bash')], { cwd, env: { ...process.env, CDPATH: '/' } })
+      const recorded = await readFile(join(cwd, 'Course', "Week '1", input.name), 'utf8')
+      expect(recorded.split('\0').slice(0, -1)).toEqual(buildCliArgv(input, 'curl').slice(1))
+      await writeFile(join(cwd, 'blocked'), '')
+      const blocked = buildCliCommand({ ...input, relativePath: 'blocked/nested' }, 'curl', 'bash')
+      await expect(run('/bin/bash', ['-c', stub + blocked], { cwd })).rejects.toMatchObject({ code: 1 })
+      await expect(readFile(join(cwd, input.name))).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      await rm(cwd, { recursive: true, force: true })
+    }
   })
 
-  it('joins saveDir and relativePath cleanly across POSIX, Windows, CLI and RPC probes', async () => {
+  it('joins saveDir and relativePath cleanly across POSIX and Windows', () => {
     expect(joinSaveDirectory('/downloads', 'Course/Week 1')).toBe('/downloads/Course/Week 1')
     expect(joinSaveDirectory('D:\\Downloads\\', 'Course/Week 1')).toBe('D:\\Downloads\\Course\\Week 1')
     expect(joinSaveDirectory('/downloads', '../escape')).toBeNull()
     expect(joinSaveDirectory('relative', 'sub')).toBeNull()
+    expect(joinSaveDirectory(undefined, 'Course\\Week 1')).toBe('Course/Week 1')
+    expect(joinSaveDirectory('', 'Course/Week 1')).toBe('Course/Week 1')
+    expect(joinSaveDirectory('', '../escape')).toBeNull()
+    expect(joinSaveDirectory('', 'Course/\ud800')).toBeNull()
+    expect(joinSaveDirectory('', '')).toBeUndefined()
 
     const nested: ExportFile = { ...file, saveDir: '/作业', relativePath: '数学/第一讲' }
     expect(buildCliCommand(nested, 'aria2c', 'bash')).toContain(`-d '/作业/数学/第一讲'`)
-    expect(buildCliCommand(nested, 'curl', 'bash')).toMatch(/^cd -- '\/作业\/数学\/第一讲' && curl /)
+    expect(buildCliCommand(nested, 'curl', 'bash')).toMatch(/^mkdir -p -- '\/作业\/数学\/第一讲' && cd -- '\/作业\/数学\/第一讲' && curl /)
+    const powershell = buildCliCommand({ ...nested, saveDir: 'D:\\Downloads [1]\\' }, 'curl', 'powershell')
+    expect(powershell).toContain(
+      String.raw`::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('D:\Downloads [1]\数学\第一讲')); if ($?) { Set-Location -LiteralPath 'D:\Downloads [1]\数学\第一讲' -ErrorAction Stop; $LASTEXITCODE`,
+    )
+    for (const saveDir of ['', undefined]) {
+      const relative = { ...nested, saveDir }
+      expect(buildCliArgv(relative, 'aria2c').slice(0, 3)).toEqual(['aria2c', '-d', '数学/第一讲'])
+      expect(buildCliCommand(relative, 'curl', 'powershell')).toContain("Set-Location -LiteralPath './数学/第一讲'")
+    }
+  })
 
-    await expect(sendAria2({ endpoint: fixture.origin + '/jsonrpc' }, nested)).resolves.toEqual({
-      ok: true, value: 'f17e000000000001',
-    })
-    expect(fixture.records.rpc.at(-1)?.body).toMatchObject({
-      params: [[nested.url], expect.objectContaining({ dir: '/作业/数学/第一讲' })],
-    })
-    await expect(probeIdm({ endpoint: fixture.origin, clientId: 'fixture-idm' }, async () =>
+  it('probes IDM and BitComet endpoints', async () => {
+    const endpoint = 'http://127.0.0.1:8080'
+    await expect(probeIdm({ endpoint, clientId: 'fixture-idm' }, async () =>
       new Response('', { status: 405 }))).resolves.toEqual({ ok: true, value: 'reachable' })
-    await expect(probeBitComet({ endpoint: fixture.origin + '/panel/task_add_httpftp_result' }, async () =>
+    await expect(probeBitComet({ endpoint }, async () =>
       new Response('ok', { status: 200 }))).resolves.toEqual({ ok: true, value: 'reachable' })
   })
 })

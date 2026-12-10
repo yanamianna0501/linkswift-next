@@ -71,7 +71,7 @@ test('requires explicit Baidu consent before resolving links', async ({ drive, e
   await page.goto(`${drive.origin}/ui/baidu/home`);
   await page.locator('[data-file-id=unicode]').getByRole('checkbox').check();
   await clickToolbar(worker, page, 'button.primary');
-  await expect.poll(async () => (await toolbar(worker, page, 'li'))?.text).toContain('需要登录或重新授权');
+  await expect.poll(async () => (await toolbar(worker, page, 'li[data-row]'))?.text).toContain('需要登录或重新授权');
   expect(await toolbar(worker, page, 'dialog > button')).toMatchObject({ text: '前往授权' });
 
   const [consent] = await Promise.all([
