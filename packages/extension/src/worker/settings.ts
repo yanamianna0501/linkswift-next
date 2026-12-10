@@ -1,7 +1,7 @@
 import { isSaveDir } from '@linkswift/protocol';
 import { loopback } from '../shared/routes';
 
-export const rpcExporters = ['aria2', 'abdm', 'idm', 'bitcomet'] as const;
+export const rpcExporters = ['aria2', 'motrix', 'abdm', 'idm', 'bitcomet'] as const;
 export const exporters = [...rpcExporters, 'cli'] as const;
 export type Exporter = typeof exporters[number];
 export type RpcExporter = typeof rpcExporters[number];
@@ -47,6 +47,7 @@ const defaults: Settings = {
   recentDirs: [],
   rpc: {
     aria2: { endpoint: 'http://127.0.0.1:16800/jsonrpc', directory: '', username: '' },
+    motrix: { endpoint: 'http://127.0.0.1:16800/jsonrpc', directory: '', username: '' },
     abdm: { endpoint: 'http://127.0.0.1:15151/start-headless-download', directory: '', username: '' },
     idm: { endpoint: 'http://127.0.0.1:1001', directory: '', username: '' },
     bitcomet: { endpoint: 'http://127.0.0.1:8080/panel/task_add_httpftp_result', directory: '', username: '' },

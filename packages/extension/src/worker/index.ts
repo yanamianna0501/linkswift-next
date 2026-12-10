@@ -118,7 +118,7 @@ function modalSettings(settings: Settings): ModalSettings {
   return {
     engineDir: settings.engine.downloadDir,
     rpcDirs: {
-      aria2: settings.rpc.aria2.directory, abdm: settings.rpc.abdm.directory,
+      aria2: settings.rpc.aria2.directory, motrix: settings.rpc.motrix.directory, abdm: settings.rpc.abdm.directory,
       bitcomet: settings.rpc.bitcomet.directory, idm: '',
     },
     rpcTarget: settings.exporter === 'cli' ? 'aria2' : settings.exporter,
@@ -176,9 +176,12 @@ async function testRpc(target: unknown, draftValue?: unknown): Promise<ReplyData
   const secret = (validSecret(draft.secret) && draft.secret) || await prefs.getSecret(target);
   const base = { endpoint: config.endpoint, timeoutMs: 5000 };
   switch (target) {
-    case 'aria2': {
+    case 'aria2':
+    case 'motrix': {
       const result = await getAria2Version({ ...base, token: secret }, fetcher);
-      return result.ok ? { ok: true, connection: 'Aria2 ' + result.value.version } : fail(exportErrors[result.error]);
+      if (!result.ok) return fail(exportErrors[result.error]);
+      const client = target === 'motrix' ? 'Motrix · Aria2' : 'Aria2';
+      return { ok: true, connection: client + ' ' + result.value.version };
     }
     case 'abdm': {
       const result = await pingAbdm({ ...base, key: secret }, fetcher);
@@ -229,6 +232,7 @@ async function exportRow(
   const base = { endpoint: target.endpoint };
   const result = await {
     aria2: () => sendAria2({ ...base, token: secret }, file, fetcher),
+    motrix: () => sendAria2({ ...base, token: secret }, file, fetcher),
     abdm: () => sendAbdm({ ...base, key: secret }, file, fetcher),
     idm: () => exportIdm(target.endpoint, secret ?? '', file),
     bitcomet: () => sendBitComet({ ...base, username: target.username, password: secret }, file, fetcher),

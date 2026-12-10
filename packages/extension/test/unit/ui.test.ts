@@ -308,6 +308,35 @@ describe('settings', () => {
     expect(send).toHaveBeenCalledWith({ type: 'settings.update', patch: {}, secret: { key: 'idm', value: 'idm-secret' } });
   });
 
+  it('shows Motrix as an export and RPC option with its own fields and helper note', async () => {
+    await mount((message) => message.type === 'rpc.test'
+      ? { ok: true, connection: 'Motrix · Aria2 1.37.0' }
+      : { ok: true });
+    await openSettings();
+
+    const exporter = get<HTMLSelectElement>('label.exporter select');
+    const rpc = get<HTMLSelectElement>('section.settings-group select');
+    expect(exporter.querySelector('option[value="motrix"]')?.textContent).toBe('Motrix');
+    expect(rpc.querySelector('option[value="motrix"]')?.textContent).toBe('Motrix');
+    const note = 'Motrix 默认监听 16800 端口，RPC 密钥可在 Motrix 设置中查看；测试连接或推送前请先启动 Motrix。';
+    expect(get('section.settings-group .settings-fields:not([hidden])').textContent).not.toContain(note);
+
+    change(exporter, 'motrix');
+    expect(rpc.value).toBe('motrix');
+    const region = get('section.settings-group .settings-fields:not([hidden])');
+    expect(region.textContent).toContain(note);
+    expect(input('本地 RPC 接口地址').value).toBe('http://127.0.0.1:16800/jsonrpc');
+    expect(input('下载保存目录').value).toBe('');
+    expect(region.textContent).not.toContain('比特彗星用户名');
+    input('导出器密钥或 IDM 客户端 ID').value = 'motrix-draft';
+    button('测试连接', region).click();
+    await vi.waitFor(() => expect(region.textContent).toContain('已连接 · Motrix · Aria2 1.37.0'));
+    expect(send).toHaveBeenCalledWith({
+      type: 'rpc.test', target: 'motrix',
+      draft: { endpoint: 'http://127.0.0.1:16800/jsonrpc', username: '', secret: 'motrix-draft' },
+    });
+  });
+
   it('collapses debug fields and shows a debug key save failure beside Save', async () => {
     const key = Promise.withResolvers<ReplyData>();
     await mount((message) => {

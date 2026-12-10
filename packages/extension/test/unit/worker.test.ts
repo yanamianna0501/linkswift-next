@@ -48,6 +48,19 @@ describe('settings migration and serialized writes', () => {
     expect(JSON.stringify(config)).not.toContain('legacy-secret');
   });
 
+  it('adds Motrix defaults to stored settings and preserves existing RPC profiles', () => {
+    const rpc = {
+      aria2: { endpoint: 'http://127.0.0.1:6800/jsonrpc', directory: '/tmp/aria2', username: '' },
+      abdm: { endpoint: 'http://127.0.0.1:15152/start-headless-download', directory: '/tmp/abdm', username: '' },
+      idm: { endpoint: 'http://127.0.0.1:1002/', directory: '', username: '' },
+      bitcomet: { endpoint: 'http://127.0.0.1:8081/panel/task_add_httpftp_result', directory: '/tmp/bitcomet', username: 'user' },
+    };
+    expect(migrateSettings({ version: 1, exporter: 'aria2', rpc })).toMatchObject({
+      exporter: 'aria2',
+      rpc: { ...rpc, motrix: { endpoint: 'http://127.0.0.1:16800/jsonrpc', directory: '', username: '' } },
+    });
+  });
+
   it('serializes overlapping settings updates and recovers after a failed write', async () => {
     const storage = area({ 'linkswift.settings': { rpc: false } });
     const store = new SettingsStore(storage, area());
@@ -592,6 +605,67 @@ describe('directory settings, secret persistence, header policy and RPC push', (
       referer: 'https://www.alipan.com/', 'user-agent': 'Browser/1.0', cookie: 'sid=secret',
     });
     expect(exportHeaders(entry, 'never')).toEqual({});
+  });
+
+  it('tests and pushes to Motrix using its own endpoint, token, directory, and source headers', async () => {
+    const origin = 'http://127.0.0.1:1234';
+    const endpoint = 'http://127.0.0.1:16801/jsonrpc';
+    const url = origin + '/files/clip.mp4';
+    const pageSender = {
+      id: extensionId, frameId: 0, tab: { id: 8 }, url: origin + '/ui/mockdrive/home',
+    } as chrome.runtime.MessageSender;
+    const popupSender = { id: extensionId, url: `chrome-extension://${extensionId}/popup.html` };
+    let listener!: (message: PageMessage | UIMessage, sender: chrome.runtime.MessageSender, respond: (reply: ReplyData) => void) => void;
+    const send = (message: PageMessage | UIMessage, sender: chrome.runtime.MessageSender) =>
+      new Promise<ReplyData>((resolve) => listener(message, sender, resolve));
+    const fetcher = vi.fn(async (target: string, init: RequestInit) => {
+      if (target === origin + '/api/mockdrive/resolve') return Response.json({ items: [{ id: 'clip', url }] });
+      const { id: requestId, method } = JSON.parse(String(init.body));
+      return Response.json({ jsonrpc: '2.0', id: requestId, result: method === 'aria2.getVersion' ? { version: '1.37.0' } : 'gid-1' });
+    });
+    vi.stubGlobal('chrome', {
+      runtime: { id: extensionId, onMessage: { addListener: (handler: typeof listener) => { listener = handler; } } },
+      storage: { local: area({ 'linkswift.secret.aria2': 'separate-token' }), session: area() },
+      tabs: { onRemoved: { addListener: vi.fn() } },
+      cookies: { getAllCookieStores: async () => [] },
+      scripting: { executeScript: async () => [{
+        result: { files: [], storage: { mock_access_token: 'source-token' }, share: {} },
+      }] },
+      declarativeNetRequest: { getSessionRules: async () => [], updateSessionRules: async () => undefined },
+    });
+    vi.stubGlobal('fetch', fetcher);
+    vi.stubGlobal('__LINKSWIFT_PROFILE__', 'classroom');
+    vi.resetModules();
+    await import('../../src/worker/index');
+
+    await expect(send({
+      type: 'settings.update',
+      patch: { exporter: 'motrix', forwardCredentials: 'always', rpc: { motrix: { endpoint, directory: '/tmp/motrix' } } },
+      secret: { key: 'motrix', value: 'motrix-token' },
+    }, popupSender)).resolves.toMatchObject({ ok: true });
+    await expect(send({ type: 'rpc.test', target: 'motrix' }, pageSender))
+      .resolves.toEqual({ ok: true, connection: 'Motrix · Aria2 1.37.0' });
+    expect(fetcher.mock.lastCall?.[0]).toBe(endpoint);
+    expect(JSON.parse(String(fetcher.mock.lastCall?.[1].body))).toMatchObject({
+      jsonrpc: '2.0', method: 'aria2.getVersion', params: ['token:motrix-token'],
+    });
+    fetcher.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(send({ type: 'rpc.test', target: 'motrix' }, pageSender))
+      .resolves.toEqual({ ok: false, error: '导出失败：导出器返回异常状态码。' });
+
+    const resolved = await send({ type: 'resolve', files: [{ id: 'clip', name: 'clip.mp4', size: '5' }] }, pageSender);
+    expect(resolved).toMatchObject({ ok: true, modalSettings: { rpcTarget: 'motrix', rpcDirs: { motrix: '/tmp/motrix' } } });
+    if (!resolved.ok || !resolved.rows?.[0]) throw new Error('Resolve failed');
+    await expect(send({ type: 'push', rowId: resolved.rows[0].id, target: 'motrix' }, pageSender))
+      .resolves.toEqual({ ok: true });
+    expect(fetcher.mock.lastCall?.[0]).toBe(endpoint);
+    expect(JSON.parse(String(fetcher.mock.lastCall?.[1].body))).toMatchObject({
+      jsonrpc: '2.0', method: 'aria2.addUri',
+      params: ['token:motrix-token', [url], {
+        out: 'clip.mp4', dir: '/tmp/motrix', 'user-agent': 'LinkSwift-MockDrive/1.0', referer: origin + '/',
+        header: ['user-agent: LinkSwift-MockDrive/1.0', 'referer: ' + origin + '/', 'authorization: Bearer source-token'],
+      }],
+    });
   });
 
   it('handles pick_directory persistence, modal picker, rpc.test, and push/submit saveDir', async () => {

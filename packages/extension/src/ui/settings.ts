@@ -123,6 +123,9 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     region.className = 'settings-fields';
     region.append(endpoint.wrapper, dir?.wrapper ?? note(idmDirectoryNotice), secret.wrapper);
     if (target === 'bitcomet') region.append(username.wrapper);
+    if (target === 'motrix') {
+      region.append(note('Motrix 默认监听 16800 端口，RPC 密钥可在 Motrix 设置中查看；测试连接或推送前请先启动 Motrix。'));
+    }
     const test = document.createElement('button');
     test.type = 'button';
     test.textContent = '测试连接';

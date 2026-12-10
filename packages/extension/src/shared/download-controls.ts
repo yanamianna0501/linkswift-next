@@ -2,7 +2,7 @@ import type { CredentialMode, RpcExporter } from '../worker/settings';
 import type { ReplyData } from './messages';
 
 export const rpcNames: Record<RpcExporter, string> = {
-  aria2: 'Aria2', abdm: 'ABDM', idm: 'IDM', bitcomet: 'BitComet',
+  aria2: 'Aria2', motrix: 'Motrix', abdm: 'ABDM', idm: 'IDM', bitcomet: 'BitComet',
 };
 export const credentialLabels: Record<CredentialMode, string> = {
   minimum: '仅发送网盘要求的请求头',

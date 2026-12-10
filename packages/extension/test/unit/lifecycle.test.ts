@@ -369,7 +369,7 @@ describe('read-only projection and Shadow DOM safety', () => {
         ok: true,
         modalSettings: {
           engineDir: '/tmp/go', rpcTarget: 'aria2',
-          rpcDirs: { aria2: '/tmp/aria2', abdm: '/tmp/abdm', bitcomet: '', idm: '' },
+          rpcDirs: { aria2: '/tmp/aria2', motrix: '/tmp/motrix', abdm: '/tmp/abdm', bitcomet: '', idm: '' },
           recentDirs: ['/tmp/recent'], forwardCredentials: 'minimum',
         },
         rows: [savedRow, { id: 'two', name: 'b.bin', error: 'SHARE_SAVE_REQUIRED' }],
@@ -389,12 +389,17 @@ describe('read-only projection and Shadow DOM safety', () => {
     shadow.querySelector<HTMLButtonElement>('button.primary')!.click();
     await flush();
 
+    const select = shadow.querySelector<HTMLSelectElement>('.modal-controls > label select')!;
+    expect(select.querySelector('option[value="motrix"]')?.textContent).toBe('Motrix');
+    select.value = 'motrix';
+    select.dispatchEvent(new Event('change'));
+    expect(shadow.querySelector('.directory-summary')?.textContent).toContain('Motrix · /tmp/motrix');
+
     shadow.querySelector<HTMLButtonElement>('.directory-control button')!.click();
     await flush();
     expect(send).toHaveBeenCalledWith({ type: 'pick_directory', initialDir: '' });
     expect(shadow.querySelector<HTMLInputElement>('.directory-control input')!.value).toBe('/tmp/override');
 
-    const select = shadow.querySelector<HTMLSelectElement>('.modal-controls > label select')!;
     select.value = 'idm';
     select.dispatchEvent(new Event('change'));
     expect(shadow.querySelector<HTMLElement>('.idm-notice')!.hidden).toBe(false);

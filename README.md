@@ -36,7 +36,7 @@
 | 目录 | 说明 |
 | :--- | :--- |
 | `packages/protocol/` | TypeScript 协议类型、JSON Schema v1 及 TS/Go 共用的合法/非法消息夹具 |
-| `packages/extension/` | MV3 扩展源码（Content Script、受限 MAIN 桥接、Service Worker、UI、9+1 适配器、5 类导出器、单测与 E2E） |
+| `packages/extension/` | MV3 扩展源码（Content Script、受限 MAIN 桥接、Service Worker、UI、9+1 适配器、6 个导出选项、单测与 E2E） |
 | `engine/` | Go 本地下载引擎（`ipc`、`httpdbg`、`policy`、`probe`、`queue`、`fetch`、`checkpoint`、`verify`）、集成测试与安装脚本 |
 | `mock-drive/` | 零重依赖 Node.js 离线模拟网盘靶场（含 OAuth/HttpOnly/Referer/XSS 测试用例、13 种流故障模式与 RPC 桩） |
 
@@ -44,7 +44,7 @@
 | :--- | :--- |
 | **9 家真实网盘适配器** | 百度网盘、阿里云盘、中国移动云盘、天翼云盘、迅雷云盘、光鸭云盘、夸克网盘、UC 网盘、123 云盘 |
 | **1 个离线演示靶场** | `MockDrive`（一等公民适配器，无需真实账号即可完整验收全链路） |
-| **5 类传统导出器** | Aria2 JSON-RPC、AB Download Manager、IDM、比特彗星（`bc://http/` & Web UI）、CLI（`curl` / `aria2c`） |
+| **6 个导出选项** | Aria2、Motrix（均使用 Aria2 JSON-RPC）、AB Download Manager、IDM、比特彗星（`bc://http/` & Web UI）、CLI（`curl` / `aria2c`） |
 
 ---
 
