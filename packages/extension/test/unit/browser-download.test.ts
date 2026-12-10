@@ -149,7 +149,10 @@ describe('native host connectivity via the worker', () => {
     expect(await send(check, { ...popup, id: 'foreign' })).toMatchObject({ ok: false });
     expect(connectNative).not.toHaveBeenCalled();
     expect(await send(check, popup)).toEqual({
-      ok: true, engine: { connected: false, hostName: 'org.linkswift.engine', extensionId, error: '未连接本地下载引擎。' },
+      ok: true, engine: {
+        connected: false, hostName: 'org.linkswift.engine', extensionId, reason: 'not_found',
+        error: '尚未注册本地下载引擎（请运行注册脚本写入当前扩展 ID）。',
+      },
     });
     install();
     expect(await send(check)).toEqual({ ok: true, engine: { connected: true, hostName: 'org.linkswift.engine', extensionId } });

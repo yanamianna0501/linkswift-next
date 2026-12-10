@@ -93,6 +93,8 @@ npm run build:engine
    ```sh
    ./engine/scripts/install-host.sh --browser ego <扩展ID>
    ```
+   > macOS 上，脚本会把 `linkswift-host` 安装到 `~/Library/Application Support/LinkSwift/bin/`。重新编译引擎后，请再运行一次注册脚本以更新副本。
+
    > Windows 可在 PowerShell 运行 `./engine/scripts/install-host.ps1 <扩展ID> -Browser all`。
 4. 在浏览器中打开终端输出的 `MockDrive` 地址，勾选文件并点击页内 `LinkSwift` 按钮，即可在扩展 Popup / Side Panel 查看实时分片下载进度与导出功能。
 

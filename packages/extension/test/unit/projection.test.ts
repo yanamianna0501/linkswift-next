@@ -44,6 +44,7 @@ describe('live provider selection projection', () => {
           memoizedProps: {
             dataSource: [{ fileId: 'chosen', name: 'ali.txt', driveId: 'disk' }, { fileId: 'other', name: 'other.txt' }],
             selectedKeys: ['chosen'],
+            listModel: { selectedItems: [{ fileId: 'modern', name: 'modern.txt' }] },
           },
         },
       },
@@ -51,6 +52,80 @@ describe('live provider selection projection', () => {
     expect(selections(project('aliyun').files)).toMatchObject([
       { id: 'chosen', name: 'ali.txt', meta: { driveId: 'disk' } },
     ]);
+  });
+
+  it('projects Aliyun listModel selected items with their own drive IDs and raw file fields', () => {
+    history.replaceState({}, '', '/drive/file/all');
+    const sha256 = 'a'.repeat(64);
+    const rawFile = Object.freeze({ drive_id: '369900113', file_id: 'backup', name: 'raw.txt', type: 'file', size: 12 });
+    const backup = Object.freeze(Object.defineProperty({ rawFile, name: 'backup.txt', size: undefined, sha256 }, 'driveId', {
+      get: () => '594454521',
+    }));
+    mount('node-list--fixture', { __reactFiber$test: { memoizedProps: { listModel: {
+      driveId: '369900113',
+      selectedItems: [backup, { fileId: 'resource', driveId: '369900113', name: 'resource.txt', type: 'file', size: 4 }],
+      selectedIds: ['other'],
+      list: [{ fileId: 'other', name: 'other.txt' }],
+    } } } });
+
+    const result = project('aliyun');
+    expect(result.share).toEqual({ driveId: '369900113' });
+    expect(selections(result.files)).toEqual([
+      { id: 'backup', name: 'backup.txt', size: '12', sha256, folder: false, meta: { driveId: '594454521', drive_id: '369900113' } },
+      { id: 'resource', name: 'resource.txt', size: '4', sha256: null, folder: false, meta: { driveId: '369900113' } },
+    ]);
+    expect(project('aliyun', false)).toEqual({ storage: {}, files: [], share: { driveId: '369900113' } });
+  });
+
+  it.each([
+    ['listModel', ['7', 'raw', 'wrapped', 'generic']],
+    ['localStore.listModel', new Set(['7', 'raw', 'wrapped', 'generic'])],
+  ])('matches Aliyun selected IDs against the list from %s', (source, selectedIds) => {
+    const listModel = {
+      driveId: '594454521',
+      selectedIds,
+      selectedItems: [],
+      list: [{ fileId: 'other', name: 'other.txt' }, { fileId: 7, name: 'numeric.txt' },
+        { file_id: 'raw', name: 'raw.txt' }, { rawFile: { file_id: 'wrapped', name: 'wrapped.txt' } },
+        { id: 'generic', name: 'generic.txt' }],
+    };
+    const props = source === 'listModel' ? { listModel } : { localStore: { listModel } };
+    mount('node-list-grid-view--fixture', { __reactFiber$test: { pendingProps: props } });
+
+    const result = project('aliyun');
+    expect(result.share).toEqual({ driveId: '594454521' });
+    expect(selections(result.files)).toMatchObject([
+      { id: '7', name: 'numeric.txt' }, { id: 'raw', name: 'raw.txt' },
+      { id: 'wrapped', name: 'wrapped.txt' }, { id: 'generic', name: 'generic.txt' },
+    ]);
+  });
+
+  it('matches Aliyun selectModel IDs against localStore.rawList and recognizes backup folders', () => {
+    mount('node-list-table-view--fixture', { __reactFiber$test: { memoizedProps: { localStore: {
+      drive_id: '594454521',
+      selectModel: { selected: new Set(['direct', 'wrapped']) },
+      rawList: [
+        { file_id: 'direct', name: 'Direct folder', type: 'backupfolder' },
+        { rawFile: { file_id: 'wrapped', drive_id: '594454521', name: 'Wrapped folder', type: 'backupfolder' } },
+        { file_id: 'other', name: 'Unselected folder', type: 'backupfolder' },
+      ],
+    } } } });
+
+    const result = project('aliyun');
+    expect(result.share).toEqual({ driveId: '594454521' });
+    expect(selections(result.files)).toMatchObject([
+      { id: 'direct', name: 'Direct folder', folder: true },
+      { id: 'wrapped', name: 'Wrapped folder', folder: true, meta: { drive_id: '594454521' } },
+    ]);
+  });
+
+  it('projects an Aliyun single-file share from banner props', () => {
+    history.replaceState({}, '', '/s/shared');
+    mount('banner--fixture', { __reactProps$test: { fileInfo: { file_id: 'single', name: 'shared.txt', size: 8 } } });
+
+    const result = project('aliyun');
+    expect(result.share).toEqual({ shareId: 'shared' });
+    expect(selections(result.files)).toMatchObject([{ id: 'single', name: 'shared.txt', size: '8', folder: false }]);
   });
 
   it('projects Mcloud Vue 2 coName, coSize, and both folder markers', () => {

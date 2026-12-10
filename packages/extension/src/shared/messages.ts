@@ -37,10 +37,12 @@ export type SettingsDirectoryUpdate = {
 };
 
 type EngineProbe = { type: 'engine.probe' };
+export type EngineDisconnectReason = 'not_found' | 'forbidden' | 'exited' | 'timeout';
 export type EngineStatus = {
   connected: boolean;
   hostName: string;
   extensionId: string;
+  reason?: EngineDisconnectReason;
   error?: string;
 };
 

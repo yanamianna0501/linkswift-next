@@ -54,9 +54,22 @@ if [[ ! -f "$binary" || ! -x "$binary" ]]; then
   exit 1
 fi
 
+temporary=
+trap 'if [[ -n "$temporary" ]]; then rm -f -- "$temporary"; fi' EXIT
+installed_binary="$binary"
+
 case "$(uname -s)" in
   Darwin)
     support_dir="$HOME/Library/Application Support"
+    bin_dir="$support_dir/LinkSwift/bin"
+    installed_binary="$bin_dir/linkswift-host"
+    mkdir -p -- "$bin_dir"
+    temporary=$(mktemp "$bin_dir/.linkswift-host.XXXXXX")
+    cp -- "$binary" "$temporary"
+    chmod 0755 "$temporary"
+    xattr -d com.apple.quarantine "$temporary" 2>/dev/null || true
+    mv -f -- "$temporary" "$installed_binary"
+    temporary=
     ego_dir="$support_dir/Citro Labs/ego lite/NativeMessagingHosts"
     chrome_dir="$support_dir/Google/Chrome/NativeMessagingHosts"
     chromium_dir="$support_dir/Chromium/NativeMessagingHosts"
@@ -86,8 +99,6 @@ json_string() {
   printf '"%s"' "$value"
 }
 
-temporary=
-trap 'if [[ -n "$temporary" ]]; then rm -f -- "$temporary"; fi' EXIT
 write_manifest() {
   local destination=$1
   mkdir -p -- "$destination"
@@ -96,7 +107,7 @@ write_manifest() {
 {
   "name": "org.linkswift.engine",
   "description": "LinkSwift download engine",
-  "path": $(json_string "$binary"),
+  "path": $(json_string "$installed_binary"),
   "type": "stdio",
   "allowed_origins": ["chrome-extension://$extension_id/"]
 }

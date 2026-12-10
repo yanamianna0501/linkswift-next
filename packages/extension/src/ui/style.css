@@ -88,7 +88,8 @@ header { justify-content: space-between; }
 .controls, .settings-footer { flex-wrap: wrap; }
 header > button { white-space: nowrap; }
 .engine-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; }
-.engine-status { color: var(--muted); }
+.engine-bar > button { flex-shrink: 0; white-space: nowrap; }
+.engine-status { min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
 .engine-status[data-tone="success"] { color: var(--success); }
 .engine-status[data-tone="error"] { color: var(--danger); }
 .engine-guide { padding: 11px; margin-bottom: 10px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }

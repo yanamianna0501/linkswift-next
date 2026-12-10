@@ -65,6 +65,17 @@ export function projectPage(options: ProjectionOptions): Projection | null {
     const selected = new Set((typeof keys === 'string' ? keys.split(',') : list(keys)).map(String));
     return list(rows).filter((row) => selected.has(String(record(row)[column])));
   };
+  const aliyunFile = (row: Bag) => {
+    const rawFile = row.rawFile;
+    if (!rawFile || typeof rawFile !== 'object') return row;
+    const raw = record(rawFile);
+    const file = { ...raw, ...row };
+    // MobX accessors can be non-enumerable or leave fields unset on the model.
+    for (const key of ['driveId', 'drive_id', 'fileId', 'file_id', 'name', 'size', 'type', 'sha256']) {
+      file[key] = row[key] ?? raw[key];
+    }
+    return file;
+  };
   const storage: Record<string, string> = {};
   const exact: Record<string, string[]> = {
     aliyun: ['token'],
@@ -213,17 +224,26 @@ export function projectPage(options: ProjectionOptions): Projection | null {
     const state = react(selector, ['dataSource', 'selectedKeys'], ['dataSource', 'selectedRowKeys'],
       ['items', 'selectedKeys'], ['files', 'selectedKeys'], ['selectedItems']);
     const view = react(selector, ['driveId'], ['drive_id']);
-    const drive = state.driveId ?? state.drive_id ?? view.driveId ?? view.drive_id;
+    const modelState = react(selector, ['listModel'], ['localStore']);
+    const model = record(modelState.listModel ?? record(modelState.localStore).listModel ?? modelState.localStore);
+    const drive = state.driveId ?? state.drive_id ?? view.driveId ?? view.drive_id ?? model.driveId ?? model.drive_id;
     if (typeof drive === 'string') share.driveId = drive;
     if (options.selection) {
-      const selected = state.selectedKeys ?? state.selectedRowKeys;
-      const keys = new Set((selected instanceof Set ? Array.from(selected) :
-        typeof selected === 'string' ? selected.split(',') : list(selected)).map(String));
-      rows = list(state.dataSource ?? state.items ?? state.files).filter((item) => {
-        const file = record(item);
-        return keys.has(String(file.fileId ?? file.file_id ?? file.id));
-      });
+      const matchFiles = (files: unknown, selected: unknown) => {
+        const ids = Object.prototype.toString.call(selected) === '[object Set]' ? Array.from(selected as Set<unknown>) :
+          typeof selected === 'string' ? selected.split(',') : list(selected);
+        const keys = new Set(ids.map(String));
+        if (!keys.size) return [];
+        return list(files).filter((item) => {
+          const file = record(item);
+          const raw = record(file.rawFile);
+          return keys.has(String(file.fileId ?? file.file_id ?? file.id ?? raw.fileId ?? raw.file_id));
+        });
+      };
+      rows = matchFiles(state.dataSource ?? state.items ?? state.files, state.selectedKeys ?? state.selectedRowKeys);
       if (!rows.length) rows = list(state.selectedItems);
+      if (!rows.length) rows = list(model.selectedItems);
+      if (!rows.length) rows = matchFiles(model.list ?? model.rawList, model.selectedIds ?? record(model.selectModel).selected);
       if (!rows.length && share.shareId) {
         const banner = react('[class^="banner--"]', ['file'], ['fileInfo']);
         const single = record(banner.file ?? banner.fileInfo);
@@ -283,7 +303,8 @@ export function projectPage(options: ProjectionOptions): Projection | null {
   }
   return {
     files: rows.slice(0, 256).map((item) => {
-      const row = record(item);
+      const source = record(item);
+      const row = provider === 'aliyun' ? aliyunFile(source) : source;
       const id = row.fs_id ?? row.fileId ?? row.file_id ?? row.contentID ?? row.fid ?? row.FileId ?? row.resId ?? row.id;
       const name = row.server_filename ?? row.filename ?? row.fileName ?? row.contentName ??
         row.file_name ?? row.FileName ?? row.resName ?? row.coName ?? row.caName ?? row.name;
@@ -297,7 +318,7 @@ export function projectPage(options: ProjectionOptions): Projection | null {
         size: typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? String(size) : size ?? null,
         folder: row.folder === true || row.isdir === 1 || row.isdir === '1' || row.isFolder === true ||
           row.type === 'folder' || row.kind === 'drive#folder' || row.resType === 2 || row.Type === 1 ||
-          row.file === false || mcloudFolder,
+          row.file === false || mcloudFolder || (provider === 'aliyun' && row.type === 'backupfolder'),
         meta: fields(row, metadata),
       };
     }).map((row) => ({ ...fields(row, ['id', 'name', 'size', 'sha256', 'folder']), meta: row.meta })),

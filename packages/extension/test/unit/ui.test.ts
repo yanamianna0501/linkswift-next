@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { idmDirectoryNotice } from '../../src/shared/download-controls';
-import { installCommands } from '../../src/shared/engine-install';
+import { engineInstallGuide, installCommands } from '../../src/shared/engine-install';
 import type { PublicJob, ReplyData, UIMessage } from '../../src/shared/messages';
 import { migrateSettings } from '../../src/worker/settings';
 
@@ -70,7 +70,10 @@ afterEach(() => {
 });
 
 describe('extension tabs and downloads', () => {
-  it.each(['popup', 'sidepanel'])('shows the engine guide and rechecks registration in the %s', async (view) => {
+  it.each([
+    ['popup', 'mac'],
+    ['sidepanel', 'windows'],
+  ] as const)('shows the engine guide and rechecks registration in the %s on %s', async (view, platform) => {
     const extensionId = 'abcdefghijklmnopabcdefghijklmnop';
     document.body.className = view;
     vi.stubGlobal('chrome', {
@@ -78,7 +81,9 @@ describe('extension tabs and downloads', () => {
       tabs: { query: async () => [] },
     });
     const writeText = vi.fn().mockResolvedValue(undefined);
-    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    vi.stubGlobal('navigator', {
+      clipboard: { writeText }, platform: platform === 'windows' ? 'Win32' : 'MacIntel',
+    });
     let connected = false;
     await mount((message) => message.type === 'engine.probe' ?
       { ok: true, engine: { connected, hostName: 'org.linkswift.engine', extensionId } } : { ok: true });
@@ -87,12 +92,19 @@ describe('extension tabs and downloads', () => {
     const guide = get<HTMLDetailsElement>('.engine-guide');
     expect(guide.open).toBe(true);
     expect(get('#settings-tab').getAttribute('aria-selected')).toBe('true');
-    expect(guide.textContent).toContain('无需安装 Go');
-    const expected = [
+    const instructions = guide.querySelector('ol')?.textContent;
+    const windows = [
       'install-host.bat ' + extensionId,
       'powershell -NoProfile -ExecutionPolicy Bypass -File .\\engine\\scripts\\install-host.ps1 -ExtensionId ' + extensionId,
-      './engine/scripts/install-host.sh ' + extensionId,
     ];
+    const shell = './engine/scripts/install-host.sh ' + extensionId;
+    const expected = platform === 'windows' ? [...windows, shell] : [shell, ...windows];
+    if (platform === 'windows') {
+      expect(instructions).toContain('dist-windows-bundle.zip');
+    } else {
+      expect(instructions).toContain('install-host.sh');
+      expect(instructions).not.toContain('dist-windows-bundle.zip');
+    }
     expect([...guide.querySelectorAll('code')].map((node) => node.textContent)).toEqual(expected);
     const copy = [...guide.querySelectorAll('button')].filter((node) => node.textContent === '复制');
     for (let i = 0; i < copy.length; i++) {
@@ -102,6 +114,36 @@ describe('extension tabs and downloads', () => {
     connected = true;
     button('重新检测连接', guide).click();
     await vi.waitFor(() => expect(get('.engine-status').textContent).toBe('下载引擎已连接'));
+  });
+
+  it.each([
+    [{ userAgentData: { platform: 'Windows' }, platform: 'MacIntel' }, 'Windows 命令提示符'],
+    [{ userAgentData: { platform: 'macOS' }, platform: 'Win32' }, 'macOS / Linux'],
+    [{ platform: '', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }, 'Windows 命令提示符'],
+    [{ platform: 'Linux x86_64' }, 'macOS / Linux'],
+  ])('orders guide commands for navigator %j', (navigator, firstCommand) => {
+    vi.stubGlobal('navigator', navigator);
+    const guide = engineInstallGuide(document, async () => ({ ok: true }));
+    expect(guide.panel.querySelector('.engine-commands strong')?.textContent).toBe(firstCommand);
+  });
+
+  it('shows returned engine details and replaces a thrown invalidation error with refresh instructions', async () => {
+    const detail = '尚未注册本地下载引擎（请运行注册脚本写入当前扩展 ID）。';
+    const probe = vi.fn<() => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, engine: {
+        connected: false, hostName: 'org.linkswift.engine', extensionId: '', reason: 'not_found', error: detail,
+      } })
+      .mockResolvedValueOnce({ ok: false, error: '下载引擎检测暂不可用。' })
+      .mockRejectedValueOnce(new Error('Extension context invalidated.'));
+    const guide = engineInstallGuide(document, probe);
+
+    await guide.check();
+    expect(guide.status.textContent).toBe('下载引擎未连接 · ' + detail);
+    await guide.check();
+    expect(guide.status.textContent).toBe('下载引擎未连接 · 下载引擎检测暂不可用。');
+    await guide.check();
+    expect(guide.status.textContent).toBe('扩展已更新或重载，请刷新当前页面后再试。');
+    expect(guide.status.dataset.tone).toBe('error');
   });
 
   it('formats safe placeholders if the runtime has no valid extension ID', async () => {

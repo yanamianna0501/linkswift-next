@@ -9,7 +9,7 @@ import { createLogger } from '../../src/worker/logger';
 import { contentSender, oauthSender, uiSender } from '../../src/worker/sender';
 import { exportHeaders } from '../../src/worker/export-headers';
 import { migrateSettings, SettingsStore } from '../../src/worker/settings';
-import { DebugTransport, NativeTransport } from '../../src/worker/transport';
+import { DebugTransport, NativeTransport, probeEngine } from '../../src/worker/transport';
 import { JobQueue } from '../../src/worker/jobs';
 import { handleReplay } from '../../../../mock-drive/src/providers.mjs';
 import type { PageMessage, ReplyData, UIMessage } from '../../src/shared/messages';
@@ -268,6 +268,87 @@ describe('worker trust and credential scope', () => {
 });
 
 describe('native IPC and the queue', () => {
+  const privatePath = '/Users/fixture-person/Documents/linkswift-host';
+
+  it.each([
+    ['Specified native messaging host not found', 'not_found', '尚未注册本地下载引擎（请运行注册脚本写入当前扩展 ID）。'],
+    ['Native messaging host is not registered', 'not_found', '尚未注册本地下载引擎（请运行注册脚本写入当前扩展 ID）。'],
+    ['Access to the native messaging host is FORBIDDEN', 'forbidden', '当前扩展 ID 未授权访问本地下载引擎（请用下方扩展 ID 重新运行注册脚本）。'],
+    ['Native host has exited', 'exited', '已找到注册清单，但无法启动本地下载引擎（macOS 请重新运行 install-host.sh；Windows 请确认 linkswift-host.exe 未被拦截或移动）。'],
+    ['Failed to start native messaging host: Permission denied', 'exited', '已找到注册清单，但无法启动本地下载引擎（macOS 请重新运行 install-host.sh；Windows 请确认 linkswift-host.exe 未被拦截或移动）。'],
+  ])('sanitizes an onDisconnect diagnostic for %s', async (message, reason, error) => {
+    let disconnect!: () => void;
+    let lastError: { message: string } | undefined;
+    const readLastError = vi.fn(() => lastError);
+    vi.stubGlobal('chrome', { runtime: { get lastError() { return readLastError(); } } });
+    const port = {
+      onMessage: { addListener: vi.fn() },
+      onDisconnect: { addListener: (listener: () => void) => { disconnect = listener; } },
+      postMessage: () => {
+        lastError = { message: `${message}: ${privatePath}` };
+        disconnect();
+        lastError = undefined;
+      },
+    } as unknown as chrome.runtime.Port;
+    const client = new NativeTransport(() => port, vi.fn());
+
+    expect(await probeEngine(client, extensionId)).toEqual({
+      connected: false, hostName: 'org.linkswift.engine', extensionId, reason, error,
+    });
+    expect(readLastError).toHaveBeenCalledOnce();
+  });
+
+  it('reads runtime.lastError on a thrown connect and exposes a generic IPC error', async () => {
+    const lastError = vi.fn(() => ({ message: `Access forbidden at ${privatePath}` }));
+    vi.stubGlobal('chrome', { runtime: { get lastError() { return lastError(); } } });
+    const client = new NativeTransport(() => { throw new Error(privatePath); }, vi.fn());
+
+    await expect(client.send({ v: 1, op: 'get', id, jobId })).rejects.toMatchObject({
+      message: 'Native host disconnected', reason: 'forbidden',
+    });
+    expect(lastError).toHaveBeenCalledOnce();
+    expect(await probeEngine(client, extensionId)).toEqual({
+      connected: false, hostName: 'org.linkswift.engine', extensionId, reason: 'forbidden',
+      error: '当前扩展 ID 未授权访问本地下载引擎（请用下方扩展 ID 重新运行注册脚本）。',
+    });
+  });
+
+  it('keeps thrown connection failures sanitized with or without a recognized diagnostic', async () => {
+    vi.stubGlobal('chrome', { runtime: {} });
+    const connect = vi.fn<() => chrome.runtime.Port>()
+      .mockImplementationOnce(() => { throw new Error(`Error when communicating with ${privatePath}`); })
+      .mockImplementation(() => { throw new Error(privatePath); });
+    const client = new NativeTransport(connect, vi.fn());
+    expect(await probeEngine(client, extensionId)).toMatchObject({ connected: false, reason: 'exited' });
+    expect(await probeEngine(client, extensionId)).toEqual({
+      connected: false, hostName: 'org.linkswift.engine', extensionId,
+      error: '未连接本地下载引擎，请检查安装注册状态或重载扩展后重试。',
+    });
+  });
+
+  it('reports a sanitized timeout and preserves the IPC error message', async () => {
+    vi.useFakeTimers();
+    try {
+      const port = {
+        onMessage: { addListener: vi.fn() },
+        onDisconnect: { addListener: vi.fn() },
+        postMessage: vi.fn(),
+      } as unknown as chrome.runtime.Port;
+      const client = new NativeTransport(() => port, vi.fn());
+      const request = client.send({ v: 1, op: 'get', id, jobId });
+      const assertion = expect(request).rejects.toMatchObject({ message: 'Native host timed out' });
+      const result = probeEngine(client, extensionId);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await assertion;
+      expect(await result).toEqual({
+        connected: false, hostName: 'org.linkswift.engine', extensionId, reason: 'timeout',
+        error: '连接本地下载引擎超时，请稍后重试或检查引擎进程。',
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('correlates replies and reconnects after a native disconnect', async () => {
     vi.stubGlobal('chrome', { runtime: { lastError: undefined } });
     let received!: (message: unknown) => void;
@@ -289,7 +370,7 @@ describe('native IPC and the queue', () => {
     await expect(first).resolves.toEqual(reply);
     const dropped = client.send(request);
     disconnected();
-    await expect(dropped).rejects.toThrow('disconnected');
+    await expect(dropped).rejects.toMatchObject({ message: 'Native host disconnected' });
     const retried = client.send(request);
     received(reply);
     await expect(retried).resolves.toEqual(reply);

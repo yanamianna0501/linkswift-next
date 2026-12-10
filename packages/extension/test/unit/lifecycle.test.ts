@@ -233,6 +233,26 @@ describe('read-only projection and Shadow DOM safety', () => {
     cleanup();
   });
 
+  it('asks the user to refresh the drive page if resolve throws an invalidated-context error', async () => {
+    fixture('/ui/quark/home');
+    const readShadow = inspectShadow();
+    const mount = document.body.appendChild(document.createElement('div'));
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockRejectedValue(new Error('Extension context invalidated.'));
+    const unmount = mountToolbar(mount, detectRoute(location.href)!, send);
+    const shadow = readShadow();
+    const dialog = shadow.querySelector('dialog')!;
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+    shadow.querySelector<HTMLButtonElement>('.primary')!.click();
+    await flush();
+
+    expect(send).toHaveBeenCalledWith({ type: 'resolve', files: [] });
+    expect(shadow.querySelector('.status')?.textContent).toBe('扩展已更新或重新加载，请刷新当前网盘页面后再试。');
+    expect(shadow.querySelector('.engine-status')?.textContent).toBe('扩展已更新或重载，请刷新当前页面后再试。');
+    unmount();
+  });
+
   it('offers inline browser confirmation, installation, partial batch retry and single-file download', async () => {
     fixture('/ui/quark/home');
     const readShadow = inspectShadow();
@@ -277,7 +297,7 @@ describe('read-only projection and Shadow DOM safety', () => {
     expect(warning.textContent).toContain('需要隔离的 Cookie');
     button('安装下载引擎').click();
     expect(guide.open).toBe(true);
-    expect(guide.textContent).toContain('无需安装 Go');
+    expect(guide.querySelectorAll('.engine-commands code')).toHaveLength(3);
     connected = true;
     button('重新检测连接').click();
     await flush();
@@ -299,7 +319,7 @@ describe('read-only projection and Shadow DOM safety', () => {
     byAction('download', second).click();
     await flush();
     expect(guide.open).toBe(true);
-    expect(shadow.querySelector('.engine-status')?.textContent).toBe('下载引擎未连接');
+    expect(shadow.querySelector('.engine-status')?.textContent).toBe('下载引擎未连接 · 无法连接本地下载引擎');
     unmount();
   });
 

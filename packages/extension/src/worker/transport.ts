@@ -1,6 +1,6 @@
 import { isEvent, isReply, isRequest, isSaveDir, MAX_FRAME_BYTES } from '@linkswift/protocol';
 import type { Event, Reply, Request } from '@linkswift/protocol';
-import type { EngineStatus } from '../shared/messages';
+import type { EngineDisconnectReason, EngineStatus } from '../shared/messages';
 import { loopback } from '../shared/routes';
 
 export const nativeHostName = 'org.linkswift.engine';
@@ -10,15 +10,42 @@ export interface Transport {
   close(): void;
 }
 
+const engineErrors: Record<EngineDisconnectReason, string> = {
+  not_found: '尚未注册本地下载引擎（请运行注册脚本写入当前扩展 ID）。',
+  forbidden: '当前扩展 ID 未授权访问本地下载引擎（请用下方扩展 ID 重新运行注册脚本）。',
+  exited: '已找到注册清单，但无法启动本地下载引擎（macOS 请重新运行 install-host.sh；Windows 请确认 linkswift-host.exe 未被拦截或移动）。',
+  timeout: '连接本地下载引擎超时，请稍后重试或检查引擎进程。',
+};
+
+function disconnectReason(message = ''): EngineDisconnectReason | undefined {
+  if (/not found|not registered/i.test(message)) return 'not_found';
+  if (/forbidden/i.test(message)) return 'forbidden';
+  if (/exited|failed to start|error when communicating|permission|denied/i.test(message)) return 'exited';
+}
+
+function runtimeDisconnectReason() {
+  return disconnectReason(typeof chrome === 'undefined' ? undefined : chrome.runtime?.lastError?.message);
+}
+
+class NativeHostError extends Error {
+  constructor(readonly reason?: EngineDisconnectReason) {
+    super(reason === 'timeout' ? 'Native host timed out' : 'Native host disconnected');
+  }
+}
+
 export async function probeEngine(transport: Transport, extensionId: string): Promise<EngineStatus> {
   // A read-only lookup works with existing hosts. NOT_FOUND confirms the host answered.
+  const hostName = nativeHostName;
   try {
     const reply = await transport.send({ v: 1, id: crypto.randomUUID(), op: 'get', jobId: crypto.randomUUID() });
-    if (reply.ok || reply.error === 'NOT_FOUND') return { connected: true, hostName: nativeHostName, extensionId };
-  } catch {
+    if (reply.ok || reply.error === 'NOT_FOUND') return { connected: true, hostName, extensionId };
+  } catch (error) {
     // Chrome's disconnect error may include native paths.
+    if (error instanceof NativeHostError && error.reason) {
+      return { connected: false, hostName, extensionId, reason: error.reason, error: engineErrors[error.reason] };
+    }
   }
-  return { connected: false, hostName: nativeHostName, extensionId, error: '未连接本地下载引擎。' };
+  return { connected: false, hostName, extensionId, error: '未连接本地下载引擎，请检查安装注册状态或重载扩展后重试。' };
 }
 
 export async function pickDirectory(transport: Transport, initialDir: unknown) {
@@ -48,7 +75,15 @@ export class NativeTransport implements Transport {
 
   private open() {
     if (this.port) return this.port;
-    const port = this.connect();
+    let port: chrome.runtime.Port;
+    try {
+      port = this.connect();
+    } catch (error) {
+      const reason = runtimeDisconnectReason() ?? disconnectReason(
+        error instanceof Error ? error.message : typeof error === 'string' ? error : undefined,
+      );
+      throw new NativeHostError(reason);
+    }
     this.port = port;
     port.onMessage.addListener((value: unknown) => {
       if (this.port !== port) return;
@@ -62,11 +97,10 @@ export class NativeTransport implements Transport {
       } else this.close();
     });
     port.onDisconnect.addListener(() => {
-      // Report the failure generically. Chrome's error may contain native paths.
-      void chrome.runtime.lastError;
+      const reason = runtimeDisconnectReason();
       if (this.port !== port) return;
       this.port = null;
-      this.rejectPending();
+      this.rejectPending(reason);
       this.disconnected();
     });
     return port;
@@ -79,7 +113,7 @@ export class NativeTransport implements Transport {
       if (this.pending.has(request.id)) return reject(new Error('Duplicate request'));
       const timer = setTimeout(() => {
         this.pending.delete(request.id);
-        reject(new Error('Native host timed out'));
+        reject(new NativeHostError('timeout'));
       }, request.op === 'pick_directory' ? pickerTimeoutMs : timeoutMs);
       this.pending.set(request.id, { resolve, reject, timer });
       try {
@@ -90,10 +124,10 @@ export class NativeTransport implements Transport {
     });
   }
 
-  private rejectPending() {
+  private rejectPending(reason?: EngineDisconnectReason) {
     for (const entry of this.pending.values()) {
       clearTimeout(entry.timer);
-      entry.reject(new Error('Native host disconnected'));
+      entry.reject(new NativeHostError(reason));
     }
     this.pending.clear();
   }
@@ -101,7 +135,11 @@ export class NativeTransport implements Transport {
   close() {
     const port = this.port;
     this.port = null;
-    port?.disconnect();
+    try {
+      port?.disconnect();
+    } catch {
+      // The browser may have already closed the port.
+    }
     this.rejectPending();
     if (port) this.disconnected();
   }

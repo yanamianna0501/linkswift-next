@@ -17,6 +17,12 @@ const adapterErrors: Record<AdapterCode, string> = {
   UNSUPPORTED_SHARE: '暂不支持该分享页模式',
 };
 
+function friendlyError(error: unknown, fallback: string) {
+  return error instanceof Error && /context invalidated/i.test(error.message)
+    ? '扩展已更新或重新加载，请刷新当前网盘页面后再试。'
+    : fallback;
+}
+
 const stylesheet = `
   :host {
     color-scheme: light dark;
@@ -119,6 +125,7 @@ const stylesheet = `
   .engine-commands strong { grid-column: 1 / -1; }
   .engine-commands code { overflow-wrap: anywhere; user-select: all; }
   .engine-guide > button + span { margin-inline-start: 6px; }
+  .engine-status { overflow-wrap: anywhere; }
   .engine-status[data-tone="success"] { color: var(--success); }
   .browser-note, .browser-warning p { margin: 0 0 5px; }
   .browser-note { flex-basis: 100%; color: var(--muted); }
@@ -499,9 +506,9 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       if (!active || request !== probe) return;
       connection.textContent = result.ok ? `已连接${result.connection ? ' · ' + result.connection : ''}` : '未连接 · ' + result.error;
       connection.dataset.tone = result.ok ? 'success' : 'error';
-    } catch {
+    } catch (error) {
       if (active && request === probe) {
-        connection.textContent = '未连接 · LinkSwift 暂不可用。';
+        connection.textContent = '未连接 · ' + friendlyError(error, 'LinkSwift 暂不可用。');
         connection.dataset.tone = 'error';
       }
     } finally {
@@ -542,8 +549,8 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       auth.hidden = !result.needsOAuth;
       for (const item of result.rows ?? []) list.append(renderRow(item).node);
       updateControls();
-    } catch {
-      if (active) report('LinkSwift 无法解析所选文件。', 'error');
+    } catch (error) {
+      if (active) report(friendlyError(error, 'LinkSwift 无法解析所选文件。'), 'error');
     } finally {
       list.removeAttribute('aria-busy');
       status.removeAttribute('data-loading');
@@ -686,8 +693,8 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       const started = entries.length - failed.size;
       report(`已交给浏览器下载 ${started} 个文件${failed.size ? `，${failed.size} 个未能启动` : ''}。`,
         failed.size ? 'error' : 'success');
-    } catch {
-      if (active) report('无法启动浏览器下载。', 'error');
+    } catch (error) {
+      if (active) report(friendlyError(error, '无法启动浏览器下载。'), 'error');
     } finally {
       running = trigger.disabled = false;
       if (active) updateControls();
@@ -734,7 +741,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
           if (!result.ok) {
             error = result.error;
             if (result.engineOffline) {
-              engine.showStatus(false);
+              engine.showStatus(false, result.error);
               if (dialog.open && !engine.panel.open) engine.open();
             }
           }
@@ -754,8 +761,8 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
               }
             }
           }
-        } catch {
-          error = 'LinkSwift 无法完成该操作。';
+        } catch (failure) {
+          error = friendlyError(failure, 'LinkSwift 无法完成该操作。');
         }
         current.feedback.textContent = error || labels.success;
         current.feedback.dataset.tone = error ? 'error' : '';
@@ -788,8 +795,8 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       }
       if (result.copy !== undefined) await doc.defaultView!.navigator.clipboard.writeText(result.copy);
       if (active && request === generation) report(success, 'success');
-    } catch {
-      if (active && request === generation) report('LinkSwift 无法完成该操作。', 'error');
+    } catch (error) {
+      if (active && request === generation) report(friendlyError(error, 'LinkSwift 无法完成该操作。'), 'error');
     } finally {
       busy(control, false);
     }
