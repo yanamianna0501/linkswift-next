@@ -2,6 +2,7 @@ import './style.css';
 import type { Chunk, ErrorCode, Phase } from '@linkswift/protocol';
 import { engineInstallGuide } from '../shared/engine-install';
 import type { PublicJob, ReplyData, SettingsDirectoryUpdate, UIMessage } from '../shared/messages';
+import { migrateSettings, settingsKey } from '../worker/settings';
 import { loadSettings } from './settings';
 import type { SettingsPanel } from './settings';
 
@@ -270,7 +271,7 @@ function renderControls(item: ReturnType<typeof createJob>) {
       run: () => void control(item, 'pause'),
     });
   }
-  if (!phase || phase === 'paused' || phase === 'needs_source') {
+  if (!phase || phase === 'paused' || phase === 'needs_source' || phase === 'failed') {
     desired.push({
       key: 'resume',
       label: pending.has('resume') ? '正在继续…' : '继续',
@@ -278,7 +279,7 @@ function renderControls(item: ReturnType<typeof createJob>) {
       run: () => void control(item, 'resume'),
     });
   }
-  if (!phase || !terminal.has(phase)) {
+  if (!phase || phase === 'failed' || !terminal.has(phase)) {
     desired.push({
       key: 'cancel',
       label: pending.has('cancel') ? '正在取消…' : '取消',
@@ -443,7 +444,7 @@ function showChunk(chunk: Chunk) {
   const state = element('span', chunkStates[chunk.state]);
   state.className = 'pill';
   state.dataset.phase = { pending: 'queued', in_flight: 'downloading', committed: 'completed' }[chunk.state];
-  const retries = element('span', `已重试 ${chunk.attempts} 次`);
+  const retries = element('span', `已重试 ${Math.max(0, chunk.attempts - 1)} 次`);
   retries.className = 'chunk-retries';
   node.append(index, ' · ', range, ' · ', state, ' · ', retries);
   return node;
@@ -527,17 +528,25 @@ function onRuntimeMessage(message: SettingsDirectoryUpdate, sender: chrome.runti
     settings.onlinkswiftDirectory?.(message);
   }
 }
-chrome.runtime.onMessage?.addListener(onRuntimeMessage);
+function onStorageChange(changes: Record<string, chrome.storage.StorageChange>, area: string) {
+  if (area === 'local' && changes[settingsKey]) {
+    settings.onlinkswiftSettings?.(migrateSettings(changes[settingsKey].newValue));
+  }
+}
+
 void loadSettings(settings, send, engine);
 void engine.check();
 
 let polling = false;
+let generation = 0;
 function poll() {
   if (polling || document.hidden) return;
   polling = true;
+  const current = generation;
   void (async () => {
     try {
       const result = await send({ type: 'queue' });
+      if (current !== generation) return;
       if (result.ok) {
         if (pollError) {
           pollError = '';
@@ -551,18 +560,37 @@ function poll() {
         syncBanner();
       }
     } catch {
+      if (current !== generation) return;
       skeleton.hidden = true;
       empty.hidden = history.size > 0;
       pollError = 'LinkSwift 暂不可用。';
       syncBanner();
     } finally {
-      polling = false;
+      if (current === generation) polling = false;
     }
   })();
 }
-poll();
-const timer = window.setInterval(poll, 250);
+let timer: number | undefined;
+function start() {
+  if (timer !== undefined || !app.isConnected) return;
+  chrome.runtime.onMessage?.addListener(onRuntimeMessage);
+  chrome.storage?.onChanged?.addListener(onStorageChange);
+  if (settings.onlinkswiftSettings) {
+    void send({ type: 'settings' }).then((reply) => {
+      if (reply.ok && reply.settings) settings.onlinkswiftSettings?.(reply.settings);
+    }).catch(() => undefined);
+  }
+  poll();
+  timer = window.setInterval(poll, 250);
+}
+window.addEventListener('pageshow', start);
 window.addEventListener('pagehide', () => {
+  if (timer === undefined) return;
+  generation++;
+  polling = false;
   clearInterval(timer);
+  timer = undefined;
   chrome.runtime.onMessage?.removeListener(onRuntimeMessage);
-}, { once: true });
+  chrome.storage?.onChanged?.removeListener(onStorageChange);
+});
+start();

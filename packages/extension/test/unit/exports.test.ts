@@ -191,6 +191,14 @@ describe('downloader exporters', () => {
 })
 
 describe('export preflight and CLI commands', () => {
+  it.each(['gid-1', '1234567890abcdef0', '0000000000000000', 'gggggggggggggggg', 123, null])(
+    'rejects malformed Aria2 GID %j', async result => {
+      const response = await sendAria2({ endpoint: 'http://127.0.0.1/jsonrpc' }, file, async (_url, init) =>
+        Response.json({ jsonrpc: '2.0', id: JSON.parse(String(init.body)).id, result }))
+      expect(response).toEqual({ ok: false, error: 'malformed' })
+    },
+  )
+
   it.each([
     '', '.', '..', '../escape', 'dir/file', 'dir\\file', 'CON', 'nul', 'COM1.txt', 'lpt².log',
     'AUX .txt', 'CONIN$', 'CONOUT$.txt', 'drive:stream', 'a<b', 'a>b', 'a"b', 'a|b', 'a?b', 'a*b',

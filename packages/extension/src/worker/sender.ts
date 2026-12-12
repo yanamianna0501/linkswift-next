@@ -4,8 +4,11 @@ import type { Profile, Route } from '../shared/routes';
 export function contentSender(sender: chrome.runtime.MessageSender, extensionId: string, mode: Profile = profile): Route | null {
   if (sender.id !== extensionId || sender.frameId !== 0 || sender.tab?.id === undefined ||
       (sender.documentLifecycle && sender.documentLifecycle !== 'active') || !sender.url) return null;
-  const route = detectRoute(sender.url, mode);
-  if (!route || (sender.origin && sender.origin !== route.page.origin)) return null;
+  // After pushState the content script can retain its original URL. Use the
+  // top-level tab's committed route, but never switch origins with it.
+  const route = detectRoute(sender.tab.url ?? sender.url, mode);
+  if (!route || safeUrl(sender.url)?.origin !== route.page.origin ||
+      (sender.origin && sender.origin !== route.page.origin)) return null;
   return route;
 }
 

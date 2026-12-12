@@ -221,6 +221,42 @@ describe('extension tabs and downloads', () => {
     expect(get('.banner').textContent).toBe('引擎无法更新该任务状态。');
   });
 
+  it('offers resume and cancel after a failure', async () => {
+    const failed: PublicJob = { ...job, snapshot: { ...job.snapshot!, phase: 'failed' } };
+    await mount((message) => message.type === 'queue' ? { ok: true, jobs: [failed] } : { ok: true });
+    await vi.waitFor(() => expect(button('继续').disabled).toBe(false));
+    button('继续').click();
+    await vi.waitFor(() => expect(button('取消').disabled).toBe(false));
+    button('取消').click();
+    for (const action of ['resume', 'cancel']) expect(send).toHaveBeenCalledWith({ type: 'control', jobId, action });
+  });
+
+  it('restarts polling and storage sync on pageshow without overwriting local drafts', async () => {
+    const runtime = { addListener: vi.fn(), removeListener: vi.fn() };
+    const storage = { addListener: vi.fn(), removeListener: vi.fn() };
+    vi.stubGlobal('chrome', { runtime: { sendMessage: send, onMessage: runtime }, storage: { onChanged: storage } });
+    await mount();
+    await openSettings();
+    change(selectByLabel('生成命令'), 'aria2c');
+    window.dispatchEvent(new Event('pagehide'));
+    expect(storage.removeListener).toHaveBeenCalledOnce();
+    expect(runtime.removeListener).toHaveBeenCalledOnce();
+    send.mockClear();
+    window.dispatchEvent(new Event('pageshow'));
+    window.dispatchEvent(new Event('pageshow'));
+    expect(storage.addListener).toHaveBeenCalledTimes(2);
+    expect(runtime.addListener).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledWith({ type: 'queue' });
+    await Promise.resolve();
+    const next = migrateSettings({ downloadMode: 'browser', cli: { shell: 'powershell' } });
+    storage.addListener.mock.lastCall![0]({ 'linkswift.settings': { newValue: next } }, 'local');
+    expect(selectByLabel('下载模式').value).toBe('browser');
+    expect(selectByLabel('终端类型').value).toBe('powershell');
+    expect(selectByLabel('生成命令').value).toBe('aria2c');
+    submit();
+    expect(send).toHaveBeenCalledWith({ type: 'settings.update', patch: { cli: { tool: 'aria2c' } } });
+  });
+
   it('labels the chunk dialog and follows returned cursors forward, back and to the first page', async () => {
     const start = Promise.withResolvers<ReplyData>();
     const cursors: number[] = [];
@@ -247,7 +283,7 @@ describe('extension tabs and downloads', () => {
     await vi.waitFor(() => expect(get('dialog p').textContent).toBe('暂无分片信息'));
 
     button('下一页', dialog).click();
-    await vi.waitFor(() => expect(get('dialog li').textContent).toBe('#12 · 100–199 · 下载中 · 已重试 2 次'));
+    await vi.waitFor(() => expect(get('dialog li').textContent).toBe('#12 · 100–199 · 下载中 · 已重试 1 次'));
     button('下一页', dialog).click();
     await vi.waitFor(() => expect(get('dialog li').textContent).toMatch(/^#31 ·/));
     expect(button('下一页', dialog).disabled).toBe(true);
@@ -323,7 +359,7 @@ describe('settings', () => {
     submit();
     await vi.waitFor(() => expect(get('.save-feedback').textContent).toBe('设置已保存。'));
     expect(send).toHaveBeenCalledWith(expect.objectContaining({
-      type: 'settings.update', patch: expect.objectContaining({ baiduClientId: saved }),
+      type: 'settings.update', patch: saved ? { baiduClientId: saved } : {},
     }));
   });
 
@@ -337,7 +373,7 @@ describe('settings', () => {
   });
 
   it('saves mode and configured IDM together and surfaces a missing or invalid client ID', async () => {
-    await mount((message) => message.type === 'settings.update' && !message.secret
+    await mount((message) => message.type === 'settings.update' && !message.secrets?.length
       ? { ok: false, error: '请输入有效的 IDM Client ID。' } : { ok: true });
     await openSettings();
     change(selectByLabel('下载模式'), 'browser');
@@ -354,7 +390,7 @@ describe('settings', () => {
     await vi.waitFor(() => expect(get('.save-feedback').textContent).toBe('设置已保存。'));
     expect(send).toHaveBeenLastCalledWith({
       type: 'settings.update', patch: expect.objectContaining({ downloadMode: 'browser', externalDownloader: 'idm' }),
-      secret: { key: 'idm', value: 'fixture-id_1' },
+      secrets: [{ key: 'idm', value: 'fixture-id_1' }],
     });
     expect(input('IDM Client ID').value).toBe('');
   });
@@ -386,8 +422,22 @@ describe('settings', () => {
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ patch: expect.objectContaining({
       rpc: { bitcomet: { endpoint: 'http://127.0.0.1:9001/api', directory: '/tmp/draft-directory', username: 'draft-user' } },
     }) }));
-    expect(send).toHaveBeenCalledWith({ type: 'settings.update', patch: {}, secret: { key: 'bitcomet', value: 'bitcomet-secret' } });
-    expect(send).toHaveBeenCalledWith({ type: 'settings.update', patch: {}, secret: { key: 'idm', value: 'idm-secret' } });
+    expect(send.mock.calls.filter(([message]) => message.type === 'settings.update')).toHaveLength(1);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ secrets: [
+      { key: 'idm', value: 'idm-secret' }, { key: 'bitcomet', value: 'bitcomet-secret' },
+    ] }));
+  });
+
+  it('rejects the same invalid endpoint on test and save', async () => {
+    await mount();
+    await openSettings();
+    const endpoint = input('本地 RPC 接口地址');
+    endpoint.value = 'https://example.org/jsonrpc';
+    button('测试连接').click();
+    expect(endpoint.getAttribute('aria-invalid')).toBe('true');
+    submit();
+    expect(get('.save-feedback').textContent).toContain('本地 RPC');
+    expect(send.mock.calls.some(([msg]) => msg.type === 'settings.update' || msg.type === 'rpc.test')).toBe(false);
   });
 
   it('shows Motrix as an export and RPC option with its own fields and helper note', async () => {
@@ -422,7 +472,7 @@ describe('settings', () => {
   it('collapses debug fields and shows a debug key save failure beside Save', async () => {
     const key = Promise.withResolvers<ReplyData>();
     await mount((message) => {
-      if (message.type === 'settings.update' && message.secret?.key === 'debug') return key.promise;
+      if (message.type === 'settings.update' && message.secrets?.[0]?.key === 'debug') return key.promise;
       return { ok: true, settings: initial };
     });
     await openSettings();
@@ -442,10 +492,10 @@ describe('settings', () => {
     submit();
     expect(get('form fieldset').hasAttribute('disabled')).toBe(true);
     await vi.waitFor(() => expect(send).toHaveBeenCalledWith({
-      type: 'settings.update', patch: {}, secret: { key: 'debug', value: 'draft-debug-key' },
+      type: 'settings.update', patch: { debug: { enabled: true } }, secrets: [{ key: 'debug', value: 'draft-debug-key' }],
     }));
     key.resolve({ ok: false, error: '连接密钥无效。' });
-    await vi.waitFor(() => expect(get('.settings-footer [role="status"]').textContent).toBe('调试会话密钥保存失败。连接密钥无效。'));
+    await vi.waitFor(() => expect(get('.settings-footer [role="status"]').textContent).toBe('连接密钥无效。'));
     expect(get('form fieldset').hasAttribute('disabled')).toBe(false);
     expect(debugKey.value).toBe('draft-debug-key');
   });

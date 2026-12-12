@@ -1,7 +1,7 @@
 import { isSha256 } from '@linkswift/protocol'
 import {
   AdapterError, authHeader, downloadUrl, expirationMs, failure, hasAsciiWhitespaceOrControl,
-  id, isShare, parseRecord, post, record, resolveEach, shareId, str, success, uint,
+  id, isShare, parseRecord, pathSegment, post, record, resolveEach, shareId, str, success, uint,
 } from './common'
 import type { Adapter, AdapterContext, Selection, TempSaved } from './types'
 
@@ -11,7 +11,6 @@ const maxDepth = 16
 const maxEntries = 512
 const maxPages = 256
 const blockedCodes = new Set(['forbidden', 'sharelinkdownloadnotallowed', 'filesharenotallowed', 'riskcontrol'])
-const reservedDevice = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/i
 
 interface CachedLink { url: string; expires: number }
 type Params = Record<string, unknown>
@@ -20,12 +19,6 @@ function apiBase(page: URL) {
   if (page.protocol === 'http:' && page.hostname === '127.0.0.1') return page.origin + '/replay/aliyun'
   return page.hostname === 'aliyundrive.com' || page.hostname === 'www.aliyundrive.com'
     ? 'https://api.aliyundrive.com' : 'https://api.alipan.com'
-}
-
-function pathSegment(name: string) {
-  // eslint-disable-next-line no-control-regex -- Match the portable components accepted by the engine.
-  const clean = name.toWellFormed().replace(/[/\\<>:"|?*\u0000-\u001f\u007f-\u009f]/g, '_').replace(/[ .]+$/, '') || '_'
-  return reservedDevice.test(clean.split('.', 1)[0]!.trimEnd()) ? '_' + clean : clean
 }
 
 function tokenValue(value: unknown) {
@@ -60,7 +53,14 @@ async function aliyunRequest(ctx: AdapterContext, authorization: string, path: s
   }))
   const result = record(await response.json().catch(() => null))
   const code = (str(result.code) ?? str(result.error_code) ?? str(result.error) ?? '').toLowerCase()
-  if (response.ok && (!code || code === 'success')) return result
+  if (response.ok && (!code || code === 'success')) {
+    if (!Object.keys(result).length || result.success === false || result.error || result.error_code ||
+        (result.code !== undefined && code !== 'success' && result.code !== 0) ||
+        (path === '/v2/recyclebin/trash' && (id(result.file_id) !== body.file_id || id(result.drive_id) !== body.drive_id))) {
+      throw new AdapterError('PROVIDER_ERROR')
+    }
+    return result
+  }
   const reason = code + ' ' + (str(result.message) ?? '')
   const auth = response.status === 401 || /unauthenticated|unauthorized|invalid.?credentials/i.test(reason) ||
     /(?:token|auth).*(?:missing|invalid|expired|empty|not.?found|denied|mismatch)|(?:missing|invalid|expired|empty).*(?:token|auth)/i.test(reason)
@@ -205,7 +205,7 @@ export function createAliyunAdapter(): Adapter {
           const key = JSON.stringify([apiBase(ctx.page), authorization, driveId, shared?.shareId, shared?.token, fileId])
           const cached = cache.get(key)
           const headers: [['referer', string]] = [['referer', ctx.page.origin + '/']]
-          if (!ctx.refresh && cached && cached.expires > now()) return success(file, new URL(cached.url), headers)
+          if (!ctx.refresh && cached && cached.expires > now()) return { ...success(file, new URL(cached.url), headers), expiresAt: cached.expires }
           if (ctx.refresh) cache.delete(key)
           const response = shared
             ? await request('/v2/file/get_share_link_download_url', { share_id: shared.shareId, file_id: fileId }, shared.token)
@@ -219,7 +219,7 @@ export function createAliyunAdapter(): Adapter {
           if (!url) throw new AdapterError('PROVIDER_ERROR')
           const expires = expirationMs(response.expiration ?? response.expires_at ?? response.expiresAtMs)
           if (expires > now()) cache.set(key, { url: url.href, expires })
-          return success(file, url, headers)
+          return { ...success(file, url, headers), expiresAt: expires || undefined }
         }
 
         const budget = { pages: 0, entries: 0 }
@@ -260,7 +260,7 @@ export function createAliyunAdapter(): Adapter {
         try {
           await aliyunRequest(ctx, authorization, '/v2/recyclebin/trash', { drive_id: driveId, file_id: fileId })
         } catch (error) {
-          if (!(error instanceof AliyunApiError) || (error.status !== 404 && !error.providerCode.includes('notfound'))) throw error
+          if (!(error instanceof AliyunApiError) || (error.status !== 404 || error.providerCode !== 'filenotfound')) throw error
         }
         cache.delete(JSON.stringify([apiBase(ctx.page), authorization, driveId, undefined, undefined, fileId]))
       }

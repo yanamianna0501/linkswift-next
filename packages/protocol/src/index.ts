@@ -197,7 +197,7 @@ function isNonNegativeNumber(value: unknown): value is number {
 }
 
 function isSourceUrl(value: unknown): value is string {
-  if (typeof value !== 'string' || !hostUrlPattern.test(value)) return false
+  if (typeof value !== 'string' || !hostUrlPattern.test(value) || /%(?![\da-f]{2})/i.test(value)) return false
   try {
     new URL(value)
     return true
@@ -364,6 +364,31 @@ export function encodeFrame(value: unknown): Uint8Array {
   return frame
 }
 
+// JSON.parse validates the grammar but discards repeated keys. Scan the original
+// tokens iteratively so escaped names compare by value and sibling scopes stay separate.
+export function parseProtocolJson(text: string): unknown {
+  const value: unknown = JSON.parse(text)
+  const scopes: Set<string>[] = []
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '{') scopes.push(new Set())
+    else if (text[i] === '}') scopes.pop()
+    else if (text[i] === '"') {
+      const start = i
+      while (text[++i] !== '"') {
+        if (text[i] === '\\') i++
+      }
+      const end = i + 1
+      while (/\s/.test(text[i + 1])) i++
+      if (text[i + 1] !== ':') continue
+      const key: string = JSON.parse(text.slice(start, end))
+      const keys = scopes.at(-1)!
+      if (keys.has(key)) throw new SyntaxError('Duplicate JSON key')
+      keys.add(key)
+    }
+  }
+  return value
+}
+
 export function decodeFrame(frame: Uint8Array): Envelope {
   if (frame.byteLength < prefixBytes) throw new RangeError('Incomplete frame prefix')
   const length = new DataView(frame.buffer, frame.byteOffset, prefixBytes).getUint32(0, true)
@@ -371,7 +396,7 @@ export function decodeFrame(frame: Uint8Array): Envelope {
   if (frame.byteLength !== prefixBytes + length) throw new RangeError('Frame length does not match payload')
   let value: unknown
   try {
-    value = JSON.parse(decoder.decode(frame.subarray(prefixBytes)))
+    value = parseProtocolJson(decoder.decode(frame.subarray(prefixBytes)))
   } catch {
     throw new SyntaxError('Invalid UTF-8 JSON payload')
   }

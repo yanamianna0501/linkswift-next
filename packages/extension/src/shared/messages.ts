@@ -1,6 +1,6 @@
 import type { Provider, Snapshot, Chunk } from '@linkswift/protocol';
 import type { AdapterCode, RequiredHeader, Selection, TempSaved } from '../adapters';
-import type { DirectoryTarget, DownloadMode, RpcExporter, RpcProfile, Settings, SettingsPatch } from '../worker/settings';
+import type { DirectoryTarget, DownloadMode, RpcExporter, RpcProfile, SecretUpdate, Settings, SettingsPatch } from '../worker/settings';
 
 export type PublicRow = {
   id: string;
@@ -9,6 +9,7 @@ export type PublicRow = {
   relativePath?: string;
   requiredHeaders?: RequiredHeader[];
   tempSaved?: TempSaved;
+  cleanupOnly?: boolean;
 };
 export type PublicJob = {
   id: string;
@@ -22,6 +23,7 @@ export type PublicJob = {
 
 type PickDirectory = { type: 'pick_directory'; initialDir?: string };
 export type DownloadPlan = {
+  version?: string;
   mode: DownloadMode;
   target: 'engine' | 'browser' | 'copy' | RpcExporter;
 };
@@ -53,10 +55,10 @@ export type EngineStatus = {
 
 export type PageMessage =
   | { type: 'resolve'; files: Selection[] }
-  | { type: 'download'; rowIds: string[]; forceBrowserDownload?: boolean }
+  | { type: 'download'; rowIds: string[]; planVersion?: string; forceBrowserDownload?: boolean }
   | { type: 'copy_direct'; rowIds: string[] }
   | { type: 'copy_cli' | 'saveShareToDrive' | 'cleanup_temp_save'; rowId: string }
-  | { type: 'oauth.begin' | 'oauth.complete' | 'open_settings' };
+  | { type: 'oauth.begin' | 'oauth.complete' | 'open_settings' | 'pending_cleanup' };
 
 export type UIMessage =
   | { type: 'queue' | 'settings' }
@@ -65,11 +67,12 @@ export type UIMessage =
   | { type: 'chunks'; jobId: string; from: number }
   | (PickDirectory & { persistTarget?: DirectoryTarget })
   | { type: 'rpc.test'; target: RpcExporter; draft?: Pick<RpcProfile, 'endpoint' | 'username'> & { secret?: string } }
-  | { type: 'settings.update'; patch: SettingsPatch; secret?: { key: string; value: string } };
+  | { type: 'settings.update'; patch: SettingsPatch; secret?: SecretUpdate; secrets?: SecretUpdate[] };
 
 export type ReplyData = ({
   ok: false;
   error: string;
+  downloadPlan?: DownloadPlan;
   needsConfirmation?: true;
   reason?: 'custom_credentials';
   affectedProviders?: readonly Provider[];

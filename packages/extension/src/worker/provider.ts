@@ -56,8 +56,8 @@ export function oauthKey(provider: Provider, origin: string) {
   return `linkswift.oauth.token.${provider}.${origin}`;
 }
 
-export async function loadProjection(route: Route, tabId: number, documentId: string | undefined, selection: boolean) {
-  const args = [{ href: route.page.href, provider: route.provider, classroom: profile === 'classroom', selection }] as const;
+export async function loadProjection(route: Route, tabId: number, documentId: string | undefined, selection: boolean, fileIds?: string[]) {
+  const args = [{ href: route.page.href, provider: route.provider, classroom: profile === 'classroom', selection, ...(fileIds ? { fileIds } : {}) }] as const;
   const [{ result } = {}] = await chrome.scripting.executeScript({
     target: documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [0] },
     world: 'MAIN',

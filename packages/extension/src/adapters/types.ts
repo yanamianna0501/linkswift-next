@@ -39,6 +39,7 @@ export type AdapterCode =
 export interface Resolution {
   file: Selection
   source: Source | null
+  expiresAt?: number
   error?: AdapterCode
   requiredHeaders?: RequiredHeader[]
   mirror?: string[]

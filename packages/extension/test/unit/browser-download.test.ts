@@ -84,7 +84,7 @@ describe('browser downloads via the worker', () => {
     const item = fixture();
     item.file.relativePath = '课程\\第一周/资料';
     const rowIds = await resolve(item);
-    expect(await send({ type: 'download', rowIds })).toEqual({ ok: true, download: { plan: { mode: 'browser', target: 'browser' }, failed: [] } });
+    expect(await send({ type: 'download', rowIds })).toEqual({ ok: true, download: { plan: { version: expect.any(String), mode: 'browser', target: 'browser' }, failed: [] } });
     expect(download).toHaveBeenCalledExactlyOnceWith({
       url: origin + '/file', filename: '课程/第一周/资料/示例.txt', conflictAction: 'uniquify',
     });
@@ -150,7 +150,7 @@ describe('browser downloads via the worker', () => {
     expect(download).not.toHaveBeenCalled();
     download.mockRejectedValueOnce(new Error('private URL from Chrome'));
     expect(await send(message)).toEqual({ ok: true, download: {
-      plan: { mode: 'browser', target: 'browser' },
+      plan: { version: expect.any(String), mode: 'browser', target: 'browser' },
       failed: [{ id: first, error: '浏览器未能启动下载。' }],
       links: { copy: origin + '/file', requiresHeaders: false },
     } });
@@ -183,7 +183,7 @@ describe('native host connectivity via the worker', () => {
     const rowIds = await resolve(fixture());
     expect(await send({ type: 'download', rowIds })).toEqual({
       ok: true, download: {
-        plan: { mode: 'engine', target: 'engine' },
+        plan: { version: expect.any(String), mode: 'engine', target: 'engine' },
         failed: [{ id: rowIds[0], error: '无法连接下载引擎，请检查扩展设置。' }],
         links: { copy: origin + '/file', requiresHeaders: false },
       },
@@ -199,7 +199,7 @@ describe('native host connectivity via the worker', () => {
     const rowIds = await resolve(fixture('first.txt'), second);
     expect(await send({ type: 'download', rowIds: rowIds.toReversed() })).toEqual({
       ok: true, download: {
-        plan: { mode: 'auto', target: 'copy' }, failed: [],
+        plan: { version: expect.any(String), mode: 'auto', target: 'copy' }, failed: [],
         links: { copy: origin + '/file?id=2\n' + origin + '/file', requiresHeaders: true },
       },
     });
@@ -212,10 +212,10 @@ describe('native host connectivity via the worker', () => {
     install();
     const rowIds = await resolve(fixture());
     expect(await send({ type: 'download', rowIds })).toEqual({
-      ok: true, download: { plan: { mode: 'auto', target: 'engine' }, failed: [] },
+      ok: true, download: { plan: { version: expect.any(String), mode: 'auto', target: 'engine' }, failed: [] },
     });
-    expect(requests.mock.calls.slice(0, 2).map(([request]) => request.op)).toEqual(['get', 'submit']);
-    expect(requests.mock.calls[1][0].spec).toMatchObject({ jobId: rowIds[0], fileName: '示例.txt' });
+    expect(requests.mock.calls.slice(0, 3).map(([request]) => request.op)).toEqual(['get', 'get', 'submit']);
+    expect(requests.mock.calls[2][0].spec).toMatchObject({ jobId: rowIds[0], fileName: '示例.txt' });
     expect(download).not.toHaveBeenCalled();
   });
 });

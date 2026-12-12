@@ -6,6 +6,8 @@ import { watchOnce, watchPersistent } from '../../src/content/observer';
 import { domSelection, mountToolbar } from '../../src/content/toolbar';
 import type { PageMessage, ReplyData } from '../../src/shared/messages';
 import { detectRoute, safeUrl } from '../../src/shared/routes';
+import { contentSender } from '../../src/worker/sender';
+import { resolveProvider, selections } from '../../src/worker/provider';
 
 const fixture = (path: string) => history.replaceState({}, '', path);
 const flush = () => new Promise<void>((done) => setTimeout(done, 0));
@@ -135,6 +137,46 @@ describe('drive route and scoped observers', () => {
 
 describe('read-only projection and Shadow DOM safety', () => {
   const malicious = '<img src=x onerror=window.__xss=1>';
+  it('resolves mcloud with its HttpOnly cookie when the sender retains the pre-pushState URL', async () => {
+    fixture('/ui/aliyun/home');
+    const url = location.href;
+    history.pushState(null, '', '/ui/mcloud/home');
+    const sender = {
+      id: 'extension', frameId: 0, origin: location.origin, url, tab: { id: 1, url: location.href },
+    } as chrome.runtime.MessageSender;
+    const list = document.body.appendChild(document.createElement('section'));
+    list.dataset.fixtureSelection = '';
+    const file = { id: 'one', name: '一字节.bin', meta: { contentID: 'one' } };
+    Object.assign(list, { __vue__: { selection: [file] } });
+    const route = contentSender(sender, 'extension')!;
+    const options = { href: route.page.href, provider: route.provider, classroom: true, selection: true };
+    expect(projectPage({ ...options, href: url })).toBeNull();
+    const projection = projectPage(options)!;
+    expect(projection.files).toEqual([file]);
+    expect(route.provider).toBe('mcloud');
+    vi.stubGlobal('chrome', {
+      storage: { session: { get: async () => ({}) } },
+      cookies: {
+        getAllCookieStores: async () => [{ id: '0', tabIds: [1] }],
+        getAll: async () => [{
+          name: 'authorization', value: 'fixture-mcloud', httpOnly: true,
+          domain: location.hostname, hostOnly: true, path: '/', secure: false,
+        }],
+      },
+    });
+    const download = location.origin + '/files/one';
+    const replay = vi.fn<typeof fetch>(async () => Response.json({ success: true, data: { url: download } }));
+    const [result] = await resolveProvider(route, 1, projection, selections(projection.files), replay);
+    expect(result.source?.url).toBe(download);
+    const [target, request] = replay.mock.calls[0];
+    expect(String(target)).toBe(location.origin + '/replay/mcloud/hcy/file/getDownloadUrl');
+    expect(new Headers(request?.headers).get('Authorization')).toBe('fixture-mcloud');
+    expect(request?.body).toBe(JSON.stringify({ fileId: 'one' }));
+
+    history.pushState(null, '', '/ui/quark/home');
+    expect(projectPage(options)).toBeNull();
+  });
+
   it('accepts a sender URL without the hash and rejects pathname or query changes', () => {
     fixture('/list#/list/all');
     const params = { href: location.origin + '/list', provider: 'quark', classroom: false, selection: true } as const;
@@ -197,7 +239,7 @@ describe('read-only projection and Shadow DOM safety', () => {
     expect(view.dialog.querySelector('select, input:not([type=checkbox]), .engine-guide, .directory-control')).toBeNull();
     expect(view.dialog.textContent).not.toMatch(/CLI|测试连接|导出凭据|复制备用地址/);
     const row = view.dialog.querySelector('[data-row="opaque-row"]');
-    expect(row?.textContent).toBe(malicious + 'Folder/Subdir');
+    expect(row?.querySelector('.file-label')?.textContent).toBe(malicious + 'Folder/Subdir');
     expect(view.dialog.querySelectorAll('li input[type=checkbox]')).toHaveLength(1);
     view.click('[data-action="download-all"]');
     await flush();
@@ -208,6 +250,89 @@ describe('read-only projection and Shadow DOM safety', () => {
     expect(view.mount.querySelector('linkswift-toolbar')?.shadowRoot).toBeNull();
     view.unmount();
     expect(view.mount.children).toHaveLength(0);
+  });
+
+  it.each([true, false])('copies a row command or selects the manual fallback (clipboard %s)', async (allowed) => {
+    const command = 'curl --output file https://example.org/file';
+    const writeText = vi.fn(async () => { if (!allowed) throw new Error('denied'); });
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: [{ id: 'row', name: 'file' }, { id: 'bad', name: 'bad', error: 'FOLDER' }] })
+      .mockResolvedValueOnce({ ok: true, copy: command });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    expect(view.dialog.querySelectorAll('[data-action="copy-cli"]')).toHaveLength(1);
+    view.button('复制命令').click();
+    await flush();
+    expect(send).toHaveBeenLastCalledWith({ type: 'copy_cli', rowId: 'row' });
+    expect(writeText).toHaveBeenCalledWith(command);
+    if (allowed) expect(view.status()).toContain('已复制下载命令');
+    else {
+      const manual = view.dialog.querySelector<HTMLTextAreaElement>('textarea[aria-label="下载命令"]')!;
+      expect(manual.value).toBe(command);
+      expect(manual.selectionEnd).toBe(command.length);
+      expect(manual.hidden).toBe(false);
+    }
+    view.unmount();
+  });
+
+  it('combines all expanded folder batches before copying the links', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const plan = { mode: 'auto', target: 'copy', version: 'copy' } as const;
+    const rows = Array.from({ length: 1001 }, (_, i) => ({ id: String(i), name: String(i) }));
+    const send = vi.fn(async (message: PageMessage): Promise<ReplyData> => {
+      if (message.type === 'resolve') return { ok: true, downloadPlan: plan, rows };
+      if (message.type !== 'download') throw new Error('Unexpected action');
+      const links = { copy: message.rowIds.join('\n'), requiresHeaders: false };
+      return { ok: true, download: { plan, failed: [], links } };
+    });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    view.click('[data-action=download-all]');
+    await flush();
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.lastCall![0]).toMatchObject({ rowIds: ['1000'], planVersion: 'copy' });
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(rows.map((row) => row.id).join('\n'));
+    view.unmount();
+  });
+
+  it('lists recovered Aliyun copies with cleanup controls only', async () => {
+    const tempSaved = { driveId: 'drive', fileId: 'saved', name: 'copy.txt', folderName: 'LinkSwift转存' } as const;
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: [{ id: 'one', name: 'copy.txt', cleanupOnly: true, tempSaved }] })
+      .mockResolvedValueOnce({ ok: true });
+    const view = mountTestToolbar(send, '/s/fixtureShare');
+    view.button('待清理副本').click();
+    await flush();
+    expect(send).toHaveBeenCalledWith({ type: 'pending_cleanup' });
+    expect(view.dialog.querySelector('li input, [data-action=copy-cli]')).toBeNull();
+    view.button('清理临时转存').click();
+    await flush();
+    expect(send).toHaveBeenLastCalledWith({ type: 'cleanup_temp_save', rowId: 'one' });
+    expect(view.dialog.querySelector('li')).toBeNull();
+    view.unmount();
+  });
+
+  it('updates a stale plan and waits for a new click before sending to the new target', async () => {
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, downloadPlan: { version: 'old', mode: 'browser', target: 'browser' },
+        rows: [{ id: 'one', name: 'one' }, { id: 'two', name: 'two' }] })
+      .mockResolvedValueOnce({ ok: false, error: '目标变更', downloadPlan: { version: 'new', mode: 'auto', target: 'motrix' } })
+      .mockResolvedValueOnce({ ok: true, download: { plan: { version: 'new', mode: 'auto', target: 'motrix' }, failed: [] } });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    view.click('[data-action=download-all]');
+    await flush();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.lastCall![0]).toMatchObject({ type: 'download', planVersion: 'old' });
+    view.button('全部推送至 Motrix').click();
+    expect(send.mock.lastCall![0]).toMatchObject({ type: 'download', planVersion: 'new' });
+    await flush();
+    view.unmount();
   });
 
   it('starts a single download directly after resolution and shows only queue feedback', async () => {
@@ -305,6 +430,8 @@ describe('read-only projection and Shadow DOM safety', () => {
     await flush();
     expect(view.dialog.open).toBe(false);
     expect(view.status()).toBe('连接超时。');
+    expect([...view.shadow.querySelectorAll('.feedback .actions button')].map((button) => button.textContent))
+      .toEqual(['复制直链', '重试', '打开设置', '复制命令']);
     expect(writeText).not.toHaveBeenCalled();
     view.button('打开设置', '.feedback').click();
     await flush();
@@ -464,5 +591,21 @@ describe('read-only projection and Shadow DOM safety', () => {
       expect(safeUrl(value)).toBeNull();
     }
     expect(safeUrl('https://site.test/stream')?.hostname).toBe('site.test');
+  });
+});
+
+describe('OAuth callback feedback', () => {
+  it.each([true, false])('shows validation and messaging errors (rejected %s)', async (rejected) => {
+    fixture('/oauth/callback#access_token=private');
+    vi.resetModules();
+    vi.stubGlobal('__LINKSWIFT_PROFILE__', 'classroom');
+    const sendMessage = rejected ? vi.fn().mockRejectedValue(new Error('private')) :
+      vi.fn().mockResolvedValue({ ok: false, error: '授权校验失败' });
+    vi.stubGlobal('chrome', { runtime: { sendMessage } });
+    await import('../../src/content/index');
+    await flush();
+    const notice = document.querySelector('[role=alert]')?.textContent;
+    expect(notice).toContain(rejected ? '无法联系扩展' : '授权校验失败');
+    expect(notice).not.toContain('private');
   });
 });

@@ -54,6 +54,12 @@ describe('protocol envelopes', () => {
     expect(isSource({ url: 'https://[::1]:443/file', headers: [], cookies: [] })).toBe(true)
   })
 
+  it.each(['%', '%a', '%zz', '%0g'])('rejects malformed percent escape %s in a source URL', escape => {
+    const source = { url: 'https://example.org/a' + escape, headers: [], cookies: [] }
+    expect(isSource(source)).toBe(false)
+    expect(isSource({ ...source, url: 'https://example.org/%25%2F%FF' })).toBe(true)
+  })
+
   it('counts Unicode code points in the saveDir limit', () => {
     const submit = envelopes.find(item => item.name === 'submit')?.value
     if (!isRequest(submit) || submit.op !== 'submit') throw new Error('Missing submit fixture')
@@ -78,6 +84,21 @@ describe('native messaging frames', () => {
     expect(guards[kind](value)).toBe(true)
     expect(value).toEqual(envelopes.find(item => item.name === name)?.value)
     expect(Buffer.from(encodeFrame(value))).toEqual(bytes)
+  })
+
+  it.each([
+    ['"v":1', '"v":2,"v":1'],
+    ['"fileId":', '"fileId":0,"fileId":'],
+    ['"url":', '"u\\u0072l":null,"url":'],
+    ['"name":', '"name":false, "\\u006eame":'],
+  ])('rejects duplicate raw keys at %s even when JSON.parse would produce a valid envelope', (key, repeated) => {
+    const submit = envelopes.find(item => item.name === 'submit')!.value
+    const body = Buffer.from(JSON.stringify(submit).replace(key, repeated))
+    const frame = Buffer.alloc(body.length + 4)
+    frame.writeUInt32LE(body.length)
+    body.copy(frame, 4)
+    expect(JSON.parse(body.toString())).toEqual(submit)
+    expect(() => decodeFrame(frame)).toThrow(SyntaxError)
   })
 
   it('encodes and decodes exactly the UTF-8 byte limit', () => {

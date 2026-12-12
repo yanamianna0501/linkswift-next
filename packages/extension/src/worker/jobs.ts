@@ -11,6 +11,16 @@ const key = 'linkswift.jobs';
 const terminal = new Set(['completed', 'failed', 'canceled']);
 const requestId = () => crypto.randomUUID();
 
+export function refreshMetadata(file: Selection) {
+  const fields = ['driveId', 'drive_id', 'contentID', 'contentSuffix', 'shareId', 'FileId',
+    'S3KeyFlag', 's3keyFlag', 'Etag', 'etag', 'Type', 'ShareKey', 'resType', 'kind',
+    'share_fid_token', 'shareFidToken', 'stoken', 'pwd_id'];
+  return Object.fromEntries(fields.flatMap((key) => {
+    const field = file.meta?.[key];
+    return ['string', 'number', 'boolean'].includes(typeof field) ? [[key, field]] : [];
+  }));
+}
+
 type StoredJob = {
   spec: Spec;
   snapshot: Snapshot | null;
@@ -28,6 +38,7 @@ type Submission = 'submitted' | 'offline' | 'rejected';
 export class JobQueue {
   private rows = new Map<string, Job>();
   private submitting = new Map<string, Promise<Submission>>();
+  private lookups = new Map<string, Promise<'found' | 'missing' | 'unknown'>>();
   private ready = this.restore();
   private persistence: Promise<unknown> = Promise.resolve();
   private reconnect: Promise<void> | null = null;
@@ -69,6 +80,7 @@ export class JobQueue {
   private snapshot(job: Job, value: Snapshot) {
     if (value.jobId !== job.spec.jobId || (job.snapshot && BigInt(value.seq) <= BigInt(job.snapshot.seq))) return false;
     job.snapshot = value;
+    if (terminal.has(value.phase)) job.subscribed = false;
     delete job.problem;
     return true;
   }
@@ -89,13 +101,44 @@ export class JobQueue {
     }
   }
 
+  // A timed-out submit may already have created a live engine job.
+  private reconcile(job: Job) {
+    const { jobId } = job.spec;
+    const pending = this.lookups.get(jobId);
+    if (pending) return pending;
+    const lookup = this.lookup(job).finally(() => this.lookups.delete(jobId));
+    this.lookups.set(jobId, lookup);
+    return lookup;
+  }
+
+  private async lookup(job: Job): Promise<'found' | 'missing' | 'unknown'> {
+    const { jobId } = job.spec;
+    try {
+      const reply = await this.send({ op: 'get', jobId });
+      if (reply.ok && 'snapshot' in reply && reply.snapshot.jobId === jobId) {
+        if (this.snapshot(job, reply.snapshot)) await this.persist();
+        delete job.retryAt;
+        void this.subscribe(job);
+        return 'found';
+      }
+      if (job.snapshot) return 'found';
+      job.problem = 'engine';
+      job.retryAt = Date.now() + 5000;
+      if (!reply.ok && reply.error === 'NOT_FOUND') return 'missing';
+    } catch {
+      job.problem = 'offline';
+      job.retryAt = Date.now() + 2500;
+    }
+    return 'unknown';
+  }
+
   private async subscribe(job: Job) {
     if (job.subscribed || (job.retryAt ?? 0) > Date.now() ||
         (job.snapshot && terminal.has(job.snapshot.phase))) return;
     job.subscribed = true;
     try {
       const reply = await this.send({ op: 'subscribe', jobId: job.spec.jobId, afterSeq: job.snapshot?.seq ?? '0' });
-      if (reply.ok && 'snapshot' in reply) {
+      if (reply.ok && 'snapshot' in reply && reply.snapshot.jobId === job.spec.jobId) {
         delete job.problem;
         delete job.retryAt;
         if (this.snapshot(job, reply.snapshot)) await this.persist();
@@ -114,8 +157,11 @@ export class JobQueue {
   async list(): Promise<PublicJob[]> {
     await this.ready;
     if (!this.reconnect) {
-      this.reconnect = Promise.all([...this.rows.values()].filter((job) => job.snapshot)
-        .map((job) => this.subscribe(job))).then(() => undefined).finally(() => { this.reconnect = null; });
+      this.reconnect = Promise.all([...this.rows.values()].map(async (job) => {
+        if (this.submitting.has(job.spec.jobId) || (job.retryAt ?? 0) > Date.now()) return;
+        if (job.snapshot) await this.subscribe(job);
+        else await this.reconcile(job);
+      })).then(() => undefined).finally(() => { this.reconnect = null; });
     }
     return [...this.rows.values()].reverse().map((job) => ({
       id: job.spec.jobId, provider: job.spec.provider, name: job.spec.fileName,
@@ -140,6 +186,10 @@ export class JobQueue {
     await this.ready;
     const existing = this.rows.get(rowId);
     if (existing?.snapshot) return 'submitted';
+    if (existing) {
+      const state = await this.reconcile(existing);
+      if (state !== 'missing') return state === 'found' ? 'submitted' : 'offline';
+    }
     const spec: Spec = {
       jobId: rowId, provider: route.provider, fileId: file.id, fileName: file.name,
       expectedBytes: file.size, expectedSha256: file.sha256 ?? null,
@@ -147,15 +197,12 @@ export class JobQueue {
       ...(file.relativePath ? { relativePath: file.relativePath } : {}),
     };
     if (!isSpec(existing?.spec ?? spec)) return 'rejected';
-    const fileMeta = Object.fromEntries(['driveId', 'drive_id', 'contentID', 'contentSuffix', 'shareId', 'FileId',
-      'S3KeyFlag', 'Etag', 'Type', 'ShareKey', 'resType', 'kind'].flatMap((key) => {
-      const field = file.meta?.[key];
-      return ['string', 'number', 'boolean'].includes(typeof field) ? [[key, field]] : [];
-    }));
+    const fileMeta = refreshMetadata(file);
     const job = existing ?? {
       spec, providerTab: tabId, mode: route.mode, origin: route.page.origin, path: route.page.pathname,
       fileMeta, tempSaved: file.tempSaved, snapshot: null, subscribed: false,
     };
+    delete job.retryAt;
     this.rows.set(rowId, job);
     await this.persist();
     try {
@@ -168,7 +215,7 @@ export class JobQueue {
       if (job.snapshot) return 'submitted';
       job.problem = 'engine';
     } catch {
-      job.problem = 'offline';
+      if (job.snapshot || await this.reconcile(job) === 'found') return 'submitted';
       return 'offline';
     }
     return 'rejected';
@@ -181,6 +228,18 @@ export class JobQueue {
     if (!job) return false;
     try {
       let reply;
+      const recovering = !job.snapshot;
+      if (recovering) {
+        const state = await this.reconcile(job);
+        if (state === 'unknown') return false;
+        if (state === 'missing' && action === 'cancel') {
+          this.rows.delete(jobId);
+          await this.persist();
+          return true;
+        }
+      }
+      if (recovering && action === 'resume' && job.snapshot &&
+          !['failed', 'paused', 'needs_source'].includes(job.snapshot.phase)) return true;
       if (action === 'resume') {
         const tab = await chrome.tabs.get(job.providerTab);
         const route = tab.url ? detectRoute(tab.url) : null;
@@ -200,15 +259,15 @@ export class JobQueue {
         }
         if (!job.snapshot) return await this.submit(route, job.providerTab, jobId, file, source) === 'submitted';
         reply = await this.send({ op: 'resume', jobId, source });
-      } else if (action === 'cancel' && !job.snapshot) {
-        this.rows.delete(jobId);
-        await this.persist();
-        return true;
       } else {
         reply = await this.send({ op: action, jobId });
       }
-      if (reply.ok && 'snapshot' in reply) {
+      if (reply.ok && 'snapshot' in reply && reply.snapshot.jobId === jobId) {
         if (this.snapshot(job, reply.snapshot)) await this.persist();
+        if (action === 'resume') {
+          delete job.retryAt;
+          void this.subscribe(job);
+        }
         return true;
       }
       job.problem = 'engine';

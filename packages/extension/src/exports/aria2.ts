@@ -54,5 +54,5 @@ export async function sendAria2(config: Aria2Config, file: ExportFile, fetcher?:
   if (userAgent) options['user-agent'] = userAgent
   if (referer) options.referer = referer
   return call(config, 'aria2.addUri', [[file.url], options], (value) =>
-    typeof value === 'string' && value.length > 0 ? value : null, fetcher)
+    typeof value === 'string' && /^(?!0{16}$)[\da-f]{16}$/i.test(value) ? value : null, fetcher)
 }

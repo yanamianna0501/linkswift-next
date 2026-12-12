@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Event as ProgressEvent, Request, Snapshot } from '@linkswift/protocol';
+import type { Event as ProgressEvent, Reply, Request, Snapshot } from '@linkswift/protocol';
 import type { Resolution } from '../../src/adapters';
 import { detectRoute } from '../../src/shared/routes';
 import { requestDestination, scopedCookies } from '../../src/worker/cookies';
@@ -8,7 +8,7 @@ import { browserFetch } from '../../src/worker/http';
 import { createLogger } from '../../src/worker/logger';
 import { contentSender, oauthSender, uiSender } from '../../src/worker/sender';
 import { exportHeaders } from '../../src/worker/export-headers';
-import { migrateSettings, SettingsStore } from '../../src/worker/settings';
+import { migrateSettings, probeProfile, SettingsStore } from '../../src/worker/settings';
 import { DebugTransport, NativeTransport, probeEngine } from '../../src/worker/transport';
 import { JobQueue } from '../../src/worker/jobs';
 import { handleReplay } from '../../../../mock-drive/src/providers.mjs';
@@ -21,7 +21,7 @@ const area = (initial: Record<string, unknown> = {}) => {
   const state = structuredClone(initial);
   return {
     state,
-    get: vi.fn(async (key: string) => structuredClone({ [key]: state[key] })),
+    get: vi.fn(async (key: string | null) => structuredClone(key === null ? state : { [key]: state[key] })),
     set: vi.fn(async (updates: Record<string, unknown>) => { Object.assign(state, structuredClone(updates)); }),
     remove: vi.fn(async (keys: string | string[]) => {
       for (const key of Array.isArray(keys) ? keys : [keys]) delete state[key];
@@ -91,6 +91,27 @@ describe('settings migration and serialized writes', () => {
     await expect(store.update({}, { key: 'idm', value: '' })).rejects.toThrow('IDM Client ID');
   });
 
+  it.each(['http://localhost:6800', 'http://127.1:80', 'http://127.0.0.1:0', 'http://127.0.0.1/a?token',
+    'http://127.0.0.1/a#', 'http://127.0.0.1/%zz', 'http://127.0.0.1/a b', '', null])(
+    'rejects invalid endpoint %s for both testing and saving without writing a secret', async (endpoint) => {
+      const local = area();
+      const store = new SettingsStore(local, area());
+      expect(probeProfile('aria2', (await store.get()).rpc.aria2, { endpoint })).toBeNull();
+      await expect(store.update({ rpc: { aria2: { endpoint } } }, { key: 'aria2', value: 'new' })).rejects.toThrow('RPC');
+      expect(local.set).not.toHaveBeenCalled();
+    });
+
+  it('rolls back staged session keys when committing an RPC endpoint fails', async () => {
+    const local = area({ 'linkswift.settings': { persistRpcSecrets: false } });
+    const session = area({ 'linkswift.secret.aria2': 'old' });
+    const store = new SettingsStore(local, session);
+    local.set.mockRejectedValueOnce(new Error('quota'));
+    await expect(store.update({ rpc: { aria2: { endpoint: 'http://127.0.0.1:9999/' } } },
+      [{ key: 'aria2', value: 'new' }, { key: 'motrix', value: 'new' }])).rejects.toThrow('quota');
+    expect(session.state).toEqual({ 'linkswift.secret.aria2': 'old' });
+    expect((await store.get()).rpc.aria2.endpoint).toContain('16800');
+  });
+
   it('serializes overlapping settings updates and recovers after a failed write', async () => {
     const storage = area({ 'linkswift.settings': { rpc: false } });
     const store = new SettingsStore(storage, area());
@@ -141,6 +162,19 @@ describe('Baidu OAuth', () => {
     });
   });
 
+  it('reports a rejected callback to the initiating document without forwarding the fragment', async () => {
+    vi.resetModules();
+    const { beginOAuth, completeOAuth } = await import('../../src/worker/oauth');
+    const route = detectRoute('http://127.0.0.1:1234/ui/mockdrive/home')!;
+    const sendMessage = vi.fn().mockResolvedValue(undefined);
+    const tabs = { create: async () => ({ id: 9 }), sendMessage };
+    vi.stubGlobal('chrome', { tabs, storage: { session: area() } });
+    await beginOAuth(route, '', { tab: 5, document: 'original' });
+    const callback = new URL('/oauth/callback#state=bad&access_token=private', route.page);
+    expect(await completeOAuth(9, callback)).toBe(false);
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith(5, { type: 'oauth.result', ok: false }, { documentId: 'original' });
+  });
+
   it('uses the local consent endpoint and classroom client ID in classroom mode', async () => {
     vi.resetModules();
     const { beginOAuth } = await import('../../src/worker/oauth');
@@ -161,6 +195,13 @@ describe('worker trust and credential scope', () => {
     id: extensionId, frameId: 0, documentLifecycle: 'active', tab: { id: 8 },
     url: 'http://127.0.0.1:2345/ui/quark/home', origin: 'http://127.0.0.1:2345',
   } as chrome.runtime.MessageSender;
+
+  it('rejects a tab that navigated to another origin or an unsupported path', () => {
+    for (const url of ['http://127.0.0.1:9999/ui/mcloud/home', content.origin + '/api/mcloud/files']) {
+      const tab = { ...content.tab!, url };
+      expect(contentSender({ ...content, tab, origin: undefined }, extensionId)).toBeNull();
+    }
+  });
 
   it('rejects cross-frame, mismatched origin, unauthorized routes and foreign extensions', () => {
     expect(contentSender(content, extensionId)?.provider).toBe('quark');
@@ -422,6 +463,68 @@ describe('native IPC and the queue', () => {
     expect(connect).toHaveBeenCalledTimes(2);
   });
 
+  it('recovers a lost submit reply by querying before retry and subscribes from the returned sequence', async () => {
+    const session = area();
+    vi.stubGlobal('chrome', { storage: { session } });
+    const send = vi.fn(async (request: Request): Promise<Reply> => {
+      if (request.op === 'submit') throw new Error('ack lost');
+      return { v: 1, id: request.id, ok: true, snapshot: snapshot('7') };
+    });
+    const queue = new JobQueue(async () => ({ send, close: vi.fn() }), async () => null);
+    const route = detectRoute('http://127.0.0.1:1234/ui/mockdrive/home')!;
+    const submit = () => queue.submit(route, 1, jobId, { id: 'file', name: 'f', size: '1' },
+      { url: route.page.href, headers: [], cookies: [] });
+    expect(await submit()).toBe('submitted');
+    expect(await submit()).toBe('submitted');
+    expect(send.mock.calls.map(([request]) => request.op)).toEqual(['submit', 'get', 'subscribe']);
+    expect(send.mock.lastCall![0]).toMatchObject({ afterSeq: '7' });
+  });
+
+  it.each(['list', 'cancel', 'offline', 'missing'])('reconciles an empty snapshot on %s', async (action) => {
+    const spec = { jobId, provider: 'mockdrive', fileId: 'file', fileName: 'f', expectedBytes: '1', expectedSha256: null };
+    const session = area({ 'linkswift.jobs': [{ spec, providerTab: 1, mode: 'home', snapshot: null,
+      origin: 'http://127.0.0.1:1234', path: '/ui/mockdrive/home', fileMeta: {} }] });
+    vi.stubGlobal('chrome', { storage: { session } });
+    const send = vi.fn(async (request: Request): Promise<Reply> => {
+      if (action === 'offline') throw new Error('offline');
+      if (action === 'missing') return { v: 1, id, ok: false, error: 'NOT_FOUND' };
+      return { v: 1, id, ok: true, snapshot: request.op === 'cancel' ? snapshot('4', 'canceled') : snapshot('3') };
+    });
+    const queue = new JobQueue(async () => ({ send, close: vi.fn() }), async () => null);
+    if (action === 'list') {
+      await queue.list();
+      await vi.waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({ op: 'subscribe', afterSeq: '3' })));
+      expect(await queue.list()).toMatchObject([{ snapshot: { seq: '3' } }]);
+    } else {
+      expect(await queue.control(jobId, 'cancel')).toBe(action !== 'offline');
+      if (action === 'cancel') {
+        expect(send).toHaveBeenCalledWith(expect.objectContaining({ op: 'cancel', jobId }));
+        expect(await queue.list()).toMatchObject([{ snapshot: { phase: 'canceled' } }]);
+      } else expect(await queue.list()).toHaveLength(action === 'missing' ? 0 : 1);
+    }
+    expect(send.mock.calls[0][0]).toMatchObject({ op: 'get', jobId });
+  });
+
+  it.each([
+    ['123pan', { s3keyFlag: 'flag', etag: 'hash' }],
+    ['uc', { stoken: 'share', share_fid_token: 'ticket', pwd_id: 'key' }],
+    ['quark', { stoken: 'share', shareFidToken: 'ticket', pwd_id: 'key' }],
+  ] as const)('resumes a failed %s job with its original metadata and subscribes again', async (provider, meta) => {
+    const session = area();
+    const route = detectRoute('http://127.0.0.1:1234/ui/' + provider + '/share')!;
+    vi.stubGlobal('chrome', { storage: { session }, tabs: { get: async () => ({ url: route.page.href }) } });
+    const send = vi.fn(async (request: Request): Promise<Reply> => ({
+      v: 1, id: request.id, ok: true, snapshot: request.op === 'submit' ? snapshot('1', 'failed') : snapshot('2'),
+    }));
+    const source = { url: route.page.href, headers: [], cookies: [] };
+    const refresh = vi.fn(async () => source);
+    const create = () => new JobQueue(async () => ({ send, close: vi.fn() }), refresh);
+    await create().submit(route, 1, jobId, { id: 'file', name: 'f', size: '1', meta }, source);
+    expect(await create().control(jobId, 'resume')).toBe(true);
+    expect(refresh).toHaveBeenCalledWith(expect.anything(), 1, expect.objectContaining({ meta }));
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ op: 'subscribe', afterSeq: '2' }));
+  });
+
   it('keeps the newest sequence, re-subscribes after disconnect, and persists snapshots without sources', async () => {
     const storage = area();
     vi.stubGlobal('chrome', { storage: { session: storage } });
@@ -491,8 +594,10 @@ describe('Aliyun share worker', () => {
         },
       },
     });
+    let malformedTrash = true;
     vi.stubGlobal('fetch', async (target: string, init: RequestInit) => {
       const url = new URL(target);
+      if (malformedTrash && url.pathname.endsWith('/recyclebin/trash')) return Response.json({});
       const headers = new Headers(init.headers);
       for (const rule of rules.values()) {
         if (rule.condition.regexFilter && new RegExp(rule.condition.regexFilter).test(target)) {
@@ -521,6 +626,8 @@ describe('Aliyun share worker', () => {
       { error: 'SHARE_SAVE_REQUIRED', relativePath: 'Selected' },
       { error: 'SHARE_SAVE_REQUIRED', relativePath: 'Selected/子目录' },
     ]);
+    vi.resetModules();
+    await import('../../src/worker/index');
     const rowId = blocked.rows[1]!.id;
     const saved = await sendMessage({ type: 'saveShareToDrive', rowId });
     if (!saved.ok || !saved.rows?.[0]?.tempSaved) throw new Error('Missing saved metadata');
@@ -545,7 +652,19 @@ describe('Aliyun share worker', () => {
 
     expect(await sendMessage({ type: 'cleanup_temp_save', rowId }, { ...sender, documentId: 'other' }))
       .toMatchObject({ ok: false });
-    expect(await sendMessage({ type: 'cleanup_temp_save', rowId })).toEqual({ ok: true });
+    const reopened = { ...sender, tab: { id: 9 }, documentId: 'fresh' } as chrome.runtime.MessageSender;
+    const removeTab = vi.mocked(chrome.tabs.onRemoved.addListener).mock.lastCall![0];
+    removeTab(8, { windowId: 1, isWindowClosing: false });
+    vi.resetModules();
+    await import('../../src/worker/index');
+    expect(await sendMessage({ type: 'pending_cleanup' }, reopened)).toMatchObject({
+      rows: [{ id: rowId, cleanupOnly: true, tempSaved }],
+    });
+    expect(await sendMessage({ type: 'cleanup_temp_save', rowId }, reopened)).toMatchObject({ ok: false });
+    expect(await sendMessage({ type: 'pending_cleanup' }, reopened)).toMatchObject({ rows: [{ id: rowId }] });
+    malformedTrash = false;
+    expect(await sendMessage({ type: 'cleanup_temp_save', rowId }, reopened)).toEqual({ ok: true });
+    expect(await sendMessage({ type: 'pending_cleanup' }, reopened)).toEqual({ ok: true, rows: [] });
     expect(context.records.replay.at(-1)).toMatchObject({
       path: '/v2/recyclebin/trash', body: { drive_id: tempSaved.driveId, file_id: tempSaved.fileId },
     });
@@ -577,7 +696,8 @@ describe('optional loopback debugger', () => {
     vi.stubGlobal('fetch', fetcher);
     vi.stubGlobal('WebSocket', FakeSocket);
     const update = vi.fn();
-    const transport = new DebugTransport('http://127.0.0.1:4321', token, update);
+    const disconnected = vi.fn();
+    const transport = new DebugTransport('http://127.0.0.1:4321', token, update, disconnected);
     await expect(transport.send({ v: 1, id, op: 'get', jobId })).resolves.toEqual(incoming);
     expect(fetcher).toHaveBeenCalledWith('http://127.0.0.1:4321/v1/rpc', expect.objectContaining({
       redirect: 'error', credentials: 'omit', headers: expect.objectContaining({ Authorization: 'Bearer ' + token }),
@@ -593,6 +713,39 @@ describe('optional loopback debugger', () => {
     const event = { v: 1, event: 'progress', snapshot: snapshot('5') };
     socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }));
     expect(update).toHaveBeenCalledWith(event);
+    socket.dispatchEvent(new Event('close'));
+    expect(disconnected).toHaveBeenCalledOnce();
+    const retry = transport.send({ ...subscribe, afterSeq: '5' });
+    const next = FakeSocket.recent;
+    expect(next).not.toBe(socket);
+    next.open();
+    expect(next.sent).toEqual([{ type: 'auth', token }, { ...subscribe, afterSeq: '5' }]);
+    next.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(incoming) }));
+    await expect(retry).resolves.toEqual(incoming);
+    transport.close();
+    expect(disconnected).toHaveBeenCalledTimes(2);
+
+    const session = area({ 'linkswift.jobs': [{ snapshot: snapshot('5'), spec: {
+      jobId, provider: 'mockdrive', fileId: 'file', fileName: 'name',
+    }, providerTab: 1, mode: 'home', origin: 'http://127.0.0.1:1234', path: '/ui/mockdrive/home' }] });
+    vi.stubGlobal('chrome', { storage: { session } });
+    const queue = new JobQueue(async () => transport, async () => null);
+    disconnected.mockImplementation(() => queue.disconnected());
+    await queue.list();
+    await vi.waitFor(() => expect(FakeSocket.recent).not.toBe(next));
+    const subscribed = FakeSocket.recent;
+    subscribed.open();
+    const request = subscribed.sent[1] as Request;
+    subscribed.dispatchEvent(new MessageEvent('message', {
+      data: JSON.stringify({ ...incoming, id: request.id, snapshot: snapshot('6') }),
+    }));
+    await vi.waitFor(async () => expect(await queue.list()).toMatchObject([{ snapshot: { seq: '6' } }]));
+    subscribed.dispatchEvent(new Event('close'));
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3000);
+    await queue.list();
+    await vi.waitFor(() => expect(FakeSocket.recent).not.toBe(subscribed));
+    FakeSocket.recent.open();
+    expect(FakeSocket.recent.sent[1]).toMatchObject({ op: 'subscribe', jobId, afterSeq: '6' });
     transport.close();
     expect(() => new DebugTransport('https://elsewhere.invalid', token, update)).toThrow('Invalid debug settings');
   });
@@ -655,7 +808,7 @@ describe('directory settings, secret persistence, header policy and RPC push', (
     const fetcher = vi.fn(async (target: string, init: RequestInit) => {
       if (target === origin + '/api/mockdrive/resolve') return Response.json({ items: [{ id: 'clip', url }] });
       const { id: requestId, method } = JSON.parse(String(init.body));
-      return Response.json({ jsonrpc: '2.0', id: requestId, result: method === 'aria2.getVersion' ? { version: '1.37.0' } : 'gid-1' });
+      return Response.json({ jsonrpc: '2.0', id: requestId, result: method === 'aria2.getVersion' ? { version: '1.37.0' } : '0123456789abcdef' });
     });
     vi.stubGlobal('chrome', {
       runtime: { id: extensionId, onMessage: { addListener: (handler: typeof listener) => { listener = handler; } } },
@@ -704,7 +857,7 @@ describe('directory settings, secret persistence, header policy and RPC push', (
     fetcher.mockResolvedValueOnce(new Response(null, { status: 503 }));
     await expect(send({ type: 'download', rowIds: [rowId] }, pageSender)).resolves.toEqual({
       ok: true, download: {
-        plan: { mode: 'auto', target: 'motrix' },
+        plan: { version: expect.any(String), mode: 'auto', target: 'motrix' },
         failed: [{ id: rowId, error: '导出失败：导出器返回异常状态码。' }],
         links: { copy: url, requiresHeaders: true },
       },
@@ -763,7 +916,7 @@ describe('directory settings, secret persistence, header policy and RPC push', (
         const parsed = JSON.parse(body) as { id: number; method: string };
         return Response.json({
           jsonrpc: '2.0', id: parsed.id,
-          result: parsed.method === 'aria2.getVersion' ? { version: '1.37.0', enabledFeatures: ['HTTPS'] } : 'gid-1',
+          result: parsed.method === 'aria2.getVersion' ? { version: '1.37.0', enabledFeatures: ['HTTPS'] } : '0123456789abcdef',
         });
       }
       if (url.includes('/adrive/v3/file/list')) {
@@ -814,7 +967,10 @@ describe('directory settings, secret persistence, header policy and RPC push', (
     expect(JSON.parse(rpcCalls.at(-1)!.body).params[1].header).toEqual(['referer: ' + origin + '/']);
 
     await sendMessage({ type: 'settings.update', patch: { downloadMode: 'engine' } }, popupSender);
-    await expect(sendMessage({ type: 'download', rowIds: [rowId] }, pageSender)).resolves.toMatchObject({
+    const stale = await sendMessage({ type: 'download', rowIds: [rowId], planVersion: resolved.downloadPlan?.version }, pageSender);
+    expect(stale).toMatchObject({ ok: false, downloadPlan: { target: 'engine' } });
+    expect(port.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ op: 'submit' }));
+    await expect(sendMessage({ type: 'download', rowIds: [rowId], planVersion: stale.downloadPlan?.version }, pageSender)).resolves.toMatchObject({
       ok: true, download: { plan: { mode: 'engine', target: 'engine' }, failed: [] },
     });
     expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({

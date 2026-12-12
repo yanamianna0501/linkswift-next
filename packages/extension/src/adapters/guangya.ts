@@ -14,7 +14,7 @@ export const guangya: Adapter = {
     if (share && !key) return failAll(files, 'INVALID_SELECTION')
     const { credentials, captcha, deviceId } = deviceCredentials(ctx)
     const authorization = authHeader(credentials ?? {})
-    const captchaToken = ctx.refresh ? undefined : str(captcha.captcha_token ?? captcha.token)
+    const captchaToken = str(captcha.captcha_token ?? captcha.token)
     let accessToken: Promise<string> | undefined
     return resolveEach(files, async file => {
       const existing = ctx.refresh ? undefined : downloadUrl(file.meta?.downloadUrl)

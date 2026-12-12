@@ -5,10 +5,12 @@ export type ProjectionOptions = {
   provider: Provider;
   classroom: boolean;
   selection: boolean;
+  fileIds?: string[];
 };
 
 export type Projection = {
   files: unknown[];
+  selectionOverflow?: boolean;
   storage: Record<string, string>;
   share: Record<string, unknown>;
 };
@@ -64,6 +66,10 @@ export function projectPage(options: ProjectionOptions): Projection | null {
   const matches = (rows: unknown, keys: unknown, column: string) => {
     const selected = new Set((typeof keys === 'string' ? keys.split(',') : list(keys)).map(String));
     return list(rows).filter((row) => selected.has(String(record(row)[column])));
+  };
+  const aliyunId = (row: Bag) => {
+    const raw = record(row.rawFile);
+    return row.fileId ?? row.file_id ?? raw.fileId ?? raw.file_id ?? raw.id ?? row.id;
   };
   const aliyunFile = (row: Bag) => {
     const rawFile = row.rawFile;
@@ -142,10 +148,14 @@ export function projectPage(options: ProjectionOptions): Projection | null {
   }
   if (options.classroom) {
     const fixture = vue('[data-fixture-selection]');
+    const files = options.fileIds
+      ? list(fixture.selection).filter((item) => options.fileIds!.includes(String(record(item).id)))
+      : list(fixture.selection);
     return {
+      ...(options.selection && files.length > 256 ? { selectionOverflow: true } : {}),
       storage,
       share: fields({ ...record(fixture.share), ...aliyunShare }, shareFields),
-      files: options.selection ? list(fixture.selection).slice(0, 256).map((file) => ({
+      files: options.selection && files.length <= 256 ? files.map((file) => ({
         ...fields(file, ['id', 'name', 'size', 'sha256', 'folder']),
         meta: fields(record(file).meta, metadata),
       })) : [],
@@ -174,6 +184,8 @@ export function projectPage(options: ProjectionOptions): Projection | null {
       const source = vue('.list-view, .module-share-file-list');
       rows = [source.selectedList, core.selectedList, list(files.allFileList).filter((row) => record(row).selected)]
         .map(list).find((set) => set.length > 0) ?? [];
+      const info = list(context.FILEINFO);
+      let multiple = info.length > 1 || list(files.allFileList).length > 1;
       const root = document.querySelector('#app');
       if (/^\/(?:s|share|embed|aipan)\//.test(location.pathname) && root) {
         const nodes = [root, ...Array.from(root.querySelectorAll('*')).slice(0, 4096)];
@@ -186,6 +198,7 @@ export function projectPage(options: ProjectionOptions): Projection | null {
           const props = record(component.props ?? component.$props);
           if (name === 'ListView') {
             const files = list(record(props.files).value ?? props.files);
+            multiple ||= files.length > 1;
             if (typeof props.isSelected === 'function') {
               const isSelected = props.isSelected;
               rows = files.filter((file) => {
@@ -198,13 +211,15 @@ export function projectPage(options: ProjectionOptions): Projection | null {
           }
           if (name === 'ShareHeader' && record(props.context).pageKind === 'single') {
             const source = record(props.context).files;
-            single = list(record(source).value ?? source)[0] ?? single;
+            const candidates = list(record(source).value ?? source);
+            multiple ||= candidates.length > 1;
+            if (candidates.length === 1) single = candidates[0];
           }
           if (['DocViewer', 'FileInfoPreview', 'PicturePreview', 'AudioPreview', 'VideoPreview'].includes(String(name))) {
             single ??= props.file;
           }
         }
-        if (rows.length === 0 && single) rows = [single];
+        if (rows.length === 0 && !multiple && single) rows = [single];
       }
       if (rows.length === 0 && !/^\/(?:s|share|embed|aipan)\//.test(location.pathname) &&
           typeof global.require === 'function') {
@@ -214,8 +229,8 @@ export function projectPage(options: ProjectionOptions): Projection | null {
           if (typeof fileList.getSelected === 'function') rows = list(fileList.getSelected());
         } catch { /* Modern pages expose the selection through Vue. */ }
       }
-      if (rows.length === 0) {
-        const single = record(context.file ?? list(context.FILEINFO)[0]);
+      if (rows.length === 0 && !multiple) {
+        const single = record(context.file ?? info[0]);
         if (single.fs_id !== undefined) rows = [single];
       }
     }
@@ -234,16 +249,18 @@ export function projectPage(options: ProjectionOptions): Projection | null {
           typeof selected === 'string' ? selected.split(',') : list(selected);
         const keys = new Set(ids.map(String));
         if (!keys.size) return [];
-        return list(files).filter((item) => {
-          const file = record(item);
-          const raw = record(file.rawFile);
-          return keys.has(String(file.fileId ?? file.file_id ?? file.id ?? raw.fileId ?? raw.file_id));
-        });
+        return list(files).filter((item) => keys.has(String(aliyunId(record(item)))));
       };
-      rows = matchFiles(state.dataSource ?? state.items ?? state.files, state.selectedKeys ?? state.selectedRowKeys);
+      for (const files of [state.dataSource, state.items, state.files]) {
+        rows = matchFiles(files, state.selectedKeys ?? state.selectedRowKeys);
+        if (rows.length) break;
+      }
       if (!rows.length) rows = list(state.selectedItems);
       if (!rows.length) rows = list(model.selectedItems);
-      if (!rows.length) rows = matchFiles(model.list ?? model.rawList, model.selectedIds ?? record(model.selectModel).selected);
+      for (const files of [model.list, model.rawList]) {
+        if (rows.length) break;
+        rows = matchFiles(files, model.selectedIds ?? record(model.selectModel).selected);
+      }
       if (!rows.length && share.shareId) {
         const banner = react('[class^="banner--"]', ['file'], ['fileInfo']);
         const single = record(banner.file ?? banner.fileInfo);
@@ -285,13 +302,14 @@ export function projectPage(options: ProjectionOptions): Projection | null {
     if (options.selection) rows = list(record(react('.swangpan-file-list__root[data-ui="file-list"]', ['model']).model).items)
       .filter((row) => record(row).selected === true).map((row) => record(row).record);
   } else if (provider === 'quark' || provider === 'uc') {
-    const state = react('.file-list', ['list', 'selectedRowKeys']);
+    let state = react('.file-list', ['list', 'selectedRowKeys']);
+    if (options.fileIds && !list(state.list).length) state = react('.file-list', ['list']);
     const fact = record(global.factStat);
     const stoken = state.stoken ?? react('.file-list', ['stoken']).stoken;
     share.stoken = stoken;
     share.pwd_id = record(record(fact.ut).baseParams).pwd_id ?? record(record(fact.wa).customStatParams).pwd_id;
-    if (options.selection) rows = matches(state.list, state.selectedRowKeys, 'fid')
-      .map((row) => ({ ...record(row), stoken: stoken ?? '' }));
+    if (options.selection) rows = matches(state.list, options.fileIds ?? state.selectedRowKeys, 'fid')
+      .map((row) => ({ ...record(row), stoken: stoken ?? record(row).stoken }));
   } else if (provider === '123pan' && options.selection) {
     const state = react('.ant-table-wrapper, .tiled-list, .file-list, .single-file-sharing-container-content, .custom-table-wrapper, [class^="mfy_h-table-module__shell__"]',
       ['dataSource'], ['loadedFileList'], ['files'], ['file']);
@@ -302,10 +320,11 @@ export function projectPage(options: ProjectionOptions): Projection | null {
     if (single.S3KeyFlag ?? single.s3keyFlag) rows.push(state.file);
   }
   return {
-    files: rows.slice(0, 256).map((item) => {
+    ...(rows.length > 256 ? { selectionOverflow: true } : {}),
+    files: (rows.length > 256 ? [] : rows).map((item) => {
       const source = record(item);
       const row = provider === 'aliyun' ? aliyunFile(source) : source;
-      const id = row.fs_id ?? row.fileId ?? row.file_id ?? row.contentID ?? row.fid ?? row.FileId ?? row.resId ?? row.id;
+      const id = provider === 'aliyun' ? aliyunId(source) : row.fs_id ?? row.fileId ?? row.file_id ?? row.contentID ?? row.fid ?? row.FileId ?? row.resId ?? row.id;
       const name = row.server_filename ?? row.filename ?? row.fileName ?? row.contentName ??
         row.file_name ?? row.FileName ?? row.resName ?? row.coName ?? row.caName ?? row.name;
       const size = row.size ?? row.contentSize ?? row.Size ?? row.fileSize ?? row.file_size ?? row.coSize;

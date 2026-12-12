@@ -75,6 +75,14 @@ export function hasAsciiWhitespaceOrControl(value: string): boolean {
   return false
 }
 
+const reservedDevice = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/i
+
+export function pathSegment(name: string) {
+  // eslint-disable-next-line no-control-regex -- Match the portable components accepted by the engine.
+  const clean = name.toWellFormed().replace(/[/\\<>:"|?*\u0000-\u001f\u007f-\u009f]/g, '_').replace(/[ .]+$/, '') || '_'
+  return reservedDevice.test(clean.split('.', 1)[0]!.trimEnd()) ? '_' + clean : clean
+}
+
 export function downloadUrl(value: unknown, base?: URL): URL | undefined {
   const address = str(value)
   if (!address || hasAsciiWhitespaceOrControl(address)) return undefined

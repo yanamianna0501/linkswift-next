@@ -40,6 +40,26 @@ describe('Baidu', () => {
     expect(() => readBaiduOAuthCallback(callback + '&state=bad', 'state!<123>')).toThrow()
   })
 
+  it('requests authorization for personal folders and stops repeated full pages', async () => {
+    const folder = { ...file('folder', { path: '/folder' }), folder: true }
+    const list = Array.from({ length: 1000 }, (_, fs_id) => ({ fs_id, filename: 'f' + fs_id }))
+    const request = network(async () => reply({ errno: 0, list }))
+    const page = new URL('https://pan.baidu.com/disk/main')
+    expect(await adapters.baidu.resolve([folder], { page, request })).toMatchObject([{ error: 'AUTH_REQUIRED' }])
+    expect(request).not.toHaveBeenCalled()
+    const ctx = { page, request, storage: { baidu_access_token: 'token' } }
+    expect(await adapters.baidu.resolve([folder], ctx)).toMatchObject([{ error: 'PROVIDER_ERROR' }])
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it('bounds Baidu traversal across distinct folders', async () => {
+    const folder = { ...file('folder', { path: '/f' }), folder: true }
+    const request = network(async url => reply({ errno: 0, list: [{ isdir: 1, path: url.searchParams.get('dir') + '/x' }] }))
+    const ctx = { page: new URL('https://pan.baidu.com/disk/main'), request, storage: { baidu_access_token: 'token' } }
+    expect(await adapters.baidu.resolve([folder], ctx)).toMatchObject([{ error: 'QUOTA' }])
+    expect(request).toHaveBeenCalledTimes(256)
+  })
+
   it('lists nested folders and matches filemetas by fs_id without rounding decimal IDs', async () => {
     const request = network(async url => {
       if (url.pathname.endsWith('/file')) {
@@ -63,6 +83,7 @@ describe('Baidu', () => {
       page: new URL('https://pan.baidu.com/disk/main'), request, storage: { baidu_access_token: 'test' },
     })
     expect(results.map(path)).toEqual(['/eleven', '/zero', '/large'])
+    expect(results.map(row => row.file.relativePath)).toEqual([undefined, file('dir').name, file('dir').name + '/sub'])
     expect(results[1]?.file).toMatchObject({ name: '零字节', size: '0' })
     expect(results[2]?.file).toMatchObject({ id: '9007199254740993', name: '大编号 "fs_id": 9007199254740999' })
     expect(results[0]?.source).toEqual({
@@ -130,6 +151,7 @@ describe('Aliyun', () => {
     const ctx = { page: new URL('https://www.alipan.com/drive'), request, storage: storageToken, now: () => now }
     const input = [file('slow', { driveId: 'A' }), file('broken', { driveId: 'A' }), file('fast', { driveId: 'A' })]
     const results = await adapter.resolve(input, ctx)
+    expect(results[0]?.expiresAt).toBe(now + 1000)
     expect(results.map(path)).toEqual(['/A/slow', null, '/A/fast'])
     expect(results[1]?.error).toBe('PROVIDER_ERROR')
     expect(results[2]?.source?.headers).toEqual([['referer', 'https://www.alipan.com/']])
@@ -258,7 +280,7 @@ describe('Aliyun', () => {
         case '/v2/file/get_download_url':
         case '/v2/recyclebin/trash':
           expect(data).toEqual({ drive_id: 'default', file_id: 'saved-copy' })
-          return reply({ url: 'https://cdn.example/saved-copy' })
+          return url.pathname.endsWith('/trash') ? reply(data) : reply({ url: 'https://cdn.example/saved-copy' })
         default:
           throw new Error('Unexpected endpoint')
       }
@@ -282,6 +304,10 @@ describe('Aliyun', () => {
     expect(refreshed).toMatchObject({
       file: { tempSaved }, source: { url: 'https://cdn.example/saved-copy' }, requiredHeaders: ['referer'],
     })
+    for (const invalid of ['invalid', '{}', 'null', '[]', '{"file_id":"other","drive_id":"default"}']) {
+      const broken = { ...ctx, request: async () => new Response(invalid) }
+      await expect(adapter.cleanupTempFiles!([saved!.file.tempSaved!], broken)).rejects.toThrow('PROVIDER_ERROR')
+    }
     await adapter.cleanupTempFiles!([saved!.file.tempSaved!], ctx)
     expect(request.mock.calls.map(([url]) => url.pathname)).toEqual(['/v2/file/get_download_url', '/v2/recyclebin/trash'])
   })
@@ -435,13 +461,16 @@ describe('Xunlei and Guangya', () => {
     expect(Object.keys(deviceStorage)).not.toContain('')
   })
 
-  it('skips Guangya’s stored captcha and download URL on refresh', async () => {
-    const request = network(async () => reply({}))
+  it('uses the current Guangya captcha and fetches a new download URL on refresh', async () => {
+    const request = network(async (url, init) => {
+      expect(new Headers(init?.headers).get('X-Captcha-Token')).toBe('captcha')
+      return reply({ data: url.pathname.endsWith('access_token') ? { accessToken: 'key' } : { signedURL: 'https://cdn.guangyapan.com/new' } })
+    })
     const [result] = await adapters.guangya.resolve([file('a', { downloadUrl: 'https://cdn.guangyapan.com/old' })], {
       page: new URL('https://www.guangyapan.com/s/key'), request, storage: deviceStorage, refresh: true,
     })
-    expect(result).toMatchObject({ source: null, error: 'AUTH_REQUIRED' })
-    expect(request).not.toHaveBeenCalled()
+    expect(result?.source?.url).toBe('https://cdn.guangyapan.com/new')
+    expect(request).toHaveBeenCalledTimes(2)
   })
 })
 

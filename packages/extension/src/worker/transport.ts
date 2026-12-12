@@ -1,4 +1,4 @@
-import { isEvent, isReply, isRequest, isSaveDir, MAX_FRAME_BYTES } from '@linkswift/protocol';
+import { isEvent, isReply, isRequest, isSaveDir, MAX_FRAME_BYTES, parseProtocolJson } from '@linkswift/protocol';
 import type { Event, Reply, Request } from '@linkswift/protocol';
 import type { EngineDisconnectReason, EngineStatus } from '../shared/messages';
 import { loopback } from '../shared/routes';
@@ -154,7 +154,7 @@ function parse(text: string): unknown {
   if (text.length > MAX_FRAME_BYTES || new TextEncoder().encode(text).length > MAX_FRAME_BYTES) {
     throw new Error('Invalid IPC response');
   }
-  return JSON.parse(text) as unknown;
+  return parseProtocolJson(text);
 }
 
 export class DebugTransport implements Transport {
@@ -162,7 +162,10 @@ export class DebugTransport implements Transport {
   private socket: WebSocket | null = null;
   private subscriptions = new Map<string, Pending>();
 
-  constructor(origin: string, private readonly token: string, private readonly update: (event: Event) => void) {
+  constructor(
+    origin: string, private readonly token: string, private readonly update: (event: Event) => void,
+    private readonly disconnected: () => void = () => undefined,
+  ) {
     const url = loopback(origin);
     if (!url || url.origin !== origin || !/^[\x21-\x7e]{16,512}$/.test(token)) throw new Error('Invalid debug settings');
     this.origin = origin;
@@ -201,6 +204,7 @@ export class DebugTransport implements Transport {
 
   private open(): WebSocket {
     if (this.socket && this.socket.readyState <= WebSocket.OPEN) return this.socket;
+    if (this.socket) this.close();
     const socket = new WebSocket(this.origin.replace(/^http:/, 'ws:') + '/v1/events');
     this.socket = socket;
     socket.addEventListener('open', () => {
@@ -254,5 +258,6 @@ export class DebugTransport implements Transport {
       entry.reject(new Error('Debug host disconnected'));
     }
     this.subscriptions.clear();
+    if (socket) this.disconnected();
   }
 }

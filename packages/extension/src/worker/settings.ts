@@ -37,7 +37,7 @@ type Area = {
   set(values: Record<string, unknown>): Promise<void>;
   remove(keys: string | string[]): Promise<void>;
 };
-const settingsKey = 'linkswift.settings';
+export const settingsKey = 'linkswift.settings';
 const secretKey = (key: string) => `linkswift.secret.${key}`;
 const rpcSecretKeys = rpcExporters.map(secretKey);
 const defaults: Settings = {
@@ -105,9 +105,25 @@ export class InvalidIdmClientId extends Error {
   }
 }
 
+export type SecretUpdate = { key: RpcExporter | 'debug'; value: string };
+
+export class InvalidRpcEndpoint extends Error {
+  constructor() {
+    super('请输入有效的本地 RPC 接口地址（http://127.0.0.1）。');
+  }
+}
+
+export function rpcEndpoint(value: unknown) {
+  const address = clean(value);
+  if (!/^http:\/\/127\.0\.0\.1(?::\d{1,5})?(?:\/[^\s\\?#]*)?$/i.test(address) ||
+      /%(?![\da-f]{2})/i.test(address)) return null;
+  const url = loopback(address);
+  return url && url.port !== '0' ? url.href : null;
+}
+
 export function probeProfile(target: RpcExporter, saved: RpcProfile, value: unknown): RpcProfile | null {
   const draft = object(value);
-  const endpoint = localUrl(draft.endpoint ?? saved.endpoint, '');
+  const endpoint = rpcEndpoint(draft.endpoint === undefined ? saved.endpoint : draft.endpoint);
   return endpoint ? { ...saved, endpoint, username: clean(draft.username ?? saved.username) } : null;
 }
 
@@ -136,7 +152,7 @@ export function migrateSettings(value: unknown): Settings {
     const entry = object(object(old.rpc)[key]);
     const legacy = object(old)[`setting_${key}_rpc`];
     rpc[key] = {
-      endpoint: localUrl(entry.endpoint, legacyEndpoint(legacy, rpc[key].endpoint)),
+      endpoint: rpcEndpoint(entry.endpoint) ?? legacyEndpoint(legacy, rpc[key].endpoint),
       directory: key !== 'idm' && isSaveDir(entry.directory) ? entry.directory : '',
       username: clean(entry.username),
     };
@@ -178,6 +194,16 @@ export class SettingsStore {
     return this.serialize(() => this.read());
   }
 
+  downloadSettings() {
+    return this.serialize(async () => {
+      const settings = await this.read();
+      const target = settings.externalDownloader;
+      const secret = settings.downloadMode === 'auto' && target !== 'none'
+        ? await this.readSecret(target, settings.persistRpcSecrets) : undefined;
+      return { settings, secret };
+    });
+  }
+
   getSecret(key: RpcExporter | 'debug'): Promise<string | undefined> {
     return this.serialize(async () => this.readSecret(key, (await this.read()).persistRpcSecrets));
   }
@@ -202,10 +228,16 @@ export class SettingsStore {
     return this.update(rpc ? { rpc: { [rpc]: { directory: path } } } : { engine: { downloadDir: path } });
   }
 
-  update(value: unknown, secret?: { key: RpcExporter | 'debug'; value: string }): Promise<Settings> {
+  update(value: unknown, updates: SecretUpdate | SecretUpdate[] = []): Promise<Settings> {
     return this.serialize(async () => {
       const current = await this.read();
       const patch = object(value);
+      const secrets = Array.isArray(updates) ? updates : [updates];
+      const idm = secrets.find(({ key }) => key === 'idm');
+      for (const target of rpcExporters) {
+        const draft = object(object(patch.rpc)[target]);
+        if ('endpoint' in draft && !rpcEndpoint(draft.endpoint)) throw new InvalidRpcEndpoint();
+      }
       const engine = object(patch.engine);
       const merged = {
         downloadMode: patch.downloadMode ?? current.downloadMode,
@@ -226,8 +258,8 @@ export class SettingsStore {
         )),
       };
       const next = migrateSettings(merged);
-      if (next.externalDownloader === 'idm' && (patch.externalDownloader !== undefined || secret?.key === 'idm')) {
-        const clientId = secret?.key === 'idm' ? secret.value : await this.readSecret('idm', current.persistRpcSecrets);
+      if (next.externalDownloader === 'idm' && (patch.externalDownloader !== undefined || idm)) {
+        const clientId = idm ? idm.value : await this.readSecret('idm', current.persistRpcSecrets);
         if (!validIdmClientId(clientId)) throw new InvalidIdmClientId();
       }
       const local: Record<string, unknown> = { [settingsKey]: next };
@@ -240,16 +272,32 @@ export class SettingsStore {
           if (typeof stored === 'string' && stored) destination[name] = stored;
         }
       }
-      if (secret) {
+      for (const secret of secrets) {
         const name = secretKey(secret.key);
         const destination = secret.key !== 'debug' && next.persistRpcSecrets ? local : session;
         destination[name] = secret.value;
       }
+      // Local settings and persistent keys share a single write. Restore staged
+      // session keys if the local commit fails.
+      const previous: Record<string, unknown> = {};
+      const missing: string[] = [];
+      for (const name of Object.keys(session)) {
+        const value = (await this.session.get(name))[name];
+        if (value === undefined) missing.push(name);
+        else previous[name] = value;
+      }
       if (Object.keys(session).length) await this.session.set(session);
-      await this.area.set(local);
+      try {
+        await this.area.set(local);
+      } catch (error) {
+        if (Object.keys(previous).length) await this.session.set(previous);
+        if (missing.length) await this.session.remove(missing);
+        throw error;
+      }
       if (!next.persistRpcSecrets) await this.area.remove(rpcSecretKeys);
       else if (!current.persistRpcSecrets) await this.session.remove(rpcSecretKeys);
-      if (secret && !secret.value) {
+      for (const secret of secrets) {
+        if (secret.value) continue;
         const destination = secret.key !== 'debug' && next.persistRpcSecrets ? this.area : this.session;
         if (destination === this.area) await this.session.remove(secretKey(secret.key));
         await destination.remove(secretKey(secret.key));

@@ -2,14 +2,14 @@ import { credentialLabels, directoryControl, idmDirectoryNotice, rpcNames } from
 import type { engineInstallGuide } from '../shared/engine-install';
 import type { ReplyData, SettingsDirectoryUpdate, UIMessage } from '../shared/messages';
 import { profile } from '../shared/routes';
-import { invalidDirectoryPatch, rpcExporter, rpcExporters, validIdmClientId } from '../worker/settings';
-import type { CredentialMode, DirectoryTarget, DownloadMode, ExternalDownloader, Settings, SettingsPatch } from '../worker/settings';
+import { invalidDirectoryPatch, rpcEndpoint, rpcExporter, rpcExporters, validIdmClientId } from '../worker/settings';
+import type { CredentialMode, DirectoryTarget, DownloadMode, ExternalDownloader, SecretUpdate, Settings, SettingsPatch } from '../worker/settings';
 
 const modeLabels: Record<DownloadMode, string> = { auto: '自动', engine: 'Go 下载引擎', browser: '浏览器' };
 const externalLabels: Record<ExternalDownloader, string> = { none: '不使用外部下载器', ...rpcNames };
 type EngineGuide = ReturnType<typeof engineInstallGuide>;
 type Send = (message: UIMessage) => Promise<ReplyData>;
-export type SettingsPanel = HTMLElement & { onlinkswiftDirectory?: (update: SettingsDirectoryUpdate) => void };
+export type SettingsPanel = HTMLElement & { onlinkswiftSettings?: (settings: Settings) => void; onlinkswiftDirectory?: (update: SettingsDirectoryUpdate) => void };
 
 const svgNamespace = 'http://www.w3.org/2000/svg';
 function groupIcon(paths: string[]) {
@@ -107,7 +107,7 @@ export async function loadSettings(panel: SettingsPanel, send: Send, guide: Engi
 }
 
 function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, state: HTMLElement, guide: EngineGuide) {
-  let settings = initial;
+  let settings = structuredClone(initial);
   const form = document.createElement('form');
   const controls = document.createElement('fieldset');
   const routing = group('下载方式', ['M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2', 'M7 11l5 5 5-5', 'M12 4v12']);
@@ -159,6 +159,12 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     const connection = note('');
     connection.setAttribute('role', 'status');
     test.onclick = async () => {
+      if (!rpcEndpoint(endpoint.node.value)) {
+        connection.textContent = '请输入有效的本地 RPC 接口地址。';
+        connection.dataset.tone = 'error';
+        focusInvalid(endpoint.node, target);
+        return;
+      }
       test.disabled = true;
       connection.textContent = '检测中…';
       delete connection.dataset.tone;
@@ -209,7 +215,17 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
       syncDirty();
     }
   }
-  panel.onlinkswiftDirectory = applyPickedDirectory;
+  panel.onlinkswiftDirectory = (update) => {
+    const { target, path, recentDirs } = update;
+    const next = structuredClone(settings);
+    next.recentDirs = recentDirs;
+    if (target === 'engine') next.engine.downloadDir = path;
+    else {
+      const rpc = rpcExporters.find((key) => target === 'rpc.' + key);
+      if (rpc) next.rpc[rpc].directory = path;
+    }
+    syncSettings(next);
+  };
   function showRpcTarget() {
     for (const { target, region } of drafts) region.hidden = rpcTarget.node.value !== target;
   }
@@ -288,28 +304,37 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     inputNode.focus();
   }
 
-  function hasUnsavedChanges(): boolean {
-    if (mode.node.value !== settings.downloadMode) return true;
-    if (external.node.value !== settings.externalDownloader) return true;
-    if (forward.node.value !== settings.forwardCredentials) return true;
-    if (persistSecrets.node.checked !== settings.persistRpcSecrets) return true;
-    if (cliShell.node.value !== settings.cli.shell || cliTool.node.value !== settings.cli.tool) return true;
-    if (debug.node.checked !== settings.debug.enabled) return true;
-    if (debug.node.checked && (debugOrigin.node.value !== settings.debug.origin || debugKey.node.value !== '')) return true;
-    if (engineDir.input.value !== settings.engine.downloadDir) return true;
-    if (profile === 'live' && baiduId.node.value.trim() !== settings.baiduClientId) return true;
-    for (const draft of drafts) {
-      const current = settings.rpc[draft.target];
-      if (draft.endpoint.value !== current.endpoint) return true;
-      if (draft.username.value !== current.username) return true;
-      if (draft.dir && draft.dir.input.value !== current.directory) return true;
-      if (draft.secret.value !== '') return true;
+  function syncSettings(next: Settings, saved = false) {
+    // Refresh clean fields while preserving this window's drafts.
+    function update(node: HTMLInputElement | HTMLSelectElement, before: string, after: string) {
+      if (saved || node.value === before) node.value = after;
     }
-    return false;
+    update(mode.node, settings.downloadMode, next.downloadMode);
+    update(external.node, settings.externalDownloader, next.externalDownloader);
+    update(forward.node, settings.forwardCredentials, next.forwardCredentials);
+    update(cliShell.node, settings.cli.shell, next.cli.shell);
+    update(cliTool.node, settings.cli.tool, next.cli.tool);
+    update(engineDir.input, settings.engine.downloadDir, next.engine.downloadDir);
+    update(debugOrigin.node, settings.debug.origin, next.debug.origin);
+    update(baiduId.node, settings.baiduClientId, next.baiduClientId);
+    if (saved || persistSecrets.node.checked === settings.persistRpcSecrets) persistSecrets.node.checked = next.persistRpcSecrets;
+    if (saved || debug.node.checked === settings.debug.enabled) debug.node.checked = next.debug.enabled;
+    for (const { target, endpoint, username, dir } of drafts) {
+      const before = settings.rpc[target];
+      const after = next.rpc[target];
+      update(endpoint, before.endpoint, after.endpoint);
+      update(username, before.username, after.username);
+      if (dir) update(dir.input, before.directory, after.directory);
+    }
+    settings = structuredClone(next);
+    updateRecent(settings.recentDirs);
+    showDebugFields();
+    syncDirty();
   }
+  panel.onlinkswiftSettings = syncSettings;
 
   function syncDirty() {
-    dirtyBadge.hidden = !hasUnsavedChanges();
+    dirtyBadge.hidden = !Object.keys(changes()).length && !secretUpdates().length;
   }
 
   form.addEventListener('input', (event) => {
@@ -331,29 +356,18 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     if (!controls.disabled) void saveSettings();
   };
 
-  async function saveSettings() {
-    clearInvalid();
-    const target = external.node.value as ExternalDownloader;
-    const idmDraft = drafts.find(({ target }) => target === 'idm')!;
-    const idmSecret = target === 'idm' && idmDraft.secret.value ? idmDraft.secret.value : undefined;
-    if (idmSecret !== undefined && !validIdmClientId(idmSecret)) {
-      report('请输入有效的 IDM Client ID（仅限字母、数字、下划线和连字符）。', 'error');
-      focusInvalid(idmDraft.secret, 'idm');
-      return;
-    }
-    const patch: SettingsPatch = {
-      downloadMode: mode.node.value as DownloadMode,
-      externalDownloader: target,
-      forwardCredentials: forward.node.value as CredentialMode,
-      persistRpcSecrets: persistSecrets.node.checked,
-      cli: {
-        shell: cliShell.node.value === 'powershell' ? 'powershell' : 'bash',
-        tool: cliTool.node.value === 'aria2c' ? 'aria2c' : 'curl',
-      },
-      debug: debug.node.checked ? { enabled: true, origin: debugOrigin.node.value } : { enabled: false },
-    };
+  function changes() {
+    const patch: SettingsPatch = {};
+    if (mode.node.value !== settings.downloadMode) patch.downloadMode = mode.node.value as DownloadMode;
+    if (external.node.value !== settings.externalDownloader) patch.externalDownloader = external.node.value as ExternalDownloader;
+    if (forward.node.value !== settings.forwardCredentials) patch.forwardCredentials = forward.node.value as CredentialMode;
+    if (persistSecrets.node.checked !== settings.persistRpcSecrets) patch.persistRpcSecrets = persistSecrets.node.checked;
+    if (cliShell.node.value !== settings.cli.shell) patch.cli = { shell: cliShell.node.value as Settings['cli']['shell'] };
+    if (cliTool.node.value !== settings.cli.tool) (patch.cli ??= {}).tool = cliTool.node.value as Settings['cli']['tool'];
+    if (debug.node.checked !== settings.debug.enabled) patch.debug = { enabled: debug.node.checked };
+    if (debug.node.checked && debugOrigin.node.value !== settings.debug.origin) (patch.debug ??= {}).origin = debugOrigin.node.value;
     if (engineDir.input.value !== settings.engine.downloadDir) patch.engine = { downloadDir: engineDir.input.value };
-    if (profile === 'live') patch.baiduClientId = baiduId.node.value.trim();
+    if (profile === 'live' && baiduId.node.value.trim() !== settings.baiduClientId) patch.baiduClientId = baiduId.node.value.trim();
     const rpcPatch: NonNullable<SettingsPatch['rpc']> = {};
     for (const draft of drafts) {
       const { target, endpoint, dir, username } = draft;
@@ -366,6 +380,35 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
       if (Object.keys(changed).length) rpcPatch[target] = changed;
     }
     if (Object.keys(rpcPatch).length) patch.rpc = rpcPatch;
+    return patch;
+  }
+
+  function secretUpdates() {
+    const secrets: SecretUpdate[] = drafts.filter(({ secret }) => secret.value)
+      .map(({ target, secret }) => ({ key: target, value: secret.value }));
+    if (debug.node.checked && debugKey.node.value) secrets.push({ key: 'debug', value: debugKey.node.value });
+    return secrets;
+  }
+
+  async function saveSettings() {
+    clearInvalid();
+    const target = external.node.value as ExternalDownloader;
+    const idmDraft = drafts.find(({ target }) => target === 'idm')!;
+    const idmSecret = target === 'idm' && idmDraft.secret.value ? idmDraft.secret.value : undefined;
+    if (idmSecret !== undefined && !validIdmClientId(idmSecret)) {
+      report('请输入有效的 IDM Client ID（仅限字母、数字、下划线和连字符）。', 'error');
+      focusInvalid(idmDraft.secret, 'idm');
+      return;
+    }
+    const patch = changes();
+    const rpcPatch = patch.rpc ?? {};
+    for (const draft of drafts) {
+      if (!rpcEndpoint(draft.endpoint.value)) {
+        report('请输入有效的本地 RPC 接口地址。', 'error');
+        focusInvalid(draft.endpoint, draft.target);
+        return;
+      }
+    }
     if (invalidDirectoryPatch(patch)) {
       report('请输入有效的绝对下载目录。', 'error');
       if (patch.engine && invalidDirectoryPatch({ engine: patch.engine })) {
@@ -386,8 +429,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     controls.disabled = true;
     save.disabled = true;
     report('正在保存…');
-    const debugKeyValue = debug.node.checked ? debugKey.node.value : '';
-    let saveError = '无法保存设置。';
+    const secrets = secretUpdates();
     try {
       if (profile === 'live' && (rpcExporter(target) || debug.node.checked || patch.rpc || drafts.some(({ secret }) => secret.value))) {
         const granted = await chrome.permissions.request({ origins: ['http://127.0.0.1/*'] });
@@ -397,7 +439,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
         }
       }
       const result = await send({
-        type: 'settings.update', patch, ...(idmSecret ? { secret: { key: 'idm', value: idmSecret } } : {}),
+        type: 'settings.update', patch, ...(secrets.length ? { secrets } : {}),
       });
       if (!result.ok) {
         report(result.error, 'error');
@@ -405,7 +447,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
         return;
       }
       if (result.settings) {
-        settings = result.settings;
+        syncSettings(result.settings, true);
       } else {
         settings = {
           ...settings,
@@ -422,45 +464,12 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
           ])) as Settings['rpc'],
         };
       }
-      if (idmSecret) idmDraft.secret.value = '';
-      for (const draft of drafts) {
-        if (!draft.secret.value) continue;
-        saveError = rpcNames[draft.target] + ' 密钥保存失败。';
-        const saved = await send({
-          type: 'settings.update', patch: {}, secret: { key: draft.target, value: draft.secret.value },
-        });
-        if (!saved.ok) {
-          report(saveError + saved.error, 'error');
-          syncDirty();
-          return;
-        }
-        draft.secret.value = '';
-      }
-      if (debugKeyValue) {
-        saveError = '调试会话密钥保存失败。';
-        const saved = await send({ type: 'settings.update', patch: {}, secret: { key: 'debug', value: debugKeyValue } });
-        if (!saved.ok) {
-          report(saveError + saved.error, 'error');
-          syncDirty();
-          return;
-        }
-        debugKey.node.value = '';
-      }
-      if (result.settings) {
-        for (const { target, endpoint, dir, username } of drafts) {
-          endpoint.value = settings.rpc[target].endpoint;
-          if (dir) dir.input.value = settings.rpc[target].directory;
-          username.value = settings.rpc[target].username;
-        }
-        engineDir.input.value = settings.engine.downloadDir;
-        updateRecent(settings.recentDirs);
-        debugOrigin.node.value = settings.debug.origin;
-        baiduId.node.value = settings.baiduClientId;
-      }
+      for (const draft of drafts) draft.secret.value = '';
+      if (debug.node.checked) debugKey.node.value = '';
       syncDirty();
       report('设置已保存。', 'success');
     } catch {
-      report(saveError, 'error');
+      report('无法保存设置。', 'error');
     } finally {
       controls.disabled = false;
       save.disabled = false;

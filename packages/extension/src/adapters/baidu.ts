@@ -1,5 +1,5 @@
 import {
-  AdapterError, cookieHeader, downloadUrl, failAll, failure, hasAsciiWhitespaceOrControl, id, isShare,
+  AdapterError, cookieHeader, downloadUrl, failAll, failure, hasAsciiWhitespaceOrControl, id, isShare, pathSegment,
   readJsonResponse, record, records, resolveEach, str, success, uint, urlWith,
 } from './common'
 import type { Adapter, AdapterContext, Resolution, Selection } from './common'
@@ -72,38 +72,52 @@ async function baiduDownload(file: Selection, value: unknown, token: string, ctx
   return success(file, url, [['user-agent', userAgent]], cookies)
 }
 
-async function listFolder(file: Selection, token: string, ctx: AdapterContext): Promise<Selection[]> {
+async function listFolder(file: Selection, token: string, ctx: AdapterContext, budget: { pages: number; entries: number }): Promise<Selection[]> {
   const root = str(file.meta?.path)
   if (!root?.startsWith('/')) throw new AdapterError('INVALID_SELECTION')
-  const visited = new Set<string>()
-  const pending = [root]
+  const visited = new Set([root])
+  const pending = [{ path: root, relativePath: pathSegment(file.name) }]
+  const seenFiles = new Set<string>()
   const output: Selection[] = []
-  for (const path of pending) {
-    if (visited.has(path)) continue
-    visited.add(path)
+  for (const { path, relativePath } of pending) {
     for (let start = 0; ; start += 1000) {
+      if (++budget.pages > 256) throw new AdapterError('QUOTA')
       const response = await json(ctx, urlWith(base + '/rest/2.0/xpan/file', {
         method: 'list', showempty: '1', dir: path, access_token: token, start: String(start), limit: '1000',
       }), { headers: requestHeaders })
       if ((String(response.errno) !== '0' && response.errmsg !== 'succ') ||
         !Array.isArray(response.list)) throw providerError(response)
+      const previous = pending.length + output.length
+      budget.entries += response.list.length
+      if (budget.entries > 10_000) throw new AdapterError('QUOTA')
       for (const item of records(response.list)) {
         const childPath = str(item.path)
         if (Number(item.isdir) === 1) {
-          if (childPath?.startsWith(path === '/' ? '/' : path + '/')) pending.push(childPath)
+          const prefix = path === '/' ? '/' : path + '/'
+          if (childPath?.startsWith(prefix) && !visited.has(childPath)) {
+            const segment = childPath.slice(prefix.length)
+            if (!segment || segment.includes('/')) throw new AdapterError('PROVIDER_ERROR')
+            visited.add(childPath)
+            pending.push({ path: childPath, relativePath: relativePath + '/' + pathSegment(segment) })
+          }
           continue
         }
         const fileId = id(item.fs_id)
         const name = str(item.server_filename ?? item.filename)
-        if (fileId && name) output.push({ id: fileId, name, size: uint(item.size) })
+        if (fileId && name && !seenFiles.has(fileId)) {
+          seenFiles.add(fileId)
+          output.push({ id: fileId, name, size: uint(item.size), relativePath })
+        }
       }
       if (response.list.length < 1000) break
+      if (pending.length + output.length === previous) throw new AdapterError('PROVIDER_ERROR')
     }
   }
   return output
 }
 
 async function home(files: Selection[], token: string, ctx: AdapterContext): Promise<Resolution[]> {
+  const budget = { pages: 0, entries: 0 }
   const queue: (Selection | Resolution)[] = []
   for (const file of files) {
     if (!file.folder) {
@@ -111,7 +125,7 @@ async function home(files: Selection[], token: string, ctx: AdapterContext): Pro
       continue
     }
     try {
-      const children = await listFolder(file, token, ctx)
+      const children = await listFolder(file, token, ctx, budget)
       queue.push(...(children.length ? children : [failure(file, 'NOT_FOUND')]))
     } catch (error) { queue.push(failure(file, error)) }
   }
@@ -185,7 +199,7 @@ export const baidu: Adapter = {
   async resolve(files, ctx) {
     if (!files.length) return []
     const token = str(ctx.storage?.baidu_access_token)
-    if (!token) return failAll(files, 'AUTH_REQUIRED')
+    if (!token) return isShare(ctx) ? failAll(files, 'AUTH_REQUIRED') : files.map(file => failure(file, 'AUTH_REQUIRED'))
     return isShare(ctx) ? share(files, token, ctx) : home(files, token, ctx)
   },
 }

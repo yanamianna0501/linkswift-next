@@ -24,6 +24,36 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('live provider selection projection', () => {
+  it('only falls back to a single Baidu file', () => {
+    const files = [{ fs_id: 1, filename: 'first' }, { fs_id: 2, filename: 'second' }];
+    vi.stubGlobal('yunData', { FILEINFO: files });
+    expect(project('baidu').files).toEqual([]);
+    files.pop();
+    expect(project('baidu').files).toMatchObject([{ id: '1' }]);
+  });
+
+  it('falls through empty Aliyun models and matches the underlying file ID', () => {
+    const rawList = [{ id: 'wrapper', rawFile: { file_id: 'file', name: 'real.txt' } }];
+    mount('node-list--fixture', { __reactProps$test: { listModel: { list: [], rawList, selectedIds: ['file'] } } });
+    expect(project('aliyun').files).toMatchObject([{ id: 'file', name: 'real.txt' }]);
+  });
+
+  it('reports selection overflow without returning a truncated batch', () => {
+    const selectedList = Array.from({ length: 257 }, (_, fs_id) => ({ fs_id, filename: 'file' }));
+    mount('file-list', { __vue__: { allFileList: [] } });
+    mount('list-view', { __vue__: { selectedList } });
+    expect(project('baidu')).toMatchObject({ selectionOverflow: true, files: [] });
+    selectedList.pop();
+    expect(project('baidu').files).toHaveLength(256);
+  });
+
+  it.each(['uc', 'quark'] as const)('finds fresh %s share tokens by file ID after deselection', (provider) => {
+    const list = [{ fid: 'id', file_name: 'f', share_fid_token: 'fresh' }];
+    mount('file-list', { __reactProps$test: { list, selectedRowKeys: [], stoken: 'new' } });
+    const page = projectPage({ href: location.href, provider, classroom: false, selection: true, fileIds: ['id'] });
+    expect(page?.files).toMatchObject([{ id: 'id', meta: { stoken: 'new', share_fid_token: 'fresh' } }]);
+  });
+
   it('preserves Baidu legacy filenames and share controls', () => {
     history.replaceState({}, '', '/s/link');
     vi.stubGlobal('yunData', { primaryid: '11', baiduid: 'cookie-id', uk: '22', secret: 'unused' });
