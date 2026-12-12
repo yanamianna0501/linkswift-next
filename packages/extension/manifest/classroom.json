@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "LinkSwift Next（课堂版）",
   "description": "解析网盘选中文件并协同本地引擎管理下载。",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "minimum_chrome_version": "128",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAi5HOBB7A9QycZzK4eP15+hB2hOJNBenRJRkQ+HXSPmnDbcHgj3lEe27tvDgjavJhq1thw/59w4X70zX0j9d9vRJYHB9vW/QSQ+UvsCICPW+E/4KXEOxJDvZNCevzHS1Hcfi/usEU9wtARMWaNxRsdPMRHi6yDqst1Wv05k+iwfEpbkEJ08AV2HCoq4dytQycD0QwQLvNLv4JFb0lMfcrSDuYdIpR9Hiwq2eQRbZOmWN5MSYKKaGjl5bYZcr268EatAx1zTvQKiyeBSu7XUgvKc8+xxW/CEhPd2874muEk7ugn5IZuKVudwTH5GHaYFT0f7XkYXtUF6oKSeHhIkVOJwIDAQAB",
   "permissions": [

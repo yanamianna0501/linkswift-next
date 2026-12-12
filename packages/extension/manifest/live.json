@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "LinkSwift Next",
   "description": "解析网盘选中文件并协同本地引擎管理下载。",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "minimum_chrome_version": "128",
   "permissions": [
     "nativeMessaging",
