@@ -73,7 +73,7 @@ export async function oauth(request, response, url, context) {
     const entry = context.consents.get(nonce);
     const decision = form.get('decision');
     if (!entry || entry.expiresAt <= Date.now() || entry.state !== form.get('state') ||
-        !['allow', 'deny'].includes(decision)) {
+        (decision !== 'allow' && decision !== 'deny')) {
       return json(response, 400, { error: 'invalid_state' });
     }
     context.consents.delete(nonce);
@@ -108,19 +108,19 @@ export async function oauth(request, response, url, context) {
     return json(response, 200, tokenResponse, { 'set-cookie': sessionCookie });
   }
   if (url.pathname === '/oauth/callback' && request.method === 'GET') {
-    const denied = url.searchParams.get('error') === 'access_denied';
-    if (denied) {
-      return html(response, 'LinkSwift authorization', `<main class="oauth-card">
+    // Implicit grants return the result in the fragment, which never reaches the server.
+    return html(response, 'LinkSwift authorization', `
+<template id="denied"><main class="oauth-card">
 <div class="oauth-brand"><span class="oauth-badge" data-tone="error">${denySvg}</span><span>LinkSwift · Local OAuth</span></div>
 <h1>Authorization denied</h1>
 <p>Access was not granted. You can close this page or return to the drive tab to try again.</p>
-</main>`);
-    }
-    return html(response, 'LinkSwift authorization', `<main class="oauth-card">
+</main></template>
+<template id="completed"><main class="oauth-card">
 <div class="oauth-brand"><span class="oauth-badge" data-tone="success">${checkSvg}</span><span>LinkSwift · Local OAuth</span></div>
 <h1>Authorization completed</h1>
 <p>You can close this page and return to LinkSwift to resolve your files.</p>
-</main>`);
+</main></template>
+<script type="module" src="/assets/oauth-callback.mjs"></script>`);
   }
   return send(response, 404);
 }

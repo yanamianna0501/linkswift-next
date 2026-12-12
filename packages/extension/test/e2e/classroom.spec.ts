@@ -65,7 +65,7 @@ test('resolves Quark using the HttpOnly cookie visible only to the extension', a
   await page.getByRole('checkbox', { name: /课堂资料-示例\.bin/ }).check();
   await clickToolbar(worker, page, 'button.primary');
   await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text)
-    .toMatch(/^(已自动复制下载链接|已加入下载队列)：课堂资料-示例\.bin/);
+    .toContain('已自动复制下载链接：课堂资料-示例.bin');
   expect(await toolbar(worker, page, 'dialog[open]')).toBeNull();
   expect(drive.records.replay).toEqual(expect.arrayContaining([expect.objectContaining({
     provider: 'quark', path: '/1/clouddrive/file/download',
@@ -73,36 +73,117 @@ test('resolves Quark using the HttpOnly cookie visible only to the extension', a
   })]));
 });
 
-test('requires explicit Baidu consent before resolving links', async ({ drive, extension }) => {
+test('initializes the mobile drive HttpOnly session on SPA navigation and history traversal', async ({ drive, extension }) => {
   const { context, worker } = extension;
   const page = await context.newPage();
-  await page.goto(`${drive.origin}/ui/baidu/home`);
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: drive.origin });
-  await page.locator('[data-file-id=unicode]').getByRole('checkbox').check();
+  await page.goto(`${drive.origin}/ui/aliyun/home`);
+  const picker = page.getByLabel('模拟网盘');
+  await page.evaluate(() => Reflect.set(window, '__linkswiftSpa', true));
+  await picker.selectOption('mcloud');
+  await expect(page.getByRole('heading', { name: '中国移动云盘 · 我的文件' })).toBeVisible();
+  const session = () => worker.evaluate((url) => chrome.cookies.get({ url, name: 'authorization' }), page.url());
+  expect(await session()).toMatchObject({ httpOnly: true, value: 'fixture-mcloud' });
+  expect(await page.evaluate(() => document.cookie)).not.toContain('authorization');
+  await page.locator('[data-file-id=one]').getByRole('checkbox').check();
   await clickToolbar(worker, page, 'button.primary');
-  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toContain('需要登录或重新授权');
-  expect(await toolbar(worker, page, 'dialog[open]')).toBeNull();
-  expect(await toolbar(worker, page, '.feedback .actions button')).toMatchObject({ text: '前往授权' });
-
-  const [consent] = await Promise.all([
-    context.waitForEvent('page'),
-    clickToolbar(worker, page, '.feedback .actions button'),
-  ]);
-  await expect(consent.getByRole('heading', { name: 'Authorize LinkSwift' })).toBeVisible();
-  expect(drive.records.replay).toHaveLength(0);
-  await consent.getByRole('button', { name: 'Allow', exact: true }).click();
-  await expect(consent.getByRole('heading', { name: 'Authorization completed' })).toBeVisible();
-  await expect.poll(() => worker.evaluate(async (key) => Boolean((await chrome.storage.session.get(key))[key]),
-    `linkswift.oauth.token.baidu.${drive.origin}`)).toBe(true);
-  await consent.close();
-
-  await page.bringToFront();
-  await clickToolbar(worker, page, 'button.primary');
-  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text)
-    .toMatch(/^(已自动复制下载链接|已加入下载队列)：课堂资料-示例\.bin/);
-  expect(await toolbar(worker, page, 'dialog[open]')).toBeNull();
-  expect(drive.records.replay).toEqual(expect.arrayContaining([expect.objectContaining({ provider: 'baidu' })]));
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toContain('已自动复制下载链接');
+  expect(drive.records.replay).toContainEqual(expect.objectContaining({
+    provider: 'mcloud', headers: expect.objectContaining({ authorization: 'fixture-mcloud' }),
+  }));
+  await picker.selectOption('quark');
+  await expect(page.getByRole('heading', { name: '夸克网盘 · 我的文件' })).toBeVisible();
+  await context.clearCookies();
+  expect(await session()).toBeNull();
+  await page.goBack();
+  await expect(page.getByRole('heading', { name: '中国移动云盘 · 我的文件' })).toBeVisible();
+  expect(await session()).toMatchObject({ httpOnly: true, value: 'fixture-mcloud' });
+  expect(await page.evaluate(() => Reflect.get(window, '__linkswiftSpa'))).toBe(true);
 });
+
+for (const scenario of ['denied', 'state mismatch', 'expired request', 'expired token'] as const) {
+  test(`requires fresh Baidu consent after ${scenario}`, async ({ drive, extension }) => {
+    const { context, worker } = extension;
+    const page = await context.newPage();
+    const tokenKey = `linkswift.oauth.token.baidu.${drive.origin}`;
+    const token = () => worker.evaluate(async (key) => {
+      const data = await chrome.storage.session.get<Record<string, { token: string; expires: number }>>(key);
+      return data[key];
+    }, tokenKey);
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: drive.origin });
+    await page.goto(`${drive.origin}/ui/baidu/home`);
+    await page.locator('[data-file-id=unicode]').getByRole('checkbox').check();
+
+    async function begin() {
+      await page.bringToFront();
+      await clickToolbar(worker, page, 'button.primary');
+      await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toContain('需要登录或重新授权');
+      expect(await toolbar(worker, page, 'dialog[open]')).toBeNull();
+      expect(await toolbar(worker, page, '.feedback .actions button')).toMatchObject({ text: '前往授权' });
+      const [consent] = await Promise.all([
+        context.waitForEvent('page'),
+        clickToolbar(worker, page, '.feedback .actions button'),
+      ]);
+      await expect(consent.getByRole('heading', { name: 'Authorize LinkSwift' })).toBeVisible();
+      expect(drive.records.replay).toHaveLength(0);
+      return consent;
+    }
+
+    const first = await begin();
+    const state = new URL(first.url()).searchParams.get('state');
+    expect(state).toBeTruthy();
+    const pending = await worker.evaluate(async (url) => {
+      const [tab] = await chrome.tabs.query({ url });
+      return `linkswift.oauth.pending.${tab.id}`;
+    }, first.url());
+    await expect.poll(() => worker.evaluate((key) => chrome.storage.session.get(key), pending))
+      .toMatchObject({ [pending]: { state } });
+    if (scenario === 'state mismatch' || scenario === 'expired request') {
+      // Keep the provider's nonce and callback intact. Exercise validation in the worker.
+      await worker.evaluate(async ({ key, scenario }) => {
+        const record = (await chrome.storage.session.get(key))[key] as object;
+        const patch = scenario === 'state mismatch' ? { state: crypto.randomUUID() } : { expires: Date.now() - 1 };
+        await chrome.storage.session.set({ [key]: { ...record, ...patch } });
+      }, { key: pending, scenario });
+    }
+    const deny = scenario === 'denied';
+    await first.getByRole('button', { name: deny ? 'Deny' : 'Allow', exact: true }).click();
+    await expect(first).toHaveURL(/\/oauth\/callback#/);
+    await expect(first.getByRole('heading')).toBeVisible();
+    if (deny) {
+      await expect(first.getByRole('heading', { name: 'Authorization denied' })).toBeVisible();
+      await expect(first.getByRole('heading', { name: 'Authorization completed' })).toHaveCount(0);
+      expect(new URLSearchParams(new URL(first.url()).hash.slice(1)).get('error')).toBe('access_denied');
+      expect(await context.cookies(drive.origin)).toEqual([]);
+    }
+    if (scenario === 'expired token') {
+      await expect.poll(token).toMatchObject({ token: 'mock_access_token' });
+      await worker.evaluate(async (key) => {
+        const saved = (await chrome.storage.session.get(key))[key] as object;
+        await chrome.storage.session.set({ [key]: { ...saved, expires: Date.now() - 1 } });
+      }, tokenKey);
+    } else {
+      if (scenario !== 'expired request') {
+        await expect.poll(() => worker.evaluate((key) => chrome.storage.session.get(key), pending)).toEqual({});
+      }
+      expect(await token()).toBeUndefined();
+    }
+    await first.close();
+
+    const retry = await begin();
+    expect(new URL(retry.url()).searchParams.get('state')).not.toBe(state);
+    await retry.getByRole('button', { name: 'Allow', exact: true }).click();
+    await expect(retry.getByRole('heading', { name: 'Authorization completed' })).toBeVisible();
+    await expect.poll(token).toMatchObject({ token: 'mock_access_token', expires: expect.any(Number) });
+    await expect.poll(async () => (await token())?.expires).toBeGreaterThan(Date.now());
+    await retry.close();
+    await page.bringToFront();
+    await clickToolbar(worker, page, 'button.primary');
+    await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text)
+      .toContain('已自动复制下载链接：课堂资料-示例.bin');
+    expect(drive.records.replay).toContainEqual(expect.objectContaining({ provider: 'baidu' }));
+  });
+}
 
 test('limits classroom host permissions and outgoing worker requests to 127.0.0.1', async ({ drive, extension }) => {
   const outside = new URL(drive.origin);

@@ -1,17 +1,15 @@
 import { expect, test as base } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, copyFile, mkdir, mkdtemp, open, rename, rm, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { access, copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import type { BrowserContext, Page, Worker } from 'playwright';
 import { startMockDrive } from '../../../../mock-drive/src/server.mjs';
 
-const extensionDir = fileURLToPath(new URL('../../dist-classroom', import.meta.url));
 const engineBin = fileURLToPath(new URL('../../../../engine/bin/linkswift-host', import.meta.url));
-export const hostName = 'org.linkswift.engine';
 export const outsideHost = 'outside.linkswift.test';
 
 type Extension = {
@@ -19,7 +17,9 @@ type Extension = {
   worker: Worker;
   id: string;
   openUI: (path: 'sidepanel.html' | 'popup.html' | 'sidepanel.html?tab=settings' | 'popup.html#settings') => Promise<Page>;
-  profile: string;
+  restart: () => Promise<void>;
+  root: string;
+  hostName: string;
 };
 
 type NativeHost = { downloadDir: string; manifest: string };
@@ -28,209 +28,207 @@ function shellArgument(value: string) {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
-function hostDirectories(profile: string, channel: string | undefined) {
-  const directories = [join(profile, 'NativeMessagingHosts')];
-  if (process.platform === 'darwin') {
-    // The Playwright config uses an executable path with no channel for ego lite.
-    const browsers = channel === undefined
-      ? ['Google/Chrome', 'Citro Labs/ego lite', 'Chromium']
-      : ['Chromium', 'Google/Chrome'];
-    for (const browser of browsers) {
-      directories.push(join(homedir(), 'Library', 'Application Support', browser, 'NativeMessagingHosts'));
-    }
-  }
-  return directories;
-}
+async function registerHost({ root, hostName, id, worker }: Extension) {
+  const downloadDir = join(root, 'downloads');
+  const binary = join(root, 'linkswift-host-bin');
+  await copyFile(engineBin, binary);
+  const wrapper = join(root, 'linkswift-host');
+  const args = [binary, '--state-dir', join(root, 'state'), '--download-dir', downloadDir];
+  await writeFile(wrapper, '#!/bin/sh\nexec ' + args.map(shellArgument).join(' ') + ' "$@"\n', { mode: 0o700 });
+  const contents = JSON.stringify({
+    name: hostName, description: 'LinkSwift E2E download engine', path: wrapper, type: 'stdio',
+    allowed_origins: [`chrome-extension://${id}/`],
+  });
 
-async function registerHost(
-  { profile, id, worker }: Extension,
-  channel: string | undefined,
-  use: (host: NativeHost) => Promise<void>,
-) {
-  const root = dirname(profile);
-  async function prepareHost(name: string, directory: string) {
-    await mkdir(directory);
-    const downloadDir = join(directory, 'downloads');
-    // Copy the binary into the temp directory so macOS TCC on ~/Documents never blocks headless browsers.
-    const stagedBin = join(directory, 'linkswift-host-bin');
-    await copyFile(engineBin, stagedBin);
-    const wrapper = join(directory, 'linkswift-host');
-    const args = [stagedBin, '--state-dir', join(directory, 'state'), '--download-dir', downloadDir];
-    await writeFile(wrapper, '#!/bin/sh\nexec ' + args.map(shellArgument).join(' ') + ' "$@"\n', { mode: 0o700 });
-    const contents = JSON.stringify({
-      name,
-      description: 'LinkSwift E2E download engine',
-      path: wrapper,
-      type: 'stdio',
-      allowed_origins: [`chrome-extension://${id}/`],
-    });
-    return { downloadDir, contents };
-  }
-
-  const probeName = 'org.linkswift.e2e_' + randomUUID().replaceAll('-', '');
-  const probe = await prepareHost(probeName, join(root, 'probe'));
-  const failures: Error[] = [];
-  let hosts: string | undefined;
-  for (const directory of hostDirectories(profile, channel)) {
-    const probeManifest = join(directory, probeName + '.json');
-    let file;
+  // Some builds resolve DIR_USER_NATIVE_MESSAGING relative to the default
+  // user data directory even with --user-data-dir. Probe only inside our HOME.
+  const defaults = process.platform === 'darwin'
+    ? ['Chromium', 'Google/Chrome for Testing', 'Google/Chrome', 'Citro Labs/ego lite']
+      .map((name) => join(root, 'Library', 'Application Support', name))
+    : ['chromium', 'google-chrome-for-testing', 'google-chrome'].map((name) => join(root, '.config', name));
+  const failures: unknown[] = [];
+  for (const directory of [join(root, 'profile'), ...defaults]) {
+    const hosts = join(directory, 'NativeMessagingHosts');
+    await mkdir(hosts, { recursive: true });
+    const manifest = join(hosts, hostName + '.json');
+    await writeFile(manifest, contents, { flag: 'wx', mode: 0o600 });
     try {
-      await mkdir(directory, { recursive: true });
-      file = await open(probeManifest, 'wx', 0o600);
-    } catch (cause) {
-      failures.push(new Error(`Could not create Native Messaging probe in ${directory}.`, { cause }));
-      continue;
-    }
-    try {
-      try {
-        await file.writeFile(probe.contents);
-      } finally {
-        await file.close();
-      }
       const reply = await worker.evaluate((name) => chrome.runtime.sendNativeMessage(name, {
         v: 1, id: crypto.randomUUID(), op: 'get', jobId: crypto.randomUUID(),
-      }), probeName);
+      }), hostName);
       expect(reply).toMatchObject({ v: 1, ok: false, error: 'NOT_FOUND' });
-      hosts = directory;
-      break;
+      return { downloadDir, manifest };
     } catch (cause) {
-      failures.push(new Error(`Native Messaging probe failed in ${directory}.`, { cause }));
-    } finally {
-      await rm(probeManifest, { force: true });
+      failures.push(new Error(`Native Messaging probe failed in ${hosts}`, { cause }));
+      await rm(manifest);
     }
   }
-  if (hosts === undefined) {
-    throw new AggregateError(failures, 'Native Messaging probe failed in every candidate directory.');
-  }
-
-  const engine = await prepareHost(hostName, join(root, 'engine'));
-  const manifest = join(hosts, hostName + '.json');
-  // Keep renames on the same filesystem and reserve the manifest across E2E runs.
-  const staging = join(hosts, '.' + hostName + '.e2e');
-  const backup = join(staging, 'original.json');
-  const pending = join(staging, 'test.json');
-  await mkdir(staging, { mode: 0o700 });
-  let backedUp = false;
-  let installed = false;
-  try {
-    await writeFile(pending, engine.contents, { flag: 'wx', mode: 0o600 });
-    try {
-      await rename(manifest, backup);
-      backedUp = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-    await rename(pending, manifest);
-    installed = true;
-    await use({ downloadDir: engine.downloadDir, manifest });
-  } finally {
-    // Leave the backup available if restoring it fails.
-    if (backedUp) await rename(backup, manifest);
-    else if (installed) await rm(manifest, { force: true });
-    await rm(staging, { recursive: true, force: true });
-  }
+  throw new AggregateError(failures, 'This browser could not resolve the isolated Native Messaging manifest.');
 }
 
 export const test = base.extend<{
   drive: Awaited<ReturnType<typeof startMockDrive>>;
+  build: 'classroom' | 'live';
   extension: Extension;
   nativeHost: NativeHost;
 }>({
+  build: ['classroom', { option: true }],
   // eslint-disable-next-line no-empty-pattern -- Playwright requires a destructured fixture parameter.
   drive: async ({}, use) => {
-    const drive = await startMockDrive({ slowDelayMs: 50 });
+    const drive = await startMockDrive({ slowDelayMs: 0 });
     try {
       await use(drive);
     } finally {
       await drive.close();
     }
   },
-  extension: async ({ channel, headless, launchOptions }, use) => {
-    if (process.platform === 'win32') {
-      throw new Error('This suite requires macOS or Linux for Native Messaging registration.');
-    }
-    await access(join(extensionDir, 'manifest.json')).catch(() => {
-      throw new Error('Build the classroom extension with npm run build:classroom before running E2E tests.');
+  extension: async ({ build, channel, headless, launchOptions }, use) => {
+    const source = fileURLToPath(new URL(`../../dist-${build}`, import.meta.url));
+    await access(join(source, 'manifest.json')).catch(() => {
+      throw new Error(`Build the extension with npm run build:${build} before running E2E tests.`);
     });
     const root = await mkdtemp(join(tmpdir(), 'linkswift-e2e-'));
     const profile = join(root, 'profile');
+    const extensionDir = join(root, 'extension');
+    const config = join(root, '.config');
+    const hostName = 'org.linkswift.e2e_' + randomUUID().replaceAll('-', '');
     let context: BrowserContext | undefined;
     try {
-      context = await chromium.launchPersistentContext(profile, {
-        ...launchOptions,
-        channel,
-        headless,
-        args: [
-          ...(launchOptions.args ?? []),
-          `--disable-extensions-except=${extensionDir}`,
-          `--load-extension=${extensionDir}`,
-          '--no-first-run',
-          '--no-default-browser-check',
-          '--no-proxy-server',
-          `--host-resolver-rules=MAP ${outsideHost} 127.0.0.1`,
-        ],
-        timeout: 15_000,
-      });
-      const browserContext = context;
-      const isExtensionWorker = (worker: Worker) => /^chrome-extension:\/\/[a-p]{32}\/worker\.js$/.test(worker.url());
-      const worker = context.serviceWorkers().find(isExtensionWorker) ??
-        await context.waitForEvent('serviceworker', { predicate: isExtensionWorker, timeout: 10_000 });
-      const id = new URL(worker.url()).host;
-      await use({
-        context, worker, id, profile,
+      // A fresh host name also isolates Windows registry and system-wide hosts.
+      // Browser-only tests never register this name, including across worker restarts.
+      await cp(source, extensionDir, { recursive: true, dereference: true });
+      const script = join(extensionDir, 'worker.js');
+      const bundle = await readFile(script, 'utf8');
+      const staged = bundle.replace(/(["'`])org\.linkswift\.engine\1/g, JSON.stringify(hostName));
+      if (staged === bundle) throw new Error('Could not isolate the native host name in worker.js');
+      await writeFile(script, staged);
+
+      const launch = async (previousId?: string) => {
+        context = await chromium.launchPersistentContext(profile, {
+          ...launchOptions,
+          channel,
+          headless,
+          reducedMotion: 'reduce',
+          downloadsPath: join(root, 'browser-downloads'),
+          env: {
+            ...process.env, HOME: root, CFFIXED_USER_HOME: root,
+            XDG_CONFIG_HOME: config, CHROME_CONFIG_HOME: config, XDG_CACHE_HOME: join(root, '.cache'),
+          },
+          args: [
+            ...(launchOptions.args ?? []),
+            `--disable-extensions-except=${extensionDir}`,
+            `--load-extension=${extensionDir}`,
+            '--no-first-run',
+            '--no-default-browser-check',
+            '--no-proxy-server',
+            `--host-resolver-rules=MAP ${outsideHost} 127.0.0.1`,
+          ],
+          timeout: 15_000,
+        });
+        const browser = context;
+        // A previously installed MV3 worker can remain dormant until a UI message.
+        if (previousId) {
+          const wake = await browser.newPage();
+          await wake.goto(`chrome-extension://${previousId}/popup.html`);
+          await wake.getByRole('tab', { name: '设置' }).waitFor();
+          await wake.close();
+        }
+        const isWorker = (worker: Worker) => /^chrome-extension:\/\/[a-p]{32}\/worker\.js$/.test(worker.url());
+        const worker = browser.serviceWorkers().find(isWorker) ??
+          await browser.waitForEvent('serviceworker', { predicate: isWorker, timeout: 10_000 });
+        const id = new URL(worker.url()).host;
+        if (previousId) expect(id).toBe(previousId);
+        return { context: browser, worker, id };
+      };
+      const extension: Extension = {
+        ...await launch(), root, hostName,
+        async restart() {
+          await extension.context.close();
+          Object.assign(extension, await launch(extension.id));
+        },
         async openUI(path) {
-          const page = await browserContext.newPage();
-          await page.goto(`chrome-extension://${id}/${path}`);
+          const page = await extension.context.newPage();
+          await page.goto(`chrome-extension://${extension.id}/${path}`);
           return page;
         },
-      });
+      };
+      await use(extension);
     } finally {
       try {
         await context?.close();
       } finally {
-        await rm(root, { recursive: true, force: true });
+        await rm(root, { recursive: true, force: true, maxRetries: 3 });
       }
     }
   },
-  nativeHost: async ({ extension, channel }, use) => {
+  nativeHost: async ({ extension }, use) => {
+    test.skip(!['darwin', 'linux'].includes(process.platform), 'Native host isolation requires a POSIX manifest directory.');
     await access(engineBin, constants.X_OK).catch(() => {
       throw new Error('Build the native host with npm run build:engine before running E2E tests.');
     });
-    await registerHost(extension, channel, use);
+    await use(await registerHost(extension));
   },
 });
 
 // The production toolbar deliberately uses a closed Shadow DOM. Inspect it from
 // the extension's isolated world, through the Chrome API available there.
-export async function toolbar(worker: Worker, page: Page, selector: string, click = false) {
-  return worker.evaluate(async ({ url, selector, click }) => {
+export async function toolbar(worker: Worker, page: Page, selector: string, forClick = false) {
+  return worker.evaluate(async ({ url, selector, forClick }) => {
     const [tab] = await chrome.tabs.query({ url });
     if (tab?.id === undefined) return null;
     const [result] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: ({ selector, click }) => {
+      func: ({ selector, forClick }) => {
         const host = document.querySelector<HTMLElement>('linkswift-toolbar');
-        const control = host && chrome.dom.openOrClosedShadowRoot(host)?.querySelector<HTMLElement>(selector);
-        if (!control || (click && (control.hidden || Boolean(control.closest('[hidden]')) || control.matches(':disabled')))) return null;
-        if (click) control.click();
+        const shadow = host && chrome.dom.openOrClosedShadowRoot(host);
+        const control = shadow?.querySelector<HTMLElement>(selector);
+        if (!shadow || !control) return null;
+        let point;
+        if (forClick) {
+          if (control.matches(':disabled') || !control.checkVisibility()) return null;
+          control.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          const rect = control.getBoundingClientRect();
+          const x = rect.left + rect.width / 2;
+          const y = rect.top + rect.height / 2;
+          if (!control.contains(shadow.elementFromPoint(x, y))) return null;
+          point = { x, y };
+        }
         const style = getComputedStyle(control);
         return {
-          text: control.textContent,
+          point, text: control.textContent,
+          value: control instanceof HTMLTextAreaElement ? control.value : undefined,
           background: style.backgroundColor,
           color: style.color,
           border: style.borderTopColor,
           images: control.querySelectorAll('img').length,
         };
       },
-      args: [{ selector, click }],
+      args: [{ selector, forClick }],
     });
     return result?.result ?? null;
-  }, { url: page.url(), selector, click });
+  }, { url: page.url(), selector, forClick });
 }
 
 export async function clickToolbar(worker: Worker, page: Page, selector: string) {
-  await expect.poll(() => toolbar(worker, page, selector, true), { message: `Click toolbar control ${selector}` })
-    .not.toBeNull();
+  let point: { x: number; y: number } | undefined;
+  await expect.poll(async () => {
+    point = (await toolbar(worker, page, selector, true))?.point;
+    return point;
+  }, { message: `Hit test toolbar control ${selector}` }).toBeDefined();
+  const activation = await page.evaluateHandle(() => {
+    const result = { trusted: false, active: false };
+    document.addEventListener('click', (event) => {
+      result.trusted = event.isTrusted && event.target === document.querySelector('linkswift-toolbar');
+      result.active = navigator.userActivation.isActive;
+    }, { capture: true, once: true });
+    return result;
+  });
+  try {
+    await page.mouse.click(point!.x, point!.y);
+    expect(await activation.jsonValue()).toEqual({ trusted: true, active: true });
+  } finally {
+    await activation.dispose();
+  }
 }
 
 export { expect };

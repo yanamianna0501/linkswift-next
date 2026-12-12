@@ -1,40 +1,30 @@
 import { defineConfig } from '@playwright/test';
-import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-const macOS = process.platform === 'darwin';
-const egoPath = '/Applications/ego lite.app/Contents/MacOS/ego lite';
-const browser = process.env.LINKSWIFT_E2E_BROWSER ??
-  (macOS ? (existsSync(egoPath) ? 'ego' : undefined) : 'chromium');
-if (browser === undefined || (macOS && browser === 'chromium')) {
-  throw new Error('macOS E2E tests require ego lite at /Applications/ego lite.app or LINKSWIFT_E2E_BROWSER=chrome. Playwright Chromium uses Google Chrome for Testing on macOS.');
+const browser = process.env.LINKSWIFT_E2E_BROWSER ?? 'chromium';
+if (browser !== 'chromium' && browser !== 'ego') {
+  throw new Error('Use LINKSWIFT_E2E_BROWSER=chromium (Playwright bundled browser) or ego. Branded Chrome restricts extension sideloading.');
 }
-if (browser !== 'chromium' && browser !== 'chrome' && browser !== 'ego') {
-  throw new Error('LINKSWIFT_E2E_BROWSER must be chromium, chrome, or ego.');
-}
-if (browser === 'ego' && !macOS) {
+if (browser === 'ego' && process.platform !== 'darwin') {
   throw new Error('LINKSWIFT_E2E_BROWSER=ego requires macOS.');
 }
-const headless = process.env.LINKSWIFT_E2E_HEADED !== '1';
 
 export default defineConfig({
   testDir: './test/e2e',
   outputDir: fileURLToPath(new URL('../../.cache/playwright-results/', import.meta.url)),
-  // macOS browsers can use per-user Native Messaging manifests shared by all profiles.
-  fullyParallel: !macOS,
-  workers: macOS ? 1 : 2,
+  // The OS clipboard can be shared even across independent persistent contexts.
+  workers: 1,
   timeout: 45_000,
   expect: { timeout: 8_000 },
   projects: [{
     name: 'chromium-extension',
     use: {
       browserName: 'chromium',
-      headless,
-      // The full Chromium binary supports MV3 extensions in new headless mode.
-      channel: browser === 'ego' ? undefined : browser,
+      headless: process.env.LINKSWIFT_E2E_HEADED !== '1',
+      // Use the full bundled browser (including new headless), never branded stable Chrome.
+      channel: browser === 'ego' ? undefined : 'chromium',
       launchOptions: {
-        executablePath: browser === 'ego' ? egoPath : undefined,
-        args: headless ? ['--headless=new'] : [],
+        executablePath: browser === 'ego' ? '/Applications/ego lite.app/Contents/MacOS/ego lite' : undefined,
         ignoreDefaultArgs: ['--disable-extensions'],
       },
     },

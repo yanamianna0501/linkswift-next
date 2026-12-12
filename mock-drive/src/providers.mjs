@@ -189,7 +189,7 @@ async function aliyunReplay(request, response, url, context, path, body) {
       entries.delete(fileId);
       return json(response, 200, { drive_id: drive, file_id: fileId });
     case '/v2/file/get_share_link_download_url':
-      if ((url.searchParams.get('case') ?? page.searchParams.get('case')) === aliyunShareBlocked) {
+      if ((url.searchParams.get('case') ?? page?.searchParams.get('case')) === aliyunShareBlocked) {
         return json(response, 403, { code: 'ShareLinkDownloadNotAllowed' });
       }
       break;

@@ -39,9 +39,14 @@ const seeds = {
 };
 
 const themeStorageKey = 'linkswift.mockdrive.theme';
-const root = document.querySelector('main');
-const nav = document.querySelector('nav');
-const darkMode = document.querySelector('#fixture-theme');
+function requiredElement(selector) {
+  const element = document.querySelector(selector);
+  if (!(element instanceof HTMLElement)) throw new Error(`Missing fixture element ${selector}`);
+  return element;
+}
+const root = requiredElement('main');
+const nav = requiredElement('nav');
+const darkMode = requiredElement('#fixture-theme');
 let revision = 0;
 
 function node(tag, text, classes) {
@@ -249,10 +254,12 @@ function createList(files, provider, share, shareId, projectionOnly, onSelection
     container.append(row);
   }
 
+  /** @type {Window & { factStat?: object }} */
+  const fixtureWindow = window;
   if (provider === 'uc' && share) {
-    window.factStat = { ut: { baseParams: { pwd_id: shareData.pwd_id } }, wa: { customStatParams: {} } };
+    fixtureWindow.factStat = { ut: { baseParams: { pwd_id: shareData.pwd_id } }, wa: { customStatParams: {} } };
   } else {
-    delete window.factStat;
+    delete fixtureWindow.factStat;
   }
   publishSelection();
   return container;
@@ -294,7 +301,8 @@ async function mount() {
   const pause = Number(root.dataset.delay);
   await new Promise((resolve) => setTimeout(resolve, pause));
   try {
-    const response = await fetch('/api/' + provider + '/files?view=' + view);
+    // SPA transitions skip the document response that normally sets HttpOnly cookies.
+    const response = await fetch('/api/' + provider + '/files?view=' + view + '&session=1');
     if (!response.ok) throw new Error('Fixture unavailable');
     const { files } = await response.json();
     if (mountId !== revision) return;
@@ -342,8 +350,9 @@ try {
 }
 
 nav.addEventListener('click', (event) => {
+  if (!(event.target instanceof Element)) return;
   const link = event.target.closest('a[data-fixture-route]');
-  if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  if (!(link instanceof HTMLAnchorElement) || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
   history.pushState(null, '', link.href);
   void mount();

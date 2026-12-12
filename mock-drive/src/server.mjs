@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -49,6 +50,14 @@ function cors(request, response, context) {
   }
 }
 
+function initializeSession(response, provider) {
+  if (['mockdrive', 'quark', 'uc'].includes(provider)) {
+    response.setHeader('set-cookie', sessionCookie);
+  } else if (provider === 'mcloud') {
+    response.setHeader('set-cookie', 'authorization=fixture-mcloud; HttpOnly; SameSite=Strict; Path=/');
+  }
+}
+
 async function route(request, response, context, cross) {
   const origin = cross ? context.crossOrigin : context.origin;
   const url = new URL(request.url, origin);
@@ -65,6 +74,9 @@ async function route(request, response, context, cross) {
   if (request.method === 'GET' && path === '/assets/drive.mjs') {
     return send(response, 200, context.assets.script, 'text/javascript; charset=utf-8');
   }
+  if (request.method === 'GET' && path === '/assets/oauth-callback.mjs') {
+    return send(response, 200, context.assets.callback, 'text/javascript; charset=utf-8');
+  }
   if (request.method === 'GET' && path === '/assets/drive.css') {
     return send(response, 200, context.assets.style, 'text/css; charset=utf-8');
   }
@@ -72,21 +84,21 @@ async function route(request, response, context, cross) {
   const nativeAliyun = /^\/drive(?:\/|$)|^\/s\/[^/]+(?:\/|$)/.test(path);
   const uiProvider = nativeAliyun ? 'aliyun' : /^\/ui\/([^/]+)\/(?:home|share)\/?$/.exec(path)?.[1];
   if (uiProvider && providers.includes(uiProvider) && request.method === 'GET') {
-    const headers = { ...htmlHeaders };
-    if (['mockdrive', 'quark', 'uc'].includes(uiProvider)) {
-      headers['set-cookie'] = sessionCookie;
-    } else if (uiProvider === 'mcloud') {
-      headers['set-cookie'] = 'authorization=fixture-mcloud; HttpOnly; SameSite=Strict; Path=/';
-    }
-    return send(response, 200, uiDocument(context.mountDelayMs), htmlType, headers);
+    initializeSession(response, uiProvider);
+    return send(response, 200, uiDocument(context.mountDelayMs), htmlType, htmlHeaders);
   }
   if (path.startsWith('/oauth/')) return oauth(request, response, url, context);
 
   const [, apiProvider, action] = /^\/api\/([^/]+)\/(files|resolve)$/.exec(path) ?? [];
-  if (apiProvider && providers.includes(apiProvider)) return handleProviderApi(request, response, url, context, apiProvider, action);
+  if (apiProvider && providers.includes(apiProvider)) {
+    if (action === 'files' && request.method === 'GET' && url.searchParams.has('session')) {
+      initializeSession(response, apiProvider);
+    }
+    return handleProviderApi(request, response, url, context, apiProvider, action);
+  }
   const [, replayProvider, replayPath] = /^\/replay\/([^/]+)(\/.*)$/.exec(path) ?? [];
   if (providers.includes(replayProvider)) return handleReplay(request, response, url, context, replayProvider, replayPath);
-  if (isRpcPath(path)) return handleRpc(request, response, url, context.records.rpc);
+  if (isRpcPath(path)) return handleRpc(request, response, url, context.records.rpc, context.rpcFaults);
   return send(response, 404, 'Unknown route');
 }
 
@@ -108,9 +120,10 @@ export async function startMockDrive({ port = 0, crossPort = 0, mountDelayMs = 1
   for (const number of [mountDelayMs, slowDelayMs]) {
     if (!Number.isInteger(number) || number < 0 || number > 60_000) throw new RangeError('Invalid fixture delay');
   }
-  const [script, style] = await Promise.all([
+  const [script, style, callback] = await Promise.all([
     readFile(new URL('./ui.mjs', import.meta.url), 'utf8'),
     readFile(new URL('./ui.css', import.meta.url), 'utf8'),
+    readFile(new URL('./oauth-callback.mjs', import.meta.url), 'utf8'),
   ]);
   /** @type {{
    * requests: Array<{cross: boolean, method?: string, path: string, query: Record<string, string>, headers: object}>,
@@ -122,9 +135,13 @@ export async function startMockDrive({ port = 0, crossPort = 0, mountDelayMs = 1
   const records = {
     requests: [], rpc: [], cross: [], replay: [], streams: { active: 0, peak: 0 },
   };
+  // Extension settings disallow endpoint query strings. Queue per-request outcomes for batch tests.
+  /** @type {Array<'ok' | 'reject' | 'malformed' | 'timeout' | 'http'>} */
+  const rpcFaults = [];
   const context = {
-    records, assets: { script, style }, fileAttempts: new Map(), consents: new Map(), authCodes: new Map(),
-    mountDelayMs, slowDelayMs, origin: '', crossOrigin: '', aliyunFiles: new Map(),
+    records, rpcFaults, assets: { script, style, callback }, fileAttempts: new Map(), consents: new Map(), authCodes: new Map(),
+    mountDelayMs, slowDelayMs, slow: Object.assign(new EventEmitter(), { permits: Infinity }),
+    origin: '', crossOrigin: '', aliyunFiles: new Map(),
   };
   const crossServer = listener(context, true);
   const primaryServer = listener(context, false);
@@ -140,6 +157,12 @@ export async function startMockDrive({ port = 0, crossPort = 0, mountDelayMs = 1
     origin: context.origin,
     crossOrigin: context.crossOrigin,
     records,
+    rpcFaults,
+    setSlowPermits(count = Infinity) {
+      if (count !== Infinity && (!Number.isSafeInteger(count) || count < 0)) throw new RangeError('Invalid permit count');
+      context.slow.permits = count;
+      context.slow.emit('release');
+    },
     close() {
       closing ??= Promise.all([stop(primaryServer), stop(crossServer)]).then(() => undefined);
       return closing;
@@ -172,7 +195,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   try {
     await main();
   } catch (error) {
-    process.stderr.write(`MockDrive startup failed: ${error.message}\n`);
+    process.stderr.write(`MockDrive startup failed: ${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;
   }
 }

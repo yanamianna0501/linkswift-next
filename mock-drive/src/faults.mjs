@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { once } from 'node:events';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileBytes, getFixture } from './files.mjs';
@@ -44,9 +45,15 @@ function allowed(request, url, origin) {
   return true;
 }
 
-async function* streamBytes(start, end, mode, signal, slowDelayMs) {
+async function* streamBytes(start, end, mode, signal, context) {
+  // Gate whole range responses, never the one-byte capability probe. The host
+  // commits progress only after receiving an entire range.
+  if (mode === 'slow' && end - start > 1) {
+    while (context.slow.permits === 0) await once(context.slow, 'release', { signal });
+    context.slow.permits--;
+  }
   for (const block of fileBytes(start, end, mode === 'hash-mismatch')) {
-    if (mode === 'slow') await delay(slowDelayMs, undefined, { signal });
+    if (mode === 'slow' && context.slowDelayMs) await delay(context.slowDelayMs, undefined, { signal });
     yield block;
   }
 }
@@ -128,7 +135,7 @@ export async function handleFile(request, response, url, context, cross) {
   const abort = new AbortController();
   const stop = () => abort.abort();
   response.once('close', stop);
-  const stream = Readable.from(streamBytes(start, end, mode, abort.signal, context.slowDelayMs));
+  const stream = Readable.from(streamBytes(start, end, mode, abort.signal, context));
   context.records.streams.active++;
   context.records.streams.peak = Math.max(context.records.streams.peak, context.records.streams.active);
   try {

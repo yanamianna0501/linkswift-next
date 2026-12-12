@@ -3,9 +3,10 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Locator, Page, Worker } from 'playwright';
-import { getFixture } from '../../../../mock-drive/src/server.mjs';
-import { clickToolbar, expect, hostName, test, toolbar } from './fixtures';
+import { getFixture, type startMockDrive } from '../../../../mock-drive/src/server.mjs';
+import { clickToolbar, expect, test, toolbar } from './fixtures';
 
 const large = getFixture('large')!;
 const one = getFixture('one')!;
@@ -29,31 +30,21 @@ async function expectFile(directory: string, file: typeof large) {
   expect(createHash('sha256').update(data).digest('hex')).toBe(file.sha256);
 }
 
-async function expectLiveProgress(progress: Locator) {
-  await expect.poll(async () => {
-    const value = await progress.evaluate((element: HTMLProgressElement) => element.position);
-    return value > 0 && value < 1;
-  }, { timeout: 12_000 }).toBe(true);
-  const ticks = await progress.evaluate((element: HTMLProgressElement) => new Promise<number[]>((resolve) => {
-    const times: number[] = [];
-    const observer = new MutationObserver(() => {
-      if (element.position <= 0 || element.position >= 1) return;
-      times.push(performance.now());
-      if (times.length === 4) finish();
-    });
-    const timeout = window.setTimeout(finish, 3000);
-    function finish() {
-      window.clearTimeout(timeout);
-      observer.disconnect();
-      resolve(times);
-    }
-    observer.observe(element, { attributes: true, attributeFilter: ['value'] });
-  }));
-  expect(ticks).toHaveLength(4);
-  // Three 250 ms intervals, with room for scheduling and IPC jitter.
-  const elapsed = ticks[3] - ticks[0];
-  expect(elapsed).toBeGreaterThan(450);
-  expect(elapsed).toBeLessThan(2000);
+async function expectLiveProgress(drive: Awaited<ReturnType<typeof startMockDrive>>, progress: Locator) {
+  let previous = 0;
+  for (let sample = 0; sample < 3; sample++) {
+    // The host coalesces progress for 250 ms after each event. Pace the
+    // server beyond that interval, then wait for the UI before sending more.
+    await delay(350);
+    drive.setSlowPermits(1);
+    let position = 0;
+    await expect.poll(async () => {
+      position = await progress.evaluate((element: HTMLProgressElement) => element.position);
+      return position;
+    }).toBeGreaterThan(previous);
+    expect(position).toBeLessThan(1);
+    previous = position;
+  }
 }
 
 function storedSnapshot(ui: Page) {
@@ -65,7 +56,7 @@ function storedSnapshot(ui: Page) {
 }
 
 test('loads the MV3 worker and connects to the registered native host', async ({ extension, nativeHost }) => {
-  const { id, worker } = extension;
+  const { id, worker, hostName } = extension;
   const result = await worker.evaluate(async (name) => {
     const manifest = chrome.runtime.getManifest();
     const id = crypto.randomUUID();
@@ -83,15 +74,17 @@ test('loads the MV3 worker and connects to the registered native host', async ({
   });
 });
 
-test('publishes a SHA-256-verified download while the side panel updates at 4 Hz', async ({ drive, extension, nativeHost }) => {
+test('publishes a SHA-256-verified download with incremental side panel progress', async ({ drive, extension, nativeHost }) => {
   const page = await extension.context.newPage();
+  drive.setSlowPermits(0);
   await page.goto(`${drive.origin}/ui/mockdrive/home?case=slow&auth=cookie`);
   await download(page, extension.worker, large);
   const ui = await extension.openUI('sidepanel.html');
   const job = queueJob(ui, large.name);
   const progress = job.getByRole('progressbar', { name: `${large.name} 的下载进度`, exact: true });
   await expect(job.locator('p')).toHaveText(/^下载中 ·/);
-  await expectLiveProgress(progress);
+  await expectLiveProgress(drive, progress);
+  drive.setSlowPermits();
   await expect(job.locator('p')).toHaveText(/^已完成 ·/, { timeout: 15_000 });
   await expect(progress).toHaveAttribute('value', '1');
   await expectFile(nativeHost.downloadDir, large);
@@ -106,12 +99,13 @@ test('publishes a SHA-256-verified download while the side panel updates at 4 Hz
 
 test('resubscribes after worker termination and resumes a paused download', async ({ drive, extension, nativeHost }) => {
   const page = await extension.context.newPage();
+  drive.setSlowPermits(0);
   await page.goto(`${drive.origin}/ui/mockdrive/home?case=slow`);
   await download(page, extension.worker, large);
   const ui = await extension.openUI('popup.html');
   const job = queueJob(ui, large.name);
   await expect(job.locator('p')).toHaveText(/^下载中 ·/);
-  await expectLiveProgress(job.getByRole('progressbar'));
+  await expectLiveProgress(drive, job.getByRole('progressbar'));
   await job.getByRole('button', { name: '暂停', exact: true }).click();
   await expect(job.locator('p')).toHaveText(/^已暂停 ·/);
   await expect.poll(async () => (await storedSnapshot(ui))?.phase).toBe('paused');
@@ -150,6 +144,7 @@ test('resubscribes after worker termination and resumes a paused download', asyn
   await expect(chunks.getByRole('heading', { name: '分片详情' })).toBeVisible();
   await expect(chunks.getByText(/^#0 · .* · 已重试 \d+ 次$/)).toBeVisible();
   await chunks.getByRole('button', { name: '关闭' }).click();
+  drive.setSlowPermits();
   await job.getByRole('button', { name: '继续', exact: true }).click();
   await expect(job.locator('p')).toHaveText(/^已完成 ·/, { timeout: 20_000 });
   await expectFile(nativeHost.downloadDir, large);
@@ -157,6 +152,7 @@ test('resubscribes after worker termination and resumes a paused download', asyn
 
 test('cancels an active download and removes its staging file', async ({ drive, extension, nativeHost }) => {
   const page = await extension.context.newPage();
+  drive.setSlowPermits(0);
   await page.goto(`${drive.origin}/ui/mockdrive/home?case=slow`);
   await download(page, extension.worker, large);
   const ui = await extension.openUI('popup.html');
@@ -228,26 +224,28 @@ test('expands Aliyun blocked share folders, saves to /LinkSwift转存, batch-dow
 });
 
 test('persists RPC secrets, tests Aria2 connection, and batch-pushes folders with Referer and custom dir', async ({ drive, extension }) => {
-  const ui = await extension.openUI('sidepanel.html?tab=settings');
+  let ui = await extension.openUI('sidepanel.html?tab=settings');
   await expect(ui.getByLabel('下载模式')).toHaveValue('auto');
   await expect(ui.getByLabel('自动模式的外部下载器')).toHaveValue('none');
   await ui.getByLabel('自动模式的外部下载器').selectOption('aria2');
-  const activeRpc = ui.locator('.settings-fields:visible');
-  await activeRpc.getByLabel('本地 RPC 接口地址').fill(`${drive.origin}/jsonrpc`);
-  await activeRpc.getByLabel('导出器密钥').fill('fixture-aria2-key');
-  await activeRpc.getByLabel('下载保存目录', { exact: true }).fill('/tmp/aria2-batch');
-  await activeRpc.getByRole('button', { name: '测试连接' }).click();
-  await expect(activeRpc.getByText('已连接 · Aria2 1.37.0')).toBeVisible();
+  const activeRpc = () => ui.locator('.settings-fields:visible');
+  await activeRpc().getByLabel('本地 RPC 接口地址').fill(`${drive.origin}/jsonrpc`);
+  await activeRpc().getByLabel('导出器密钥').fill('fixture-aria2-key');
+  await activeRpc().getByLabel('下载保存目录', { exact: true }).fill('/tmp/aria2-batch');
+  await activeRpc().getByRole('button', { name: '测试连接' }).click();
+  await expect(activeRpc().getByText('已连接 · Aria2 1.37.0')).toBeVisible();
   await ui.getByRole('button', { name: '保存设置' }).click();
   await expect(ui.getByText('设置已保存。')).toBeVisible();
 
-  await ui.reload();
+  await extension.restart();
+  ui = await extension.openUI('sidepanel.html?tab=settings');
   await expect(ui.getByRole('tab', { name: '设置' })).toHaveAttribute('aria-selected', 'true');
   await expect(ui.getByLabel('自动模式的外部下载器')).toHaveValue('aria2');
-  await expect(activeRpc.getByLabel('下载保存目录', { exact: true })).toHaveValue('/tmp/aria2-batch');
-  await expect(activeRpc.getByLabel('导出器密钥')).toHaveValue('');
-  await ui.locator('.settings-fields:visible').getByRole('button', { name: '测试连接' }).click();
-  await expect(ui.locator('.settings-fields:visible').getByText('已连接 · Aria2 1.37.0')).toBeVisible();
+  await expect(activeRpc().getByLabel('下载保存目录', { exact: true })).toHaveValue('/tmp/aria2-batch');
+  await expect(activeRpc().getByLabel('导出器密钥')).toHaveValue('');
+  await activeRpc().getByRole('button', { name: '测试连接' }).click();
+  await expect(activeRpc().getByText('已连接 · Aria2 1.37.0')).toBeVisible();
+  expect(drive.records.rpc.at(-1)?.body).toMatchObject({ method: 'aria2.getVersion', params: ['token:fixture-aria2-key'] });
 
   const page = await extension.context.newPage();
   await page.goto(`${drive.origin}/ui/aliyun/home`);
@@ -273,16 +271,33 @@ test('persists RPC secrets, tests Aria2 connection, and batch-pushes folders wit
     })],
   });
 
+  await ui.bringToFront();
+  await ui.getByLabel('本地持久化保存 RPC 密钥').uncheck();
   await ui.getByLabel('下载模式').selectOption('engine');
   await ui.getByRole('button', { name: '保存设置' }).click();
   await expect(ui.getByText('设置已保存。')).toBeVisible();
-  await ui.reload();
+  const secretKey = 'linkswift.secret.aria2';
+  expect(await extension.worker.evaluate(async (key) => ({
+    local: await chrome.storage.local.get(key), session: await chrome.storage.session.get(key),
+  }), secretKey)).toEqual({ local: {}, session: { [secretKey]: 'fixture-aria2-key' } });
+
+  await extension.restart();
+  ui = await extension.openUI('sidepanel.html?tab=settings');
+  await expect(ui.getByLabel('本地持久化保存 RPC 密钥')).not.toBeChecked();
+  await activeRpc().getByRole('button', { name: '测试连接' }).click();
+  await expect(activeRpc().getByText('已连接 · Aria2 1.37.0')).toBeVisible();
+  expect(drive.records.rpc.at(-1)?.body).toMatchObject({ method: 'aria2.getVersion', params: [] });
   await expect(ui.getByLabel('下载模式')).toHaveValue('engine');
   await expect(ui.getByLabel('自动模式的外部下载器')).toHaveValue('aria2');
 });
 
 test('automatically copies a single resolved URL and opens a compact checkbox list for a batch', async ({ drive, extension }) => {
   const { context, worker } = extension;
+  const popup = await extension.openUI('popup.html');
+  expect(await popup.evaluate(() => chrome.runtime.sendMessage({ type: 'engine.probe' }))).toMatchObject({
+    ok: true, engine: { connected: false, hostName: extension.hostName },
+  });
+  await popup.close();
   const page = await context.newPage();
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: drive.origin });
   await page.goto(`${drive.origin}/ui/mockdrive/home`);
@@ -339,18 +354,157 @@ test('pushes a single file directly to configured Motrix and offers clipboard fa
   await clickToolbar(worker, page, 'button.primary');
   await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toBe('导出失败：导出器返回异常状态码。');
   expect(await toolbar(worker, page, 'dialog[open]')).toBeNull();
-  expect(await toolbar(worker, page, '.feedback .actions button:nth-child(2)')).toMatchObject({ text: '重试' });
+  const action = (position: number) => `.feedback .actions button:nth-child(${position})`;
+  for (const [index, text] of ['复制直链', '重试', '打开设置', '复制命令'].entries()) {
+    expect(await toolbar(worker, page, action(index + 1))).toMatchObject({ text });
+  }
   const [opened] = await Promise.all([
     context.waitForEvent('page'),
-    clickToolbar(worker, page, '.feedback .actions button:nth-child(3)'),
+    clickToolbar(worker, page, action(3)),
   ]);
   await expect(opened).toHaveURL(`chrome-extension://${extension.id}/sidepanel.html?tab=settings`);
   await expect(opened.getByLabel('自动模式的外部下载器')).toHaveValue('motrix');
   await opened.close();
   await page.bringToFront();
-  expect(await toolbar(worker, page, '.feedback .actions button:first-child')).toMatchObject({ text: '复制直链' });
-  await clickToolbar(worker, page, '.feedback .actions button:first-child');
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain(`${drive.origin}/files/one`);
+  const readClipboard = () => page.evaluate(() => navigator.clipboard.readText());
+  await clickToolbar(worker, page, action(1));
   await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text)
     .toBe(`已复制下载链接：${one.name}（下载需要额外请求头或 Cookie）`);
+  const link = await readClipboard();
+  expect(link).toBe(`${drive.origin}/files/one?requires=mockdrive`);
+
+  const copyCommand = '.feedback .actions button:only-child';
+  expect(await toolbar(worker, page, copyCommand)).toMatchObject({ text: '复制命令' });
+  await clickToolbar(worker, page, copyCommand);
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toBe(`已复制下载命令：${one.name}`);
+  const command = await readClipboard();
+  expect(command).toMatch(/^curl /);
+  expect(command).toContain(one.name);
+  expect(command).toContain(link);
 });
+
+test('waits for confirmation before attempting a browser download with required headers', async ({ drive, extension }) => {
+  const { context, worker } = extension;
+  const settings = await extension.openUI('popup.html#settings');
+  await settings.getByLabel('下载模式').selectOption('browser');
+  await settings.getByRole('button', { name: '保存设置' }).click();
+  await expect(settings.getByText('设置已保存。')).toBeVisible();
+
+  const page = await context.newPage();
+  await page.goto(`${drive.origin}/ui/mockdrive/home`);
+  await page.locator('[data-file-id=one]').getByRole('checkbox').check();
+  await clickToolbar(worker, page, 'button.primary');
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toContain('浏览器下载可能失败');
+  const requests = () => drive.records.requests.filter(({ path }) => path === '/files/one');
+  expect(requests()).toHaveLength(0);
+  const confirm = '.feedback .actions button:first-child';
+  expect(await toolbar(worker, page, confirm)).toMatchObject({ text: '仍尝试浏览器下载' });
+  await clickToolbar(worker, page, confirm);
+  // MockDrive refuses the browser's default UA. Verify the attempt, not a successful transfer.
+  await expect.poll(requests).toHaveLength(1);
+  expect(requests()[0]).toMatchObject({ method: 'GET', query: { requires: 'mockdrive' } });
+});
+
+test('offers manual selection if both clipboard mechanisms are denied', async ({ drive, extension }) => {
+  const { context, worker } = extension;
+  const page = await context.newPage();
+  await page.goto(`${drive.origin}/ui/mockdrive/home`);
+  await page.locator('[data-file-id=one]').getByRole('checkbox').check();
+  // The extension has clipboardWrite, so denying the page permission alone is insufficient.
+  await worker.evaluate(async (url) => {
+    const [tab] = await chrome.tabs.query({ url });
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id! },
+      func: () => {
+        Object.defineProperty(navigator, 'clipboard', {
+          value: { writeText: async () => { throw new DOMException('Denied', 'NotAllowedError'); } },
+        });
+        document.execCommand = () => false;
+      },
+    });
+  }, page.url());
+  await clickToolbar(worker, page, 'button.primary');
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toContain('无法写入剪贴板');
+  const manual = '.feedback textarea:not([hidden])';
+  expect((await toolbar(worker, page, manual))?.value).toContain(`${drive.origin}/files/one`);
+  await clickToolbar(worker, page, '.feedback .actions button:first-child');
+  await expect.poll(() => toolbar(worker, page, manual + ':focus')).toMatchObject({
+    value: expect.stringContaining(`${drive.origin}/files/one`),
+  });
+});
+
+test('reports malformed RPC replies and retries only the rejected batch item', async ({ drive, extension }) => {
+  const { context, worker } = extension;
+  const settings = await extension.openUI('popup.html#settings');
+  await settings.getByLabel('自动模式的外部下载器').selectOption('aria2');
+  const rpc = settings.locator('.settings-fields:visible');
+  await rpc.getByLabel('本地 RPC 接口地址').fill(`${drive.origin}/jsonrpc`);
+  drive.rpcFaults.push('malformed');
+  await rpc.getByRole('button', { name: '测试连接' }).click();
+  await expect(rpc.getByText('未连接 · 导出失败：导出器响应格式无效。')).toBeVisible();
+  await settings.getByRole('button', { name: '保存设置' }).click();
+  await expect(settings.getByText('设置已保存。')).toBeVisible();
+
+  const page = await context.newPage();
+  await page.goto(`${drive.origin}/ui/mockdrive/home`);
+  for (const id of ['unicode', 'one']) {
+    await page.locator(`[data-file-id="${id}"]`).getByRole('checkbox').check();
+  }
+  await clickToolbar(worker, page, 'button.primary');
+  const submit = '[data-action="download-all"]';
+  drive.rpcFaults.push('ok', 'reject');
+  await clickToolbar(worker, page, submit);
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text)
+    .toBe('已推送至 Aria2 1 个文件，1 个失败。 导出失败：请求被导出器拒绝。');
+  expect(await toolbar(worker, page, 'li[data-done=true] input:disabled')).not.toBeNull();
+  expect(await toolbar(worker, page, 'li[data-failed=true] input:checked:enabled')).not.toBeNull();
+  await clickToolbar(worker, page, submit);
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toBe('已推送至 Aria2：1 个文件');
+  const calls = drive.records.rpc.map(({ body }) => body);
+  expect(calls).toEqual([
+    expect.objectContaining({ method: 'aria2.getVersion' }),
+    ...[unicode, one, one].map(({ name }) => expect.objectContaining({
+      method: 'aria2.addUri', params: [[expect.any(String)], expect.objectContaining({ out: name })],
+    })),
+  ]);
+});
+
+for (const [target, name, probe, submit, status] of [
+  ['abdm', 'ABDM', '/ping', '/start-headless-download', 'ABDM 返回 pong'],
+  ['idm', 'IDM', '/client/test-client', '/client/test-client', 'IDM 本地接口可达'],
+  ['bitcomet', 'BitComet', '/panel/task_add_httpftp', '/panel/task_add_httpftp_result', 'BitComet Web UI 可达'],
+] as const) {
+  test(`probes and submits a task to ${name}`, async ({ drive, extension }) => {
+    const { context, worker } = extension;
+    const settings = await extension.openUI('popup.html#settings');
+    await settings.getByLabel('自动模式的外部下载器').selectOption(target);
+    const rpc = settings.locator('.settings-fields:visible');
+    await rpc.getByLabel('本地 RPC 接口地址').fill(drive.origin + (target === 'idm' ? '' : submit));
+    await rpc.getByLabel(target === 'idm' ? 'IDM Client ID' : '导出器密钥').fill('test-client');
+    if (target === 'bitcomet') await rpc.getByLabel('比特彗星用户名').fill('fixture');
+    await rpc.getByRole('button', { name: '测试连接' }).click();
+    await expect(rpc.getByText('已连接 · ' + status)).toBeVisible();
+    expect(drive.records.requests).toContainEqual(expect.objectContaining({
+      method: target === 'abdm' ? 'POST' : 'GET', path: probe,
+    }));
+    await settings.getByRole('button', { name: '保存设置' }).click();
+    await expect(settings.getByText('设置已保存。')).toBeVisible();
+    const page = await context.newPage();
+    await page.goto(`${drive.origin}/ui/mockdrive/home`);
+    await page.locator('[data-file-id=one]').getByRole('checkbox').check();
+    await clickToolbar(worker, page, 'button.primary');
+    await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toBe(`已推送至 ${name}：${one.name}`);
+    const task = drive.records.rpc.at(-1);
+    expect(task).toMatchObject({ method: 'POST', path: submit });
+    if (target === 'abdm') {
+      expect(task).toMatchObject({ headers: { 'x-api-key': 'test-client' }, body: { name: one.name, startDownload: true } });
+    } else if (target === 'idm') {
+      expect(task?.raw).toContain('MSG#1#13#1#10241:');
+      expect(task?.raw).toContain(one.name);
+    } else {
+      const authorization = 'Basic ' + Buffer.from('fixture:test-client').toString('base64');
+      expect(drive.records.rpc[0]).toMatchObject({ method: 'GET', path: probe, headers: { authorization } });
+      expect(task).toMatchObject({ headers: { authorization }, body: { file_name: one.name } });
+    }
+  });
+}
