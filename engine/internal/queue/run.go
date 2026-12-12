@@ -227,11 +227,16 @@ func (e *Engine) transfer(ctx context.Context, j *job, source ipc.Source, origin
 	}
 
 	var failure *fetch.Failure
+	var pipeline *verify.Pipeline
 	size := result.Size
 	if result.Mode == "range" {
-		failure = e.ranges(ctx, j, source, origin, file, result)
+		pipeline = verify.Start(ctx, file)
+		failure = e.ranges(ctx, j, source, origin, file, result, pipeline)
 	} else {
-		size, failure = e.stream(ctx, j, source, origin, file, size)
+		size, pipeline, failure = e.stream(ctx, j, source, origin, file, size)
+	}
+	if pipeline != nil {
+		defer pipeline.Close()
 	}
 	if failure != nil || ctx.Err() != nil {
 		return failure
@@ -247,12 +252,16 @@ func (e *Engine) transfer(ctx context.Context, j *job, source ipc.Source, origin
 	if phaseErr != nil {
 		return fetch.Fault("IO")
 	}
-	var digest string
-	e.slots.do(ctx, j.record.Spec.JobID, "", func() { digest, err = verify.SHA256(ctx, file, size) })
+	// The file slot bounds the lifetime of the reader independently of HTTP
+	// scheduling. Only the remaining contiguous tail needs hashing here.
+	digest, err := pipeline.Finish(size)
 	if ctx.Err() != nil {
 		return nil
 	}
 	if err != nil {
+		return fetch.Fault("IO")
+	}
+	if info, err := file.Stat(); err != nil || info.Size() != size {
 		return fetch.Fault("IO")
 	}
 	if expected := j.record.Spec.ExpectedSHA256; expected != nil && digest != *expected {
@@ -266,8 +275,9 @@ func (e *Engine) transfer(ctx context.Context, j *job, source ipc.Source, origin
 	return e.publish(ctx, j, digest)
 }
 
-func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin string, file *os.File, size int64) (int64, *fetch.Failure) {
+func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin string, file *os.File, size int64) (int64, *verify.Pipeline, *fetch.Failure) {
 	var received int64
+	var pipeline *verify.Pipeline
 	failure := e.retry(ctx, j.record.Spec.JobID, origin, func() *fetch.Failure {
 		now := time.Now()
 		j.mu.Lock()
@@ -278,7 +288,13 @@ func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin s
 		attempt, cancel := context.WithCancel(ctx)
 		defer cancel()
 		var emitErr error
+		pipeline = verify.Start(ctx, file)
+		var prefix int64
 		received, failure = fetch.Stream(attempt, e.client, source, file, size, func(bytes int64) {
+			if bytes-prefix >= fetch.ChunkSize {
+				pipeline.Advance(bytes)
+				prefix = bytes
+			}
 			now = time.Now()
 			if now.Sub(tick) < progressInterval {
 				return
@@ -291,6 +307,11 @@ func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin s
 			}
 			j.mu.Unlock()
 		})
+		if failure != nil || emitErr != nil {
+			// The next attempt truncates the file and starts at byte zero.
+			pipeline.Close()
+			pipeline = nil
+		}
 		if emitErr != nil {
 			return fetch.Fault("IO")
 		}
@@ -301,7 +322,7 @@ func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin s
 		j.bytes = received
 		j.mu.Unlock()
 	}
-	return received, failure
+	return received, pipeline, failure
 }
 
 func (e *Engine) publish(ctx context.Context, j *job, digest string) *fetch.Failure {

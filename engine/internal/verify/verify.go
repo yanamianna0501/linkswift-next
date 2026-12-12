@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -17,25 +18,36 @@ import (
 	"github.com/linkswift/linkswift-next/engine/internal/fetch"
 )
 
-func SHA256(ctx context.Context, file *os.File, size int64) (string, error) {
-	hash := sha256.New()
-	reader := io.NewSectionReader(file, 0, size)
-	buf := make([]byte, fetch.BufferSize)
-	var read int64
-	for {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		n, err := reader.Read(buf)
-		hash.Write(buf[:n])
-		read += int64(n)
-		if err == io.EOF && read == size {
-			return hex.EncodeToString(hash.Sum(nil)), nil
-		}
-		if err != nil {
-			return "", err
-		}
+// readPrefix extends the same SHA-256 state in file order, never crossing a
+// hole in a partially downloaded file.
+func readPrefix(ctx context.Context, file io.ReaderAt, h hash.Hash, buf []byte, start, end int64) error {
+	if end < start {
+		return errors.New("verification prefix regressed")
 	}
+	for start < end {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		block := buf[:min(int64(len(buf)), end-start)]
+		n, err := file.ReadAt(block, start)
+		if err != nil && !(err == io.EOF && n == len(block)) {
+			return err
+		}
+		if n != len(block) {
+			return io.ErrUnexpectedEOF
+		}
+		h.Write(block)
+		start += int64(n)
+	}
+	return ctx.Err()
+}
+
+func SHA256(ctx context.Context, file *os.File, size int64) (string, error) {
+	h := sha256.New()
+	if err := readPrefix(ctx, file, h, make([]byte, fetch.BufferSize), 0, size); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func Candidate(name string, collision int) string {

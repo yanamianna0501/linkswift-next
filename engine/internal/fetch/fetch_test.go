@@ -117,7 +117,7 @@ func TestRangeAndStream(t *testing.T) {
 				want = "abc"
 				_, failure = Stream(t.Context(), client, ipc.Source{URL: url}, f, 3, func(n int64) { progress = n })
 			} else {
-				failure = Range(t.Context(), client, ipc.Source{URL: url}, f, 2, 4, 5, `"tag"`)
+				_, failure = Range(t.Context(), client, ipc.Source{URL: url}, f, 2, 4, 5, `"tag"`)
 			}
 			if tc.code != "" {
 				if failure == nil || failure.Code != tc.code {

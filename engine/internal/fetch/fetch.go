@@ -25,9 +25,10 @@ const (
 )
 
 type Failure struct {
-	Code  string
-	Retry bool
-	After time.Duration
+	Code        string
+	Retry       bool
+	After       time.Duration
+	RateLimited bool
 }
 
 func (f *Failure) Error() string { return f.Code }
@@ -48,7 +49,8 @@ func Status(res *http.Response) *Failure {
 	case 401, 403:
 		return Fault("AUTH_EXPIRED")
 	case 408, 429, 500, 502, 503, 504:
-		return &Failure{Code: "RETRY_EXHAUSTED", Retry: true, After: retryAfter(res.Header.Get("Retry-After"))}
+		return &Failure{Code: "RETRY_EXHAUSTED", Retry: true, After: retryAfter(res.Header.Get("Retry-After")),
+			RateLimited: res.StatusCode == http.StatusTooManyRequests}
 	default:
 		return Fault("IO")
 	}
@@ -106,38 +108,41 @@ func Identity(res *http.Response) bool {
 	return len(values) == 0 || len(values) == 1 && strings.EqualFold(values[0], "identity")
 }
 
+// Range reports time to response headers separately from body throughput.
 func Range(ctx context.Context, client *http.Client, source ipc.Source, file *os.File,
-	start, end, size int64, etag string) *Failure {
+	start, end, size int64, etag string) (time.Duration, *Failure) {
 	req, err := policy.Request(ctx, source)
 	if err != nil {
-		return RequestError(err)
+		return 0, RequestError(err)
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	req.Header.Set("If-Range", etag)
+	began := time.Now()
 	res, err := client.Do(req)
+	latency := time.Since(began)
 	if err != nil {
-		return RequestError(err)
+		return latency, RequestError(err)
 	}
 	defer res.Body.Close()
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusPreconditionFailed, http.StatusRequestedRangeNotSatisfiable:
-		return Fault("SOURCE_CHANGED")
+		return latency, Fault("SOURCE_CHANGED")
 	case http.StatusPartialContent:
 	default:
-		return Status(res)
+		return latency, Status(res)
 	}
 	tags := res.Header.Values("ETag")
 	if len(tags) > 0 && (len(tags) != 1 || tags[0] != etag) {
-		return Fault("SOURCE_CHANGED")
+		return latency, Fault("SOURCE_CHANGED")
 	}
 	ranges := res.Header.Values("Content-Range")
 	length := end - start + 1
 	if !Identity(res) || len(ranges) != 1 || ranges[0] != ContentRange(start, end, size) ||
 		(res.ContentLength >= 0 && res.ContentLength != length) {
-		return Fault("RANGE_INVALID")
+		return latency, Fault("RANGE_INVALID")
 	}
 	_, failure := copyAt(ctx, file, res.Body, start, length, nil)
-	return failure
+	return latency, failure
 }
 
 func Stream(ctx context.Context, client *http.Client, source ipc.Source, file *os.File, size int64,

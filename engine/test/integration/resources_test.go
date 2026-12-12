@@ -173,8 +173,13 @@ func peakTransferRSS(t *testing.T, d *drive, name string) int64 {
 	f := d.fixture(t, name)
 	state, download := t.TempDir(), t.TempDir()
 	h := startHost(t, state, download)
+	started := time.Now()
 	id := h.submit(t, f, at(d.url(f.ID, "range")))
-	assertPublished(t, download, f, h.wait(t, id, "completed"))
+	result := h.wait(t, id, "completed")
+	elapsed := time.Since(started)
+	bodies := d.records(t).fileBodies(f.ID, "range")
+	t.Logf("%s: submit to completion %s, %d range requests (excluding probe)", name, elapsed, len(bodies))
+	assertPublished(t, download, f, result)
 	if err := h.input.Close(); err != nil {
 		t.Fatal(err)
 	}

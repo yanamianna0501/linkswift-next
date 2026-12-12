@@ -1,0 +1,118 @@
+package queue
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"testing"
+
+	"github.com/linkswift/linkswift-next/engine/internal/checkpoint"
+	"github.com/linkswift/linkswift-next/engine/internal/fetch"
+	"github.com/linkswift/linkswift-next/engine/internal/ipc"
+	"github.com/linkswift/linkswift-next/engine/internal/verify"
+)
+
+func TestRangeBatchPublishesOnlyDurableChunksInOrder(t *testing.T) {
+	e := testEngine(t)
+	r := paused(testID, e.output)
+	r.Phase, r.Size = "downloading", 2*fetch.ChunkSize+1
+	j := newJob(r, 1)
+	f, err := os.CreateTemp(e.output, "part")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(r.Size); err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte{0xab}, int(r.Size))
+	if _, err := f.WriteAt(data[fetch.ChunkSize:], fetch.ChunkSize); err != nil {
+		t.Fatal(err)
+	}
+	b := rangeBatch{pipeline: verify.Start(t.Context(), f)}
+	defer b.pipeline.Close()
+	saves := 0
+	e.save = func(record *checkpoint.Record, part *os.File) error {
+		saves++
+		if part != f || !record.Has(1) || !record.Has(2) {
+			t.Fatal("partial batch or missing data sync")
+		}
+		return e.store.Save(record, part)
+	}
+	for _, idx := range []int64{2, 1} {
+		j.inFlight[idx] = true
+		b.add(rangeWork{index: idx, chunks: 1})
+	}
+	if j.snapshot().CommittedBytes != 0 || j.record.Has(2) || b.deadline.IsZero() {
+		t.Fatal("progress was visible before the checkpoint")
+	}
+	if failure := e.flush(j, f, &b); failure != nil || saves != 1 || j.bytes != fetch.ChunkSize+1 ||
+		j.committed != 2 || len(j.inFlight) != 0 || b.prefix != 0 || !b.deadline.IsZero() {
+		t.Fatal("unexpected out-of-order commit", failure, saves, j.snapshot(), b.prefix)
+	}
+	if _, err := f.WriteAt(data[:fetch.ChunkSize], 0); err != nil {
+		t.Fatal(err)
+	}
+	b.add(rangeWork{index: 0, chunks: 1})
+	if failure := e.flush(j, f, &b); failure != nil || b.prefix != 3 || j.bytes != r.Size {
+		t.Fatal("failed to bridge the gap", failure, b.prefix, j.bytes)
+	}
+	if digest, err := b.pipeline.Finish(r.Size); err != nil || digest != fmt.Sprintf("%x", sha256.Sum256(data)) {
+		t.Fatal("incorrect digest", digest, err)
+	}
+}
+
+func TestRangeBatchRollsBackOnSaveFailure(t *testing.T) {
+	e := testEngine(t)
+	r := paused(testID, e.output)
+	r.Size = 4 * fetch.ChunkSize
+	r.Mark(2)
+	j := newJob(r, r.SequenceEnd)
+	j.recount()
+	b := rangeBatch{}
+	b.add(rangeWork{index: 0, chunks: 2})
+	b.add(rangeWork{index: 3, chunks: 1})
+	e.save = func(*checkpoint.Record, *os.File) error { return errors.New("disk full") }
+	if failure := e.flush(j, nil, &b); failure == nil || failure.Code != "IO" {
+		t.Fatal("ignored failed checkpoint")
+	}
+	if j.bytes != fetch.ChunkSize || j.committed != 1 || j.record.SequenceEnd != r.SequenceEnd ||
+		!bytes.Equal(j.record.Bitmap, []byte{4}) || b.prefix != 0 || len(b.indices) != 0 {
+		t.Fatal("failed batch was partially visible", j.record, j.snapshot())
+	}
+}
+
+func TestStreamRetryDiscardsOldHash(t *testing.T) {
+	e := testEngine(t)
+	r := paused(testID, e.output)
+	r.Mode, r.Phase, r.ETag = "stream", "downloading", ""
+	r.Size = fetch.ChunkSize + 5
+	j := newJob(r, 1)
+	f, err := os.CreateTemp(e.output, "part")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	data := bytes.Repeat([]byte("b"), int(r.Size))
+	attempts := 0
+	e.client.Transport = testTransport(func(*http.Request) (*http.Response, error) {
+		attempts++
+		body := data
+		if attempts == 1 {
+			body = bytes.Repeat([]byte("a"), int(fetch.ChunkSize))
+		}
+		return &http.Response{StatusCode: 200, ContentLength: r.Size, Body: io.NopCloser(bytes.NewReader(body))}, nil
+	})
+	size, p, failure := e.stream(t.Context(), j, ipc.Source{URL: "https://example.org/"}, "https://example.org", f, r.Size)
+	if failure != nil || p == nil {
+		t.Fatal(failure)
+	}
+	defer p.Close()
+	if digest, err := p.Finish(size); err != nil || digest != fmt.Sprintf("%x", sha256.Sum256(data)) || attempts != 2 {
+		t.Fatal("retry reused stale bytes", digest, attempts, err)
+	}
+}
