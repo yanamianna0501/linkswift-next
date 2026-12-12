@@ -89,21 +89,22 @@ flowchart LR
 
   SW -- "Native Messaging (stdio)\n零本地端口监听" --> Engine["Go 下载引擎 (linkswift-host)\n4 MiB 分片 · 并发 16/8/4 · 原子断点 · SHA-256"]
   SW -- "可选本地 RPC" --> RPC["外部下载器\nAria2 · Motrix · ABDM · IDM · BitComet"]
-  SW -- "自动回退" --> Fallback["浏览器下载 / 剪贴板直链 & CLI"]
+  SW -- "自动模式回退（无可用引擎）" --> Fallback["剪贴板直链 & 手动复制框"]
+  SW -- "显式选择 / 按需导出" --> Direct["浏览器下载 · 页内复制 CLI（curl / aria2c）"]
   Engine -- "Range 分片流式拉取" --> Drive["真实网盘 / 离线 MockDrive"]
 ```
 
 ### 1. Chrome MV3 隔离架构（替代单文件油猴注入）
-- **最小权限隔离**：取消 `unsafeWindow.SL` 全局暴露与 `@connect *` 宽泛声明，提供 `classroom`（严格限定 `127.0.0.1/*`）与 `live`（仅列出 9 家目标网盘精确域名）双构建配置。
+- **最小权限隔离**：取消 `unsafeWindow.SL` 全局暴露与 `@connect *` 宽泛声明，提供 `classroom`（严格限定 `127.0.0.1/*`）与 `live`（仅列出 9 家目标网盘精确域名，并将 `http://127.0.0.1/*` 设为可选权限，在保存或测试本地 RPC / 调试通道时按需授权）双构建配置。
 - **DOM XSS 防护**：注入界面采用 **Closed Shadow DOM** 与纯 DOM API（`textContent` / `URL` 协议白名单校验），移除 `new Function` 动态执行与第三方外部 CDN 运行时依赖。
 - **凭证安全与日志脱敏**：后台 Service Worker 通过 `chrome.cookies` 安全提取包括 `HttpOnly` 在内的受控会话凭证，日志模块自动脱敏 `Cookie`、`Authorization` 与签名参数。
-- **流式体验闭环**：默认采用**自动模式**——优先推送至已配置的外部下载器，其次使用已连接的 Go 下载引擎，否则自动复制直链至剪贴板；亦可在设置中显式锁定 Go 引擎或浏览器下载。
+- **流式体验闭环**：默认采用**自动模式**——优先推送至已配置的外部下载器，其次使用已连接的 Go 下载引擎，若均不可用则自动复制直链至剪贴板（写入受限时展示手动复制框）；亦可在设置中显式切换为 Go 引擎或浏览器下载，并可在页内按行点击「复制命令」生成 `curl` / `aria2c` CLI 命令。
 
 ### 2. Go 高并发流式本地下载引擎（替代浏览器内存 Blob 拼装）
 - **按需拉起、零常驻端口**：默认经 **Chrome Native Messaging**（`stdin`/`stdout` 4 字节小端长度前缀 + JSON）通信；仅在手动传入 `--debug-http` 时启用受限回环调试通道（`127.0.0.1` 绑定 + 启动随机 Bearer Secret + `Origin`/`Host` 校验）。
-- **流式分片与安全降级**：Probe 阶段发送 `GET Range: bytes=0-0` 校验 `206`、`Content-Range` 与强 `ETag`，不支持分片或 0 字节文件自动降级；固定 4 MiB 分片 + 64 KiB 复用写缓冲 + `os.File.WriteAt` 落盘。
-- **三级并发与智能重试**：严格限制 **全局 16 / 单源 8 / 单任务 4**；遇到 `408 / 429 / 5xx` 先释放调度槽位再退避休眠并遵循 `Retry-After`；重定向最多 5 跳，跨 Origin 自动剥离 `Cookie` / `Authorization` / `Referer`。
-- **原子断点与完整性发布**：先 `Sync` `.part` 分片数据再更新完成位图，支持进程重启后无缝续传；下载完成后校验全文件 `SHA-256`，再以硬链接或同卷防覆盖重命名发布。
+- **流式分片与安全降级**：Probe 阶段发送 `GET Range: bytes=0-0` 校验 `206`、`Content-Range` 与强 `ETag`，不支持分片、未知长度 `206` 或 0 字节文件自动降级；固定 4 MiB 分片 + 64 KiB 复用写缓冲 + `os.File.WriteAt` 落盘，响应体自带读取空闲超时保护。
+- **三级并发与智能重试**：严格限制 **全局 16 / 单源 8 / 单任务 4**；遇到 `408 / 429 / 5xx` 先释放调度槽位再退避休眠并遵循 `Retry-After`（上限封顶）；重定向最多 5 跳，跨 Origin 自动剥离 `Cookie` / `Authorization` / `Referer`。
+- **原子断点与完整性发布**：先 `Sync` `.part` 分片数据再更新完成位图，绑定资源身份与强 `ETag` 防止刷新直链错位续传；下载完成后计算全文件 `SHA-256`（提供预期摘要时执行强校验），再以同卷硬链接或防覆盖独占重命名并完成持久化同步后才确认发布完成。
 
 <details>
 <summary><strong>查看原仓库历史缺陷修复清单（7 项）</strong></summary>
@@ -134,7 +135,7 @@ flowchart LR
 | :--- | :--- |
 | **9 家真实网盘适配器** | 百度网盘、阿里云盘、中国移动云盘、天翼云盘、迅雷云盘、光鸭云盘、夸克网盘、UC 网盘、123 云盘 |
 | **1 个离线演示靶场** | `MockDrive`（一等公民适配器，无需真实账号即可完整验收全链路） |
-| **6 种外部导出方式** | Aria2、Motrix（Aria2 JSON-RPC）、AB Download Manager、IDM、比特彗星（`bc://http/` & Web UI）、CLI（`curl` / `aria2c`） |
+| **6 种外部导出方式** | Aria2、Motrix（Aria2 JSON-RPC）、AB Download Manager、IDM、比特彗星（Web UI 推送；模块另内置 `bc://http/` 链接生成函数）、CLI（页内「复制命令」导出 `curl` / `aria2c`） |
 
 ---
 
@@ -157,13 +158,14 @@ flowchart LR
 export NPM_CONFIG_CACHE="$PWD/.cache/npm"
 npm ci
 npm run typecheck
+npm run typecheck:scripts
 npm run lint
 npm run test:unit
 npm run build:classroom
 npm run build:live
 ```
 
-#### 2. 编译 Go 下载引擎并运行测试
+#### 2. 编译 Go 下载引擎并运行全量验证
 
 ```sh
 export GOCACHE="$PWD/.cache/go-build"
@@ -171,49 +173,59 @@ export GOPATH="$PWD/.cache/gopath"
 export GOMODCACHE="$PWD/.cache/gomod"
 
 npm run build:engine
+npm run verify
 (cd engine && go test -race -count=1 ./...)
 (cd engine && go test -count=1 -tags=integration ./test/integration/...)
 ```
 
-> 仓库根目录提供 [Dockerfile](Dockerfile)，支持通过 `docker buildx build` 进行容器化跨平台复现编译。
+> - 本地平台二进制输出到 `engine/bin/`，交叉编译产物按 `engine/bin/<GOOS>-<GOARCH>/` 隔离存放。
+> - 仓库根目录提供 [Dockerfile](Dockerfile)（基于 `golang:1.27.4` 离线复现编译），支持通过 `docker buildx build` 导出静态产物。
 
-#### 3. 启动离线 `MockDrive` 并在浏览器体验（以 macOS `ego lite` 为例）
+#### 3. 启动离线 `MockDrive` 并在浏览器体验（macOS / Linux / Windows）
 
 1. 启动离线模拟网盘：
    ```sh
    npm run start:mockdrive
    ```
-2. 打开 **`ego lite`**（或 Chrome / Chromium）访问 `chrome://extensions`，开启**开发者模式**，加载 `packages/extension/dist-classroom` 并复制 **32 位扩展 ID**。
-3. 注册 Native Messaging Host（macOS 上 `--browser ego` 与 `--browser all` 会自动覆盖 `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`）：
+2. 打开 **`ego lite`**（或 Chrome / Chromium）访问 `chrome://extensions`，开启**开发者模式**：
+   - 本地 `MockDrive` 靶场体验加载 `packages/extension/dist-classroom`；
+   - 真实网盘环境加载 `packages/extension/dist-live`；
+   - 加载后复制生成的 **32 位扩展 ID**。
+3. 注册 Native Messaging Host：
    ```sh
+   # macOS（--browser ego 与 --browser all 会合并保留已有 Chrome/ego 授权）
    ./engine/scripts/install-host.sh --browser ego <扩展ID>
+
+   # Linux（Chrome / Chromium，或指定 --user-data-dir <目录>）
+   ./engine/scripts/install-host.sh --browser chrome <扩展ID>
+
+   # Windows PowerShell
+   ./engine/scripts/install-host.ps1 <扩展ID> -Browser all
    ```
-   > - macOS 上脚本会将 `linkswift-host` 安装至 `~/Library/Application Support/LinkSwift/bin/`，重新编译引擎后请再次执行注册脚本更新副本。  
-   > - Windows 可在 PowerShell 运行 `./engine/scripts/install-host.ps1 <扩展ID> -Browser all`。
+   > - macOS 上脚本会将 `linkswift-host` 复制至 `~/Library/Application Support/LinkSwift/bin/`，重新编译引擎后请再次执行注册脚本更新副本。
+   > - 使用「选择下载目录」功能时，macOS 依赖系统 `osascript`，Windows 依赖 Shell/PowerShell 目录弹窗，Linux 需在图形会话中安装 `zenity`、`kdialog` 或 `qarma`。
+   > - 每次切换 `dist-classroom` 与 `dist-live` 或移动扩展目录导致扩展 ID 变化时，请用当前 ID 重新注册（或确认两者的 ID 均在 `allowed_origins` 中）。
 4. 在浏览器打开终端输出的 `MockDrive` 地址，勾选文件并点击页内 `LinkSwift` 按钮，即可在 Popup / Side Panel 查看实时分片下载进度与外部导出功能。
 
 ---
 
 ## 五、端到端自动化验收（E2E）
 
-在 macOS 上，`npm run test:e2e` 默认自动使用 `/Applications/ego lite.app`（以 `--headless=new` 及隔离临时配置运行，不改动日常浏览器数据）：
+`npm run test:e2e` 会通过 `pretest:e2e` 自动重建 `classroom`、`live` 扩展包与本机 `linkswift-host` 二进制。测试运行时自动创建隔离的临时 `HOME` / `XDG_CONFIG_HOME`、临时配置目录及动态 `org.linkswift.e2e_<uuid>` 宿主名，**不会改写用户的日常浏览器数据或系统 Native Messaging 注册清单**：
 
 ```sh
-npm run build:classroom
-npm run build:engine
-npm run test:e2e
-```
-
-在 Linux 上默认使用 Playwright Chromium（可通过 `LINKSWIFT_E2E_BROWSER=chrome` 指定本机 Chrome，或加 `LINKSWIFT_E2E_HEADED=1` 打开可视化窗口）：
-
-```sh
+# 默认使用 Playwright 内置 Chromium
 export NPM_CONFIG_CACHE="$PWD/.cache/npm"
 export PLAYWRIGHT_BROWSERS_PATH="$PWD/.cache/ms-playwright"
 npm exec -- playwright install chromium
-npm run build:classroom
-npm run build:engine
-LINKSWIFT_E2E_BROWSER=chromium npm run test:e2e
+npm run test:e2e
+
+# macOS 可选使用本地 /Applications/ego lite.app（无头模式）
+LINKSWIFT_E2E_BROWSER=ego npm run test:e2e
+# 可视化调试可追加 LINKSWIFT_E2E_HEADED=1
 ```
+
+> 注：Chrome 137+ 正式版限制 `--load-extension` 侧载，请使用 Playwright `chromium` 或 macOS `ego`。
 
 ---
 
@@ -222,9 +234,11 @@ LINKSWIFT_E2E_BROWSER=chromium npm run test:e2e
 默认情况下 `engine/bin/linkswift-host` 以 Native Messaging `stdio` 模式运行。若需脱离浏览器调试本地接口，可手动启用受限回环调试模式（默认关闭）：
 
 ```sh
-./engine/bin/linkswift-host --debug-http 127.0.0.1:8765
+./engine/bin/linkswift-host --debug-http 127.0.0.1:8765 \
+  --debug-origin http://127.0.0.1:3000
 ```
 
 - 启动时仅在 `stderr` 打印一次随机生成的 Bearer 密钥；
-- `POST /v1/rpc` 需携带 `Authorization: Bearer <token>`；
-- `GET /v1/events` 升级为 WebSocket 后须在 3 秒内发送 `{"type":"auth","token":"<token>"}` 才可订阅任务进度。
+- 服务端严格校检请求 `Host` 必须为 `127.0.0.1:<port>`，且必须携带唯一 `Origin` 头（未传 `--debug-origin` 时仅放行 `chrome-extension://<32位ID>`，传入后仅放行白名单源）；
+- `POST /v1/rpc` 需携带 `Authorization: Bearer <token>`（例如 `curl -H "Host: 127.0.0.1:8765" -H "Origin: http://127.0.0.1:3000" -H "Authorization: Bearer <token>" -H "Content-Type: application/json" -d '{"v":1,"id":"...","op":"list"}' http://127.0.0.1:8765/v1/rpc`）；
+- `GET /v1/events` 升级为 WebSocket 后须在 3 秒内发送 `{"type":"auth","token":"<token>"}` 才可订阅任务进度，并附带服务端心跳与空闲超时清理。
