@@ -1,10 +1,12 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { expect, it } from 'vitest';
+import classroom from '../../manifest/classroom.json';
 
 const extensionId = 'abcdefghijklmnopabcdefghijklmnop';
 const manifest = 'org.linkswift.engine.json';
@@ -27,13 +29,15 @@ it.skipIf(process.platform === 'win32').each(['Darwin', 'Linux'])('registers the
       mode: 0o700,
     });
     const profile = join(root, 'browser "profile"');
-    const register = (...args: string[]) => execFileSync('bash', [script, ...args, extensionId], {
+    const registerId = (id: string, ...args: string[]) => execFileSync('bash', [script, ...args, id], {
       env: {
         ...process.env, HOME: home, PATH: commands + delimiter + process.env.PATH,
         CHROME_CONFIG_HOME: join(root, 'browser config'), LINKSWIFT_XATTR_LOG: xattrLog,
       },
       encoding: 'utf8',
+      stdio: 'pipe',
     });
+    const register = (...args: string[]) => registerId(extensionId, ...args);
     const profileManifest = join(profile, 'NativeMessagingHosts', manifest);
     const support = join(home, 'Library', 'Application Support');
     const expectedPath = platform === 'Darwin' ? join(support, 'LinkSwift', 'bin', 'linkswift-host') : binary;
@@ -60,6 +64,28 @@ it.skipIf(process.platform === 'win32').each(['Darwin', 'Linux'])('registers the
       for (const offset of [0, 3]) {
         expect(xattrArgs.slice(offset, offset + 2)).toEqual(['-d', 'com.apple.quarantine']);
         expect(xattrArgs[offset + 2]).toMatch(/\/LinkSwift\/bin\/\.linkswift-host\.[^/]+$/);
+      }
+
+      const classroomId = createHash('sha256').update(Buffer.from(classroom.key, 'base64'))
+        .digest('hex').slice(0, 32).replace(/./g, (hex) => String.fromCharCode(97 + parseInt(hex, 16)));
+      const egoManifest = join(support, 'Citro Labs', 'ego lite', 'NativeMessagingHosts', manifest);
+      const origins = (file: string) => JSON.parse(readFileSync(file, 'utf8')).allowed_origins;
+      const liveOrigin = `chrome-extension://${extensionId}/`;
+      const classroomOrigin = `chrome-extension://${classroomId}/`;
+      for (const browser of ['ego', 'all']) {
+        const hint = registerId(classroomId, '--browser', browser);
+        expect(hint).toContain('/packages/extension/dist-classroom\n');
+        expect(origins(chromeManifest)).toEqual([liveOrigin, classroomOrigin]);
+        expect(origins(egoManifest)).toEqual([classroomOrigin]);
+      }
+      expect(register('--browser', 'ego')).toContain('/packages/extension/dist-live\n');
+      expect(origins(chromeManifest)).toEqual([liveOrigin, classroomOrigin]);
+      expect(origins(egoManifest)).toEqual([classroomOrigin, liveOrigin]);
+
+      for (const invalid of ['{', '{"allowed_origins":["*"]}']) {
+        writeFileSync(chromeManifest, invalid);
+        expect(() => register('--browser', 'ego')).toThrow(/Cannot preserve allowed_origins/);
+        expect(readFileSync(chromeManifest, 'utf8')).toBe(invalid);
       }
     }
   } finally {

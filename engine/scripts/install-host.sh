@@ -99,8 +99,35 @@ json_string() {
   printf '"%s"' "$value"
 }
 
+merge_origins() {
+  if ! command -v node >/dev/null; then
+    printf 'Node.js is required to preserve allowed_origins. Leaving %s unchanged.\n' "$1" >&2
+    return 1
+  fi
+  node --input-type=module - "$1" "$extension_id" <<'NODE'
+import { readFileSync } from 'node:fs';
+const [file, id] = process.argv.slice(2);
+try {
+  const { allowed_origins: existing } = JSON.parse(readFileSync(file, 'utf8'));
+  if (!Array.isArray(existing) || !existing.every(origin =>
+    typeof origin === 'string' && /^chrome-extension:\/\/[a-p]{32}\/$/.test(origin))) {
+    throw new Error('Invalid allowed_origins');
+  }
+  console.log(JSON.stringify([...new Set([...existing, `chrome-extension://${id}/`])]));
+} catch (error) {
+  console.error(`Cannot preserve allowed_origins in ${file}: ${error.message}. Manifest unchanged.`);
+  process.exitCode = 1;
+}
+NODE
+}
+
 write_manifest() {
   local destination=$1
+  local manifest="$destination/org.linkswift.engine.json"
+  local origins="[\"chrome-extension://$extension_id/\"]"
+  if [[ "${2:-}" == merge && -e "$manifest" ]]; then
+    origins=$(merge_origins "$manifest")
+  fi
   mkdir -p -- "$destination"
   temporary=$(mktemp "$destination/.org.linkswift.engine.XXXXXX")
   cat > "$temporary" <<EOF
@@ -109,10 +136,9 @@ write_manifest() {
   "description": "LinkSwift download engine",
   "path": $(json_string "$installed_binary"),
   "type": "stdio",
-  "allowed_origins": ["chrome-extension://$extension_id/"]
+  "allowed_origins": $origins
 }
 EOF
-  local manifest="$destination/org.linkswift.engine.json"
   mv -f -- "$temporary" "$manifest"
   temporary=
   printf '%s\n' "$manifest"
@@ -130,15 +156,19 @@ if [[ "$browser" == ego || ( "$browser" == all && -n "$ego_dir" ) ]]; then
     printf 'The ego lite host location is available on macOS.\n' >&2
     exit 1
   fi
-  write_manifest "$ego_dir"
-fi
-if [[ "$browser" == all || "$browser" == chrome || ( "$browser" == ego && -n "$ego_dir" ) ]]; then
+  # ego lite also reads Chrome's registration. Keep each browser's existing grants separate.
+  write_manifest "$ego_dir" merge
+  write_manifest "$chrome_dir" merge
+elif [[ "$browser" == all || "$browser" == chrome ]]; then
   write_manifest "$chrome_dir"
 fi
 if [[ "$browser" == all || "$browser" == chromium ]]; then
   write_manifest "$chromium_dir"
 fi
 if [[ "$browser" == ego || ( "$browser" == all && -n "$ego_dir" ) ]]; then
+  # The classroom manifest pins its ID with a public key. Live unpacked IDs depend on the path.
+  profile=live
+  if [[ "$extension_id" == lakgfcambkjdcmijdbbphbnjicfcgpfo ]]; then profile=classroom; fi
   printf '\nego lite: open chrome://extensions, enable Developer mode, then click Load unpacked and select:\n%s\n' \
-    "${engine_dir%/*}/packages/extension/dist-classroom"
+    "${engine_dir%/*}/packages/extension/dist-$profile"
 fi

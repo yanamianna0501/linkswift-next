@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "checkJs": true,
+    "noImplicitAny": false,
+    "types": ["node"]
+  },
+  "include": [
+    "scripts/**/*",
+    "engine/scripts/**/*",
+    "engine/test/**/*",
+    "packages/*/scripts/**/*",
+    "mock-drive/**/*",
+    "eslint.config.mjs"
+  ],
+  "exclude": ["**/node_modules", "**/dist*"]
+}

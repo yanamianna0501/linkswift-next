@@ -1,6 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
+  statSync, writeFileSync,
+} from 'node:fs';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -12,6 +15,7 @@ const archive = join(stage, name + '.zip');
 const bin = join(bundle, 'engine', 'bin');
 const scripts = join(bundle, 'engine', 'scripts');
 
+/** @param {string} command @param {string[]} args @param {import('node:child_process').SpawnSyncOptions} options */
 function run(command, args, options) {
   const result = spawnSync(command, args, { stdio: 'inherit', ...options });
   if (result.error) throw result.error;
@@ -19,25 +23,53 @@ function run(command, args, options) {
 }
 
 function packageZip() {
+  const unpacked = join(stage, 'unpacked');
   const entries = ['extension', 'engine', 'install-host.bat', 'README-WINDOWS.txt'];
+  const options = { cwd: bundle, env: {
+    ...process.env, LINKSWIFT_BUNDLE_ARCHIVE: archive, LINKSWIFT_BUNDLE_UNPACKED: unpacked,
+  } };
   const tools = [
-    ['zip', ['-qr', archive, ...entries]],
-    ...(process.platform === 'win32' ? [['powershell.exe', [
-      '-NoProfile', '-Command', 'Compress-Archive -Path * -DestinationPath $env:LINKSWIFT_BUNDLE_ARCHIVE -ErrorAction Stop',
-    ]]] : []),
-    ['python3', ['-m', 'zipfile', '-c', archive, ...entries]],
+    () => {
+      run('zip', ['-qr', archive, ...entries], options);
+      run('unzip', ['-q', archive, '-d', unpacked], options);
+    },
   ];
-  for (const [command, args] of tools) {
-    try {
-      run(command, args, { cwd: bundle, env: { ...process.env, LINKSWIFT_BUNDLE_ARCHIVE: archive } });
-      return true;
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
+  if (process.platform === 'win32') {
+    tools.push(() => run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', [
+      "$ErrorActionPreference = 'Stop'",
+      'Compress-Archive -Path * -DestinationPath $env:LINKSWIFT_BUNDLE_ARCHIVE',
+      'Expand-Archive -LiteralPath $env:LINKSWIFT_BUNDLE_ARCHIVE -DestinationPath $env:LINKSWIFT_BUNDLE_UNPACKED',
+    ].join('; ')], options));
   }
-  return false;
+  tools.push(() => {
+    run('python3', ['-m', 'zipfile', '-c', archive, ...entries], options);
+    run('python3', ['-m', 'zipfile', '-e', archive, unpacked], options);
+  });
+  for (const roundTrip of tools) {
+    try {
+      roundTrip();
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+      // zip may have succeeded before discovering that unzip is unavailable.
+      rmSync(archive, { force: true });
+      continue;
+    }
+    if (!statSync(archive).size) throw new Error('Empty ZIP archive');
+    for (const entry of readdirSync(bundle, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const source = join(entry.parentPath, entry.name);
+      const path = relative(bundle, source);
+      if (!readFileSync(source).equals(readFileSync(join(unpacked, path)))) {
+        throw new Error(`ZIP verification failed for ${path}`);
+      }
+    }
+    return;
+  }
+  throw new Error('ZIP creation and verification require zip + unzip, PowerShell or python3');
 }
 
+const previous = join(stage, 'previous');
+let keepBackup = false;
 try {
   mkdirSync(bin, { recursive: true });
   mkdirSync(scripts, { recursive: true });
@@ -47,18 +79,25 @@ try {
     env: {
       ...process.env,
       GOCACHE: process.env.GOCACHE || join(root, '.cache', 'go-build'),
+      GOPATH: process.env.GOPATH || join(root, '.cache', 'gopath'),
+      GOMODCACHE: process.env.GOMODCACHE || join(root, '.cache', 'gomod'),
       GOOS: 'windows',
       GOARCH: 'amd64',
       CGO_ENABLED: '0',
     },
   });
+  if (!statSync(join(bin, 'linkswift-host.exe')).size) throw new Error('Empty Windows host');
 
   const npm = process.env.npm_execpath;
   if (npm) run(process.execPath, [npm, 'run', 'build:live'], { cwd: root });
   else if (process.platform === 'win32') run('cmd.exe', ['/d', '/c', 'npm run build:live'], { cwd: root });
   else run('npm', ['run', 'build:live'], { cwd: root });
 
-  cpSync(join(root, 'packages', 'extension', 'dist-live'), join(bundle, 'extension'), { recursive: true });
+  const extension = join(root, 'packages', 'extension');
+  cpSync(join(extension, 'dist-live'), join(bundle, 'extension'), { recursive: true });
+  if (!readFileSync(join(extension, 'manifest', 'live.json')).equals(readFileSync(join(bundle, 'extension', 'manifest.json')))) {
+    throw new Error('Bundled manifest does not match the live profile');
+  }
   copyFileSync(join(engine, 'scripts', 'install-host.ps1'), join(scripts, 'install-host.ps1'));
   const wrapper = readFileSync(join(engine, 'scripts', 'install-host.bat'), 'utf8');
   writeFileSync(join(bundle, 'install-host.bat'), wrapper.replace(/\r?\n/g, '\r\n'));
@@ -75,15 +114,22 @@ try {
     '',
   ].join('\r\n'));
 
-  const zipped = packageZip();
+  packageZip();
   const output = join(root, name);
-  const zipOutput = output + '.zip';
-  rmSync(output, { recursive: true, force: true });
-  renameSync(bundle, output);
-  rmSync(zipOutput, { force: true });
-  if (zipped) renameSync(archive, zipOutput);
-  console.log(`Created ${name}/`);
-  console.log(zipped ? `Created ${name}.zip` : 'ZIP skipped: zip, Compress-Archive and python3 were unavailable.');
+  if (existsSync(output)) renameSync(output, previous);
+  try {
+    renameSync(bundle, output);
+    // Same filesystem: replace the old ZIP in one rename, never unlink it first.
+    renameSync(archive, output + '.zip');
+  } catch (error) {
+    keepBackup = existsSync(previous);
+    if (!existsSync(bundle)) renameSync(output, bundle);
+    if (keepBackup) renameSync(previous, output);
+    keepBackup = false;
+    throw error;
+  }
+  console.log(`Created ${name}/ and verified ${name}.zip`);
 } finally {
-  rmSync(stage, { recursive: true, force: true });
+  if (keepBackup) console.error(`Rollback failed. Previous bundle retained at ${previous}`);
+  else rmSync(stage, { recursive: true, force: true });
 }
