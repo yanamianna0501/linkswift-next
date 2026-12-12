@@ -35,7 +35,7 @@
 
 ### 1. 网盘页内注入与批量下载弹窗
 
-在支持的网盘页面工具栏内通过 **Closed Shadow DOM** 注入 `LinkSwift` 入口；单文件一键触发下载或自动复制回退，多文件展开紧凑勾选列表。所有文件名均以纯 `textContent` 渲染（下图中 `<img src=x onerror=window.__xss=1>` 按字面量安全显示，彻底杜绝 DOM XSS）。
+在支持的网盘页面工具栏内通过 **Closed Shadow DOM** 注入 `LinkSwift` 入口；单文件一键触发下载，未连接下载器时可回退到复制直链。含访问令牌的直链需要确认。多文件按批次展示取链结果，可暂停、继续或停止后续解析，也可先下载已经解析的文件。所有文件名均以纯 `textContent` 渲染（下图中 `<img src=x onerror=window.__xss=1>` 按字面量安全显示，彻底杜绝 DOM XSS）。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/batch-modal-dark.png" />
@@ -45,7 +45,7 @@
 
 ### 2. 侧边栏实时下载队列与分片详情
 
-内置独立 Popup 与 Side Panel，以 **4 Hz** 刷新下载进度、速率、剩余时间与分片计数，支持暂停 / 继续 / 取消与分页查看每个分片的字节区间、传输状态和重试次数。
+内置独立 Popup 与 Side Panel，通过扩展端口接收增量更新，显示下载进度、速率、剩余时间与分片计数，支持暂停 / 继续 / 取消与分页查看每个分片的字节区间、传输状态和重试次数。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/queue-chunks-dark.png" />
@@ -81,7 +81,7 @@
 flowchart LR
   subgraph Browser["Chrome / Chromium (MV3)"]
     CS["Content Script\nClosed Shadow DOM 工具条与批量弹窗"]
-    UI["Popup / Side Panel\n4 Hz 队列 · 分片详情 · 设置中心"]
+    UI["Popup / Side Panel\n增量队列 · 分片详情 · 设置中心"]
     SW["Service Worker\n9+1 适配器 · chrome.cookies · 路由调度"]
     CS <--> SW
     UI <--> SW
@@ -98,7 +98,16 @@ flowchart LR
 - **最小权限隔离**：取消 `unsafeWindow.SL` 全局暴露与 `@connect *` 宽泛声明，提供 `classroom`（严格限定 `127.0.0.1/*`）与 `live`（仅列出 9 家目标网盘精确域名，并将 `http://127.0.0.1/*` 设为可选权限，在保存或测试本地 RPC / 调试通道时按需授权）双构建配置。
 - **DOM XSS 防护**：注入界面采用 **Closed Shadow DOM** 与纯 DOM API（`textContent` / `URL` 协议白名单校验），移除 `new Function` 动态执行与第三方外部 CDN 运行时依赖。
 - **凭证安全与日志脱敏**：后台 Service Worker 通过 `chrome.cookies` 安全提取包括 `HttpOnly` 在内的受控会话凭证，日志模块自动脱敏 `Cookie`、`Authorization` 与签名参数。
-- **流式体验闭环**：默认采用**自动模式**——优先推送至已配置的外部下载器，其次使用已连接的 Go 下载引擎，若均不可用则自动复制直链至剪贴板（写入受限时展示手动复制框）；亦可在设置中显式切换为 Go 引擎或浏览器下载，并可在页内按行点击「复制命令」生成 `curl` / `aria2c` CLI 命令。
+- **流式体验闭环**：默认采用**自动模式**——优先推送至已配置的外部下载器，其次使用已连接的 Go 下载引擎，若均不可用则自动复制普通直链至剪贴板（写入受限时展示手动复制框）；亦可在设置中显式切换为 Go 引擎或浏览器下载，并可在页内按行点击「复制命令」生成 `curl` / `aria2c` CLI 命令。
+
+#### 批量解析、复制与恢复下载
+
+- **大文件夹**。百度个人网盘和阿里云盘先枚举目录，再分批获取直链。阿里云盘每批最多 3 个文件，夸克和 UC 每批最多 15 个文件，相邻批次至少间隔 1 秒。暂停会等待当前批次返回，停止会保留已经显示的结果。关闭弹窗会停止后续解析，已提交的下载继续运行。
+- **复制确认**。直链含可识别的访问令牌参数，或导出的命令包含 Cookie、Authorization 时，扩展会先提示。确认后才把对应文本发到页内工具栏。剪贴板和终端可能保留复制内容，请勿分享。扩展无需读取系统剪贴板。
+- **跨重启续传**。在同一浏览器配置中打开下载队列，扩展会按任务 ID 向已连接的 Go 引擎查询断点。打开原网盘页面并登录，分享文件请打开原分享地址，再点击「继续」。网盘要求重新授权或重新勾选文件时，先在原页完成操作。能否复用已有分片取决于引擎对源文件、强 ETag 与本地分片的校验。
+- **直链过期**。支持刷新直链的网盘在引擎报告 `AUTH_EXPIRED` 且原标签页仍可用时，每个任务最多自动刷新一次。仍然失败时，请检查登录状态后手动继续。
+- **数据留存**。仅为普通窗口中的未完成引擎任务保留本地恢复索引，包括任务 ID、文件信息、网盘来源、保存路径和必要的文件标识。分享页地址以 SHA-256 摘要匹配。索引不保存下载直链、Cookie、授权头或分享令牌。完成和取消时删除索引，失败任务保留以便重试。当前会话最多保留 1,024 条完成或取消记录，每次显示 50 条。
+- **进度更新**。下载中的普通进度按 500 ms 合并写入会话存储，每次只写变化的任务。暂停、失败、完成等状态切换立即保存。侧边栏和弹窗打开时先读取队列快照，之后只接收发生变化的任务。
 
 ### 2. Go 高并发流式本地下载引擎（替代浏览器内存 Blob 拼装）
 - **按需拉起、零常驻端口**：默认经 **Chrome Native Messaging**（`stdin`/`stdout` 4 字节小端长度前缀 + JSON）通信；仅在手动传入 `--debug-http` 时启用受限回环调试通道（`127.0.0.1` 绑定 + 启动随机 Bearer Secret + `Origin`/`Host` 校验）。
@@ -240,5 +249,5 @@ LINKSWIFT_E2E_BROWSER=ego npm run test:e2e
 
 - 启动时仅在 `stderr` 打印一次随机生成的 Bearer 密钥；
 - 服务端严格校检请求 `Host` 必须为 `127.0.0.1:<port>`，且必须携带唯一 `Origin` 头（未传 `--debug-origin` 时仅放行 `chrome-extension://<32位ID>`，传入后仅放行白名单源）；
-- `POST /v1/rpc` 需携带 `Authorization: Bearer <token>`（例如 `curl -H "Host: 127.0.0.1:8765" -H "Origin: http://127.0.0.1:3000" -H "Authorization: Bearer <token>" -H "Content-Type: application/json" -d '{"v":1,"id":"...","op":"list"}' http://127.0.0.1:8765/v1/rpc`）；
+- `POST /v1/rpc` 需携带 `Authorization: Bearer <token>`（例如 `curl -H "Host: 127.0.0.1:8765" -H "Origin: http://127.0.0.1:3000" -H "Authorization: Bearer <token>" -H "Content-Type: application/json" -d '{"v":1,"id":"e5e58bea-f856-44f5-a294-aa8ac3bd1a19","op":"get","jobId":"379aad94-bb70-465c-aa6b-000061d93523"}' http://127.0.0.1:8765/v1/rpc`）。将 `jobId` 换成实际任务 ID，示例 ID 未命中时返回 `NOT_FOUND`。
 - `GET /v1/events` 升级为 WebSocket 后须在 3 秒内发送 `{"type":"auth","token":"<token>"}` 才可订阅任务进度，并附带服务端心跳与空闲超时清理。

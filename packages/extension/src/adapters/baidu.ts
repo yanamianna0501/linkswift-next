@@ -116,7 +116,9 @@ async function listFolder(file: Selection, token: string, ctx: AdapterContext, b
   return output
 }
 
-async function home(files: Selection[], token: string, ctx: AdapterContext): Promise<Resolution[]> {
+async function expand(files: Selection[], ctx: AdapterContext) {
+  const token = str(ctx.storage?.baidu_access_token)
+  if (!token || isShare(ctx)) return files
   const budget = { pages: 0, entries: 0 }
   const queue: (Selection | Resolution)[] = []
   for (const file of files) {
@@ -130,6 +132,11 @@ async function home(files: Selection[], token: string, ctx: AdapterContext): Pro
     } catch (error) { queue.push(failure(file, error)) }
   }
 
+  return queue
+}
+
+async function home(files: Selection[], token: string, ctx: AdapterContext): Promise<Resolution[]> {
+  const queue = await expand(files, ctx)
   const pending = queue.filter((item): item is Selection => !('source' in item))
   const resolved = new Map<string, Resolution>()
   const unique = Array.from(new Map(pending.map(file => [file.id, file])).values())
@@ -196,6 +203,7 @@ async function share(files: Selection[], token: string, ctx: AdapterContext): Pr
 
 export const baidu: Adapter = {
   capabilities: { share: true, refresh: true },
+  expand,
   async resolve(files, ctx) {
     if (!files.length) return []
     const token = str(ctx.storage?.baidu_access_token)

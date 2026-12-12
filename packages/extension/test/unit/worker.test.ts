@@ -525,6 +525,136 @@ describe('native IPC and the queue', () => {
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ op: 'subscribe', afterSeq: '2' }));
   });
 
+  it('rebinds only a matching share on cold start, without persisting share credentials', async () => {
+    const origin = 'http://127.0.0.1:1234';
+    const route = detectRoute(origin + '/ui/quark/share?shareId=private')!;
+    const source = { url: origin + '/file?ticket=private', headers: [], cookies: [] };
+    const storage = { session: area(), local: area() };
+    const query = vi.fn().mockResolvedValue([{ id: 17, url: origin + '/ui/quark/share?shareId=other' }]);
+    vi.stubGlobal('chrome', { storage, tabs: { query } });
+    const send = vi.fn(async (request: Request): Promise<Reply> => ({
+      v: 1, id: request.id, ok: true, snapshot: request.op === 'resume' ? snapshot('3') : snapshot('2', 'paused'),
+    }));
+    const refresh = vi.fn(async () => source);
+    const create = () => new JobQueue(async () => ({ send, close: vi.fn() }), refresh);
+    await create().submit(route, 1, jobId, {
+      id: 'file', name: 'name', size: '1', meta: { stoken: 'private', share_fid_token: 'private', pwd_id: 'private' },
+    }, source);
+    expect(JSON.stringify(storage.local.state)).not.toContain('private');
+    expect(Object.keys(storage.local.state)).toEqual(['linkswift.resume.' + jobId]);
+    storage.session = area();
+    const cold = create();
+    expect(await cold.control(jobId, 'resume')).toBe(false);
+    expect(await cold.list()).toMatchObject([{ problem: 'source', snapshot: { phase: 'paused' } }]);
+    expect(refresh).not.toHaveBeenCalled();
+    query.mockResolvedValue([{ id: 18, url: route.page.href }]);
+    expect(await cold.control(jobId, 'resume')).toBe(true);
+    expect(refresh).toHaveBeenCalledWith(expect.anything(), 18, expect.objectContaining({ meta: {} }));
+    expect(send.mock.calls.filter(([request]) => request.op === 'submit')).toHaveLength(1);
+    await cold.event({ v: 1, event: 'progress', snapshot: snapshot('4', 'completed') });
+    expect(storage.local.state).toEqual({});
+  });
+
+  it('coalesces progress by job and immediately commits transitions without rewriting history', async () => {
+    vi.useFakeTimers();
+    try {
+      const ids = Array.from({ length: 256 }, () => crypto.randomUUID());
+      const rows = ids.map((id, i) => ({
+        spec: { jobId: id, provider: 'mockdrive', fileName: 'f', fileId: String(i) },
+        snapshot: { ...snapshot('1', i < 16 ? 'downloading' : 'completed'), jobId: id },
+        providerTab: 1, mode: 'home', origin: 'http://127.0.0.1:1234', path: '/ui/mockdrive/home', fileMeta: {},
+      }));
+      const session = area({ 'linkswift.jobs': rows });
+      const local = area();
+      vi.stubGlobal('chrome', { storage: { local, session } });
+      const send = vi.fn(async (request: Request): Promise<Reply> => ({
+        v: 1, id: request.id, ok: true, snapshot: { ...snapshot('1'), jobId: 'jobId' in request ? request.jobId : jobId },
+      }));
+      const queue = new JobQueue(async () => ({ send, close: vi.fn() }), async () => null);
+      const update = vi.fn();
+      const stop = await queue.watch(update);
+      expect(update.mock.calls[0][0].jobs).toHaveLength(256);
+      expect(session.state).not.toHaveProperty('linkswift.jobs');
+      session.set.mockClear();
+      local.set.mockClear();
+      update.mockClear();
+      for (const seq of ['2', '3', '4', '5']) {
+        for (const id of ids.slice(0, 16)) {
+          await queue.event({ v: 1, event: 'progress', snapshot: { ...snapshot(seq), jobId: id } });
+        }
+        await vi.advanceTimersByTimeAsync(250);
+      }
+      expect(session.set).toHaveBeenCalledTimes(2);
+      expect(local.set).not.toHaveBeenCalled();
+      expect(update).toHaveBeenCalledTimes(4);
+      for (const [delta] of update.mock.calls) expect(delta.jobs).toHaveLength(16);
+      for (const [changes] of session.set.mock.calls) expect(Object.keys(changes)).toEqual(ids.slice(0, 16).map((id) => 'linkswift.job.' + id));
+      const latest = { ...snapshot('6', 'paused'), jobId: ids[0] };
+      await queue.event({ v: 1, event: 'progress', snapshot: latest });
+      expect(session.set.mock.lastCall![0]).toEqual({ ['linkswift.job.' + ids[0]]: expect.objectContaining({ snapshot: latest }) });
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops after one expired-link renewal and never renews a canceled job', async () => {
+    const route = detectRoute('http://127.0.0.1:1234/ui/mockdrive/home')!;
+    const source = { url: route.page.origin + '/file', headers: [], cookies: [] };
+    const expired = (seq: string): Snapshot => ({ ...snapshot(seq, 'needs_source'), error: 'AUTH_EXPIRED' });
+    const storage = { local: area(), session: area() };
+    const query = vi.fn();
+    vi.stubGlobal('chrome', { storage, tabs: { get: async () => ({ url: route.page.href }), query } });
+    const send = vi.fn(async (request: Request): Promise<Reply> => ({
+      v: 1, id: request.id, ok: true, snapshot: request.op === 'resume' ? expired('3') :
+        request.op === 'cancel' ? snapshot('4', 'canceled') : snapshot('1'),
+    }));
+    const refresh = vi.fn(async () => source);
+    const create = () => new JobQueue(async () => ({ send, close: vi.fn() }), refresh);
+    const queue = create();
+    await queue.submit(route, 1, jobId, { id: 'file', name: 'sample', size: '1' }, source);
+    await queue.event({ v: 1, event: 'progress', snapshot: expired('2') });
+    await vi.waitFor(async () => expect(await queue.list()).toMatchObject([{ snapshot: expired('3') }]));
+    await create().event({ v: 1, event: 'progress', snapshot: expired('4') });
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(send.mock.calls.filter(([request]) => request.op === 'resume')).toHaveLength(1);
+    expect(query).not.toHaveBeenCalled();
+
+    storage.local = area();
+    storage.session = area();
+    const waiting = Promise.withResolvers<typeof source>();
+    refresh.mockReturnValueOnce(waiting.promise);
+    const next = create();
+    await next.submit(route, 1, jobId, { id: 'file', name: 'sample', size: '1' }, source);
+    await next.event({ v: 1, event: 'progress', snapshot: expired('2') });
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+    expect(await next.control(jobId, 'cancel')).toBe(true);
+    waiting.resolve(source);
+    await new Promise((done) => setTimeout(done, 0));
+    expect(send.mock.calls.filter(([request]) => request.op === 'resume')).toHaveLength(1);
+  });
+
+  it('rolls back an unsubmitted job on persistence failure but keeps an acknowledged download', async () => {
+    const route = detectRoute('http://127.0.0.1:1234/ui/mockdrive/home')!;
+    const source = { url: route.page.origin + '/file', headers: [], cookies: [] };
+    const storage = { local: area(), session: area() };
+    vi.stubGlobal('chrome', { storage });
+    const send = vi.fn(async (request: Request): Promise<Reply> => ({
+      v: 1, id: request.id, ok: true, snapshot: snapshot('1', 'failed'),
+    }));
+    const queue = new JobQueue(async () => ({ send, close: vi.fn() }), async () => null);
+    const submit = () => queue.submit(route, 1, jobId, { id: 'file', name: 'sample', size: '1' }, source);
+    storage.session.set.mockRejectedValueOnce(new Error('quota'));
+    expect(await submit()).toBe('storage');
+    expect(send).not.toHaveBeenCalled();
+    expect(storage.local.state).toEqual({});
+    expect(await queue.list()).toEqual([]);
+    storage.session.set.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('quota'));
+    expect(await submit()).toBe('submitted');
+    expect(await queue.list()).toMatchObject([{ id: jobId, problem: 'storage' }]);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it('keeps the newest sequence, re-subscribes after disconnect, and persists snapshots without sources', async () => {
     const storage = area();
     vi.stubGlobal('chrome', { storage: { session: storage } });

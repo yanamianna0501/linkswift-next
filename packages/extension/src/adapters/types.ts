@@ -58,6 +58,7 @@ export interface AdapterContext extends ResolveOptions {
 
 export interface Adapter {
   capabilities: { share: boolean; refresh: boolean }
+  expand?(files: Selection[], ctx: AdapterContext): Promise<(Selection | Resolution)[]>
   resolve(files: Selection[], ctx: AdapterContext): Promise<Resolution[]>
   cleanupTempFiles?(files: TempSaved[], ctx: AdapterContext): Promise<void>
 }

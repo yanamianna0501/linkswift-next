@@ -110,6 +110,13 @@ async function providerContext(
   };
 }
 
+// Expand once so folder budgets and relative paths span the entire selection.
+export async function expandSelection(route: Route, tab: number, projection: Projection, files: Selection[], fetcher: typeof fetch) {
+  const expand = adapters[route.provider].expand;
+  if (!expand || !files.some((file) => file.folder)) return files;
+  return expand(files, await providerContext(route, tab, projection, fetcher, {}));
+}
+
 export async function resolveProvider(
   route: Route, tabId: number, listing: Projection, files: Selection[], fetcher: typeof fetch, options: ResolveOptions = {},
 ) {

@@ -24,7 +24,9 @@ async function worker(path = '/ui/mockdrive/home') {
     get: async (key: string | string[] | null) => structuredClone(key === null ? data :
       Object.fromEntries((Array.isArray(key) ? key : [key]).map((name) => [name, data[name]]))),
     set: async (updates: Record<string, unknown>) => Object.assign(data, structuredClone(updates)),
-    remove: async (keys: string[]) => { for (const key of keys) delete data[key]; },
+    remove: async (keys: string | string[]) => {
+      for (const key of Array.isArray(keys) ? keys : [keys]) delete data[key];
+    },
   };
   const page = { id, frameId: 0, tab: { id: 1 }, documentId: 'doc', url: origin + path } as chrome.runtime.MessageSender;
   const popup = { id, url: 'chrome-extension://' + id + '/popup.html' };
@@ -117,6 +119,52 @@ describe('worker row recovery', () => {
     const args = vi.mocked(resolveProvider).mock.lastCall!;
     expect(args[2].share.pwd_id).toBe('share');
     expect(args[3][0].meta).toMatchObject({ stoken: 'fresh', share_fid_token: 'fresh-ticket' });
+  });
+
+  it('withholds credentials from page replies until an explicit copy confirmation', async () => {
+    const { resolve, send, popup, page } = await worker();
+    const plain = result(file('plain'));
+    const restricted = result(file('protected'));
+    restricted.source!.url += '&Access_Token=private';
+    const { rowIds } = await resolve(plain, restricted);
+    const copy = { type: 'copy_direct', rowIds } as const;
+    expect(await send(copy)).toEqual({ ok: true, links: { sensitive: true, requiresHeaders: false } });
+    expect(await send({ ...copy, confirmed: true }, { ...page, documentId: 'moved' })).toMatchObject({ ok: false });
+    expect(await send({ ...copy, confirmed: true })).toMatchObject({
+      links: { copy: plain.source!.url + '\n' + restricted.source!.url },
+    });
+    expect(await send({ type: 'copy_cli', rowId: rowIds[1] })).toEqual({ ok: true, sensitive: true });
+
+    const cookie = result(file('cookie'));
+    cookie.requiredHeaders = ['cookie'];
+    cookie.source!.cookies = [{ name: 'session', value: 'private' }];
+    const { rowIds: [rowId] } = await resolve(cookie);
+    expect(await send({ type: 'copy_cli', rowId })).toEqual({ ok: true, sensitive: true });
+    expect(await send({ type: 'copy_cli', rowId, confirmed: true })).toMatchObject({ copy: expect.stringContaining('session=private') });
+    await send({ type: 'settings.update', patch: { forwardCredentials: 'never' } }, popup);
+    expect(await send({ type: 'copy_cli', rowId })).toMatchObject({ copy: expect.not.stringContaining('private') });
+  });
+
+  it('resumes page-bound batches after worker restart and discards only unresolved pages on stop', async () => {
+    const { restart, data, send, page } = await worker();
+    const files = Array.from({ length: 205 }, (_, index) => ({ ...file(String(index)), meta: { downloadUrl: 'private' } }));
+    vi.mocked(loadProjection).mockResolvedValueOnce({ files, storage: {}, share: {} });
+    vi.mocked(resolveProvider).mockImplementation(async (_route, _tab, _projection, group) => group.map((item) => result(item)));
+    const first = await send({ type: 'resolve', files: [] });
+    if (!first.ok || !first.progress || !first.rows) throw new Error('Missing progress');
+    expect(first.rows).toHaveLength(100);
+    expect(first.progress).toMatchObject({ offset: 100, total: 205 });
+    expect(JSON.stringify(data)).not.toContain('private');
+    const next = { type: 'resolve.next', id: first.progress.id, offset: 100 } as const;
+    await restart();
+    expect(await send(next, { ...page, documentId: 'another' })).toMatchObject({ ok: false });
+    const second = await send(next);
+    expect(second).toMatchObject({ ok: true, progress: { offset: 200, total: 205 } });
+    expect(await send(next)).toMatchObject({ ok: false });
+    await send({ type: 'resolve.stop', id: next.id });
+    expect(await send({ ...next, offset: 200 })).toMatchObject({ ok: false });
+    expect(Object.keys(data).some((key) => key.includes('.batch'))).toBe(false);
+    expect(await send({ type: 'copy_direct', rowIds: [first.rows[0].id] })).toMatchObject({ ok: true });
   });
 
   it('reports overflow instead of falling back to a partial DOM selection', async () => {

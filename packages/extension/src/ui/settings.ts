@@ -114,7 +114,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   const mode = select('下载模式', modeLabels, settings.downloadMode);
   const external = select('自动模式的外部下载器', externalLabels, settings.externalDownloader);
   routing.append(mode.wrapper, external.wrapper,
-    note('自动模式优先使用已配置的外部下载器。未配置外部下载器时，使用已连接的 Go 引擎，或复制直链。', true));
+    note('自动模式优先使用已配置的外部下载器。未配置时使用已连接的 Go 引擎，或复制直链。含访问令牌的直链需先确认。', true));
 
   function directory(label: string, value: string, target: DirectoryTarget) {
     const control = directoryControl(document, label, value, settings.recentDirs, async (initialDir) => {

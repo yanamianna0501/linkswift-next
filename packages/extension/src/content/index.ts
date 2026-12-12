@@ -12,9 +12,17 @@ if (window.top === window) {
       const notice = document.createElement('p');
       notice.setAttribute('role', 'alert');
       notice.textContent = 'LinkSwift · ' + message;
-      const card = profile === 'classroom' && document.querySelector('main.oauth-card');
-      if (card) card.replaceChildren(notice);
-      else (document.body ?? document.documentElement).prepend(notice);
+      const render = () => {
+        const card = profile === 'classroom' && document.querySelector('main.oauth-card');
+        if (card) {
+          const heading = document.createElement('h1');
+          heading.textContent = new URLSearchParams(location.hash.slice(1)).get('error') === 'access_denied'
+            ? 'Authorization denied' : 'Authorization failed';
+          card.replaceChildren(heading, notice);
+        } else (document.body ?? document.documentElement).prepend(notice);
+      };
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', render, { once: true });
+      else render();
     };
     void (async () => {
       try {

@@ -172,21 +172,49 @@ function saveToDrive(request: RequestApi, driveId: string, share: Share) {
   }
 }
 
+function connection(ctx: AdapterContext) {
+  const { authorization, token } = credentials(ctx)
+  const request: RequestApi = (path, body, shareToken) => aliyunRequest(ctx, authorization, path, body, shareToken)
+  const shareMode = isShare(ctx)
+  const shareKey = shareId(ctx)
+  const shareToken = tokenValue(ctx.share?.shareToken)
+  const shareExpiry = expirationMs(ctx.share?.shareTokenExpiry)
+  const now = ctx.now ?? Date.now
+  const share = shareKey && shareToken && (!shareExpiry || shareExpiry > now())
+    ? { shareId: shareKey, token: shareToken } : undefined
+  return { request, token, authorization, share, shareKey, shareMode, now }
+}
+
+async function expand(files: Selection[], ctx: AdapterContext, api: ReturnType<typeof connection>) {
+  const { request, token, share, shareKey, shareMode } = api
+  const budget = { pages: 0, entries: 0 }
+  const queue: (Selection | ReturnType<typeof failure>)[] = []
+  for (const file of files) {
+    const driveId = shareMode ? undefined : personalDrive(file, ctx, token)
+    if (!file.tempSaved && (shareMode ? !share : !driveId)) {
+      queue.push(failure(file, shareMode && shareKey ? 'AUTH_REQUIRED' : 'INVALID_SELECTION'))
+    } else if (file.folder) {
+      try {
+        const expanded = await expandFolder(file, request, driveId, budget, shareMode ? share : undefined)
+        queue.push(...(expanded.length ? expanded : [failure(file, 'NOT_FOUND')]))
+      } catch (error) { queue.push(failure(file, error)) }
+    } else queue.push(file)
+  }
+  return queue
+}
+
 export function createAliyunAdapter(): Adapter {
   const cache = new Map<string, CachedLink>()
   return {
     capabilities: { share: true, refresh: true },
+    async expand(files, ctx) {
+      try { return await expand(files, ctx, connection(ctx)) }
+      catch (error) { return files.map(file => failure(file, error)) }
+    },
     async resolve(files, ctx) {
       try {
-        const { authorization, token } = credentials(ctx)
-        const request: RequestApi = (path, body, shareToken) => aliyunRequest(ctx, authorization, path, body, shareToken)
-        const shareMode = isShare(ctx)
-        const shareKey = shareId(ctx)
-        const shareToken = tokenValue(ctx.share?.shareToken)
-        const shareExpiry = expirationMs(ctx.share?.shareTokenExpiry)
-        const now = ctx.now ?? Date.now
-        const share = shareKey && shareToken && (!shareExpiry || shareExpiry > now())
-          ? { shareId: shareKey, token: shareToken } : undefined
+        const api = connection(ctx)
+        const { request, token, authorization, share, shareMode, now } = api
         let save: Promise<ReturnType<typeof saveToDrive>> | undefined
         const saveFile = (file: Selection, shared: Share) => {
           save ??= (async () => {
@@ -222,19 +250,7 @@ export function createAliyunAdapter(): Adapter {
           return { ...success(file, url, headers), expiresAt: expires || undefined }
         }
 
-        const budget = { pages: 0, entries: 0 }
-        const queue: (Selection | ReturnType<typeof failure>)[] = []
-        for (const file of files) {
-          const driveId = shareMode ? undefined : personalDrive(file, ctx, token)
-          if (!file.tempSaved && (shareMode ? !share : !driveId)) {
-            queue.push(failure(file, shareMode && shareKey ? 'AUTH_REQUIRED' : 'INVALID_SELECTION'))
-          } else if (file.folder) {
-            try {
-              const expanded = await expandFolder(file, request, driveId, budget, shareMode ? share : undefined)
-              queue.push(...(expanded.length ? expanded : [failure(file, 'NOT_FOUND')]))
-            } catch (error) { queue.push(failure(file, error)) }
-          } else queue.push(file)
-        }
+        const queue = await expand(files, ctx, api)
         const results = await resolveEach(queue.filter((item): item is Selection => !('source' in item)), async file => {
           if (file.tempSaved) return download(file, file.tempSaved.driveId)
           if (!shareMode) return download(file, personalDrive(file, ctx, token))

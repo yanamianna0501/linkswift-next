@@ -184,6 +184,31 @@ describe('extension tabs and downloads', () => {
     expect(get<HTMLElement>('#queue-panel').hidden).toBe(false);
   });
 
+  it('updates the connected queue incrementally and pages only completed or canceled rows', async () => {
+    const onMessage = { addListener: vi.fn() };
+    const port = { disconnect: vi.fn(), onMessage, onDisconnect: { addListener: vi.fn() } };
+    vi.stubGlobal('chrome', { runtime: { sendMessage: send, connect: vi.fn(() => port) } });
+    await mount();
+    const push = onMessage.addListener.mock.lastCall![0];
+    const past = Array.from({ length: 55 }, (_, id) => ({
+      ...job, id: String(id), name: String(id), snapshot: { ...job.snapshot, phase: 'completed' },
+    }));
+    push({ reset: true, jobs: [job, ...past], removed: [] });
+    expect(document.querySelectorAll('article')).toHaveLength(51);
+    const active = get<HTMLProgressElement>('article[data-phase=downloading] progress');
+    const untouched = get('article[data-phase=completed] h3');
+    push({ jobs: [{ ...job, snapshot: { ...job.snapshot, seq: '2', committedBytes: '60' } }], removed: [] });
+    expect(active.value).toBe(0.6);
+    expect(untouched.isConnected).toBe(true);
+    button('显示更多历史任务（剩余 5 个）').click();
+    expect(document.querySelectorAll('article')).toHaveLength(56);
+    push({ jobs: [], removed: [jobId] });
+    expect(active.isConnected).toBe(false);
+    expect(send).not.toHaveBeenCalledWith({ type: 'queue' });
+    window.dispatchEvent(new Event('pagehide'));
+    expect(port.disconnect).toHaveBeenCalledOnce();
+  });
+
   it('keeps the popup side panel button disabled until its window is resolved', async () => {
     history.replaceState({}, '', '/popup.html');
     document.body.className = 'popup';

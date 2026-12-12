@@ -277,6 +277,50 @@ describe('read-only projection and Shadow DOM safety', () => {
     view.unmount();
   });
 
+  it('ignores a late resolution after stop and keeps the first batch usable', async () => {
+    const later = Promise.withResolvers<ReplyData>();
+    const plan = { mode: 'engine', target: 'engine' } as const;
+    const send = vi.fn(async (message: PageMessage): Promise<ReplyData> => {
+      if (message.type === 'resolve') return { ok: true, rows: [{ id: 'a', name: 'a' }],
+        progress: { id: 'pending', offset: 1, total: 2, delay: 0 }, downloadPlan: plan };
+      if (message.type === 'resolve.next') return later.promise;
+      if (message.type === 'resolve.stop') return { ok: true };
+      return { ok: true, download: { plan, failed: [] } };
+    });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await vi.waitFor(() => expect(send).toHaveBeenCalledWith({ type: 'resolve.next', id: 'pending', offset: 1 }));
+    view.button('停止解析').click();
+    expect(send).toHaveBeenCalledWith({ type: 'resolve.stop', id: 'pending' });
+    later.resolve({ ok: true, rows: [{ id: 'b', name: 'b' }] });
+    await flush();
+    expect(view.dialog.querySelectorAll('li')).toHaveLength(1);
+    view.click('[data-action=download-all]');
+    await flush();
+    expect(send).toHaveBeenCalledWith({ type: 'download', rowIds: ['a'] });
+    view.unmount();
+  });
+
+  it('cancels a sensitive mixed batch before writing or showing a manual fallback', async () => {
+    const writeText = vi.fn();
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const plan = { mode: 'auto', target: 'copy' } as const;
+    const send = vi.fn(async (message: PageMessage): Promise<ReplyData> => message.type === 'resolve'
+      ? { ok: true, rows: [{ id: 'a', name: 'a' }, { id: 'b', name: 'b' }], downloadPlan: plan }
+      : { ok: true, download: { plan, failed: [], links: { sensitive: true, requiresHeaders: false } } });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    view.click('[data-action=download-all]');
+    await flush();
+    expect(view.status()).toContain('访问令牌');
+    view.button('取消').click();
+    expect(view.dialog.querySelector('textarea')?.value).toBe('');
+    expect(writeText).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(2);
+    view.unmount();
+  });
+
   it('combines all expanded folder batches before copying the links', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal('navigator', { clipboard: { writeText } });

@@ -49,9 +49,8 @@ async function expectLiveProgress(drive: Awaited<ReturnType<typeof startMockDriv
 
 function storedSnapshot(ui: Page) {
   return ui.evaluate(async (): Promise<Snapshot | undefined> => {
-    const key = 'linkswift.jobs';
-    const data = await chrome.storage.session.get<{ [key]: { snapshot: Snapshot }[] }>(key);
-    return data?.[key]?.[0]?.snapshot;
+    const data = await chrome.storage.session.get<Record<string, { snapshot: Snapshot }>>(null);
+    return Object.entries(data).find(([key]) => key.startsWith('linkswift.job.'))?.[1]?.snapshot;
   });
 }
 
@@ -150,6 +149,49 @@ test('resubscribes after worker termination and resumes a paused download', asyn
   await expectFile(nativeHost.downloadDir, large);
 });
 
+test('recovers a paused job after browser restart and rebinds a reopened source tab', async ({ drive, extension, nativeHost }) => {
+  drive.setSlowPermits(0);
+  const url = drive.origin + '/ui/mockdrive/home?case=slow';
+  const page = await extension.context.newPage();
+  await page.goto(url);
+  await download(page, extension.worker, large);
+  const ui = await extension.openUI('popup.html');
+  const job = queueJob(ui, large.name);
+  await expect(job.locator('p')).toHaveText(/^下载中 ·/);
+  await expectLiveProgress(drive, job.getByRole('progressbar'));
+  await job.getByRole('button', { name: '暂停', exact: true }).click();
+  await expect.poll(async () => (await storedSnapshot(ui))?.phase).toBe('paused');
+  const paused = (await storedSnapshot(ui))!;
+  expect(BigInt(paused.committedBytes)).toBeGreaterThan(0n);
+  await extension.restart();
+
+  const panel = await extension.openUI('sidepanel.html');
+  const restored = queueJob(panel, large.name);
+  await expect(restored.locator('p')).toHaveText(/^已暂停 ·/);
+  expect(await storedSnapshot(panel)).toMatchObject({ jobId: paused.jobId, committedBytes: paused.committedBytes });
+  await restored.getByRole('button', { name: '继续', exact: true }).click();
+  await expect(restored.locator('p')).toContainText('请打开原网盘');
+  await (await extension.context.newPage()).goto(url);
+  await panel.bringToFront();
+  drive.setSlowPermits();
+  await restored.getByRole('button', { name: '继续', exact: true }).click();
+  await expect(restored.locator('p')).toHaveText(/^已完成 ·/, { timeout: 20_000 });
+  await expectFile(nativeHost.downloadDir, large);
+  await expect.poll(() => panel.evaluate(async () => Object.keys(await chrome.storage.local.get(null))
+    .filter((key) => key.startsWith('linkswift.resume.')))).toEqual([]);
+});
+
+test('renews an expired link once on the original page without creating another job', async ({ drive, extension, nativeHost }) => {
+  const page = await extension.context.newPage();
+  await page.goto(drive.origin + '/ui/mockdrive/home?case=expired');
+  await download(page, extension.worker, one);
+  const ui = await extension.openUI('sidepanel.html');
+  await expect(queueJob(ui, one.name).locator('p')).toHaveText(/^已完成 ·/, { timeout: 15_000 });
+  await expect(ui.locator('article')).toHaveCount(1);
+  expect(drive.records.requests.filter(({ path }) => path === '/api/mockdrive/resolve')).toHaveLength(2);
+  await expectFile(nativeHost.downloadDir, one);
+});
+
 test('cancels an active download and removes its staging file', async ({ drive, extension, nativeHost }) => {
   const page = await extension.context.newPage();
   drive.setSlowPermits(0);
@@ -221,6 +263,38 @@ test('expands Aliyun blocked share folders, saves to /LinkSwift转存, batch-dow
   } finally {
     await rm(customDir, { recursive: true, force: true });
   }
+});
+
+test('resolves an Aliyun folder in stages and exports only the current selection while paused', async ({ drive, extension }) => {
+  const ui = await extension.openUI('popup.html#settings');
+  await ui.getByLabel('自动模式的外部下载器').selectOption('aria2');
+  await ui.locator('.settings-fields:visible').getByLabel('本地 RPC 接口地址').fill(drive.origin + '/jsonrpc');
+  await ui.getByRole('button', { name: '保存设置' }).click();
+  await expect(ui.getByText('设置已保存。')).toBeVisible();
+  await ui.close();
+
+  const { worker } = extension;
+  const page = await extension.context.newPage();
+  await page.goto(drive.origin + '/ui/aliyun/home');
+  for (const file of ['large', 'empty', 'multi', 'folder']) {
+    await page.locator('[data-file-id="' + file + '"]').getByRole('checkbox').check();
+  }
+  await clickToolbar(worker, page, 'button.primary');
+  const text = async (selector: string) => (await toolbar(worker, page, selector))?.text;
+  await expect.poll(() => text('.resolution span')).toBe('已解析 3 / 5');
+  await clickToolbar(worker, page, '.resolution button:first-of-type');
+  await clickToolbar(worker, page, 'li:first-child input');
+  await clickToolbar(worker, page, '.batch-bar button');
+  await expect.poll(() => text('.status')).toBe('已推送至 Aria2：2 个文件');
+  await delay(1100);
+  expect(await text('.resolution span')).toBe('已暂停 3 / 5');
+  expect(drive.records.replay.filter(({ path }) => path === '/v2/file/get_download_url')).toHaveLength(3);
+  await clickToolbar(worker, page, '.resolution button:first-of-type');
+  await expect.poll(() => text('dialog h2')).toBe('批量下载（5 个文件）');
+  expect(await text('.batch-count')).toBe('已选 2 / 3');
+  await clickToolbar(worker, page, '.batch-bar button');
+  await expect.poll(() => drive.records.rpc.length).toBe(4);
+  expect(new Set(drive.records.rpc.map(({ body }) => (body as { params: [string[], { out: string }] }).params[1].out)).size).toBe(4);
 });
 
 test('persists RPC secrets, tests Aria2 connection, and batch-pushes folders with Referer and custom dir', async ({ drive, extension }) => {
@@ -376,6 +450,9 @@ test('pushes a single file directly to configured Motrix and offers clipboard fa
   const copyCommand = '.feedback .actions button:only-child';
   expect(await toolbar(worker, page, copyCommand)).toMatchObject({ text: '复制命令' });
   await clickToolbar(worker, page, copyCommand);
+  await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toContain('Cookie 或访问令牌');
+  expect(await readClipboard()).toBe(link);
+  await clickToolbar(worker, page, action(1));
   await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toBe(`已复制下载命令：${one.name}`);
   const command = await readClipboard();
   expect(command).toMatch(/^curl /);

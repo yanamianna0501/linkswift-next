@@ -178,9 +178,14 @@ for (const scenario of ['denied', 'state mismatch', 'expired request', 'expired 
     await expect.poll(async () => (await token())?.expires).toBeGreaterThan(Date.now());
     await retry.close();
     await page.bringToFront();
+    await page.evaluate(() => navigator.clipboard.writeText('unchanged'));
     await clickToolbar(worker, page, 'button.primary');
+    await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text).toContain('直链包含访问令牌');
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('unchanged');
+    await clickToolbar(worker, page, '.feedback .actions button:first-child');
     await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text)
-      .toContain('已自动复制下载链接：课堂资料-示例.bin');
+      .toContain('已复制下载链接：课堂资料-示例.bin');
+    expect(new URL(await page.evaluate(() => navigator.clipboard.readText())).searchParams.get('access_token')).toBe('mock_access_token');
     expect(drive.records.replay).toContainEqual(expect.objectContaining({ provider: 'baidu' }));
   });
 }

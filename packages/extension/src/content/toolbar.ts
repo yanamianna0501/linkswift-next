@@ -1,4 +1,4 @@
-import type { DirectLinks, DownloadPlan, PageMessage, PublicRow, ReplyData } from '../shared/messages';
+import type { BatchProgress, DirectLinks, DownloadPlan, PageMessage, PublicRow, ReplyData } from '../shared/messages';
 import type { AdapterCode, Selection } from '../adapters';
 import { rpcNames } from '../shared/download-controls';
 import type { Route } from '../shared/routes';
@@ -173,6 +173,15 @@ const stylesheet = `
     font-size: 12.5px;
     font-weight: 550;
   }
+  .resolution { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .resolution span { font-size: 12px; color: var(--muted); }
+  .resolution progress {
+    flex: 1 1 70px;
+    height: 6px;
+    accent-color: var(--accent);
+    min-width: 40px;
+  }
+  .resolution button { font-size: 12px; padding: 3px 8px; min-height: 26px; }
   .settings-link {
     min-height: 26px;
     padding: 2px 8px;
@@ -507,6 +516,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   all.type = 'checkbox';
   allLabel.append(all, '全选');
   all.onchange = () => {
+    checkIncoming = all.checked;
     for (const row of batchRows) if (eligible(row)) row.checked = all.checked;
     hideFeedback();
     renderBatch();
@@ -519,7 +529,21 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   const download = button('批量下载', () => run(() => execute(selected(), true)));
   download.dataset.action = 'download-all';
   batchBar.append(allLabel, batchCount, download);
-  dialog.append(title, mode, prerequisites, list, batchBar);
+  const resolution = doc.createElement('div');
+  resolution.className = 'resolution';
+  resolution.hidden = true;
+  const progressText = doc.createElement('span');
+  progressText.setAttribute('role', 'status');
+  const progressBar = doc.createElement('progress');
+  progressBar.setAttribute('aria-label', '获取直链进度');
+  const pause = button('暂停解析', () => {
+    paused = !paused;
+    renderProgress();
+    if (!paused) scheduleNext();
+  });
+  const stop = button('停止解析', () => stopResolution(true));
+  resolution.append(progressText, progressBar, pause, stop);
+  dialog.append(title, mode, resolution, prerequisites, list, batchBar);
 
   if (route.provider === 'aliyun' && route.mode === 'share') {
     const pending = button('待清理副本', () => run(async () => {
@@ -537,6 +561,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   let dialogSession = 0;
   dialog.addEventListener('close', () => {
     if (!dialog.open) {
+      stopResolution();
       dialogSession++;
       hideFeedback();
       root.append(feedback);
@@ -551,10 +576,76 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   let batchRows: Row[] = [];
   let plan: DownloadPlan = { mode: 'auto', target: 'engine' };
   let running = false;
+  let progress: BatchProgress | undefined;
+  let checkIncoming = true;
+  let paused = false;
+  let fetching = false;
+  let nextTimer: ReturnType<typeof setTimeout> | undefined;
   let feedbackTimer: ReturnType<typeof setTimeout> | undefined;
   let feedbackAutoDismiss = false;
   let feedbackPaused = false;
   const rowNodes = new Map<string, HTMLLIElement>();
+
+  function renderProgress() {
+    resolution.hidden = !progress;
+    if (!progress) return;
+    const label = paused ? '已暂停' : '已解析';
+    progressText.textContent = label + ' ' + progress.offset + ' / ' + progress.total;
+    progressBar.max = progress.total;
+    progressBar.value = progress.offset;
+    pause.textContent = paused ? '继续解析' : '暂停解析';
+  }
+
+  function stopResolution(showStatus = false) {
+    clearTimeout(nextTimer);
+    const previous = progress;
+    progress = undefined;
+    fetching = false;
+    renderProgress();
+    if (!previous) return;
+    void send({ type: 'resolve.stop', id: previous.id }).catch(() => undefined);
+    if (showStatus) {
+      progressText.textContent = '已停止解析，保留前 ' + previous.offset + ' / ' + previous.total + ' 项';
+      resolution.hidden = false;
+      progressBar.hidden = pause.hidden = stop.hidden = true;
+    }
+  }
+
+  function scheduleNext() {
+    clearTimeout(nextTimer);
+    if (!progress || paused || fetching) return;
+    nextTimer = setTimeout(() => void fetchNext(), progress.delay);
+  }
+
+  async function fetchNext() {
+    const current = progress;
+    if (!current || paused || fetching || !dialog.open || !active) return;
+    fetching = true;
+    try {
+      const reply = await send({ type: 'resolve.next', id: current.id, offset: current.offset });
+      if (current !== progress || !active || !dialog.open) return;
+      if (!reply.ok || !reply.rows?.length) {
+        stopResolution(true);
+        report(reply.ok ? '未收到后续文件。' : reply.error, 'error');
+        return;
+      }
+      const start = batchRows.length;
+      batchRows.push(...reply.rows.map((item) => ({ item, checked: checkIncoming })));
+      progress = reply.progress;
+      renderProgress();
+      renderBatch(start);
+    } catch (error) {
+      if (current !== progress || !active || !dialog.open) return;
+      paused = true;
+      renderProgress();
+      report(friendlyError(error, '后续文件解析失败，请点击继续解析重试。'), 'error');
+    } finally {
+      if (current.id === progress?.id || !progress) {
+        fetching = false;
+        scheduleNext();
+      }
+    }
+  }
 
   function scheduleAutoDismiss() {
     clearTimeout(feedbackTimer);
@@ -673,7 +764,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     }
   }
 
-  function renderBatch() {
+  function renderBatch(appendFrom = 0) {
     mode.hidden = batchBar.hidden = cleanupView;
     heading.textContent = cleanupView ? `待清理副本（${batchRows.length} 个文件）` : `批量下载（${batchRows.length} 个文件）`;
     prerequisites.replaceChildren();
@@ -694,20 +785,21 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     }
     prerequisites.hidden = !prerequisites.childElementCount;
 
-    const currentIds = new Set(batchRows.map(({ item }) => item.id));
-    for (const [id, node] of rowNodes) {
-      if (!currentIds.has(id)) {
-        node.remove();
-        rowNodes.delete(id);
+    if (!appendFrom) {
+      const currentIds = new Set(batchRows.map(({ item }) => item.id));
+      for (const [id, node] of rowNodes) {
+        if (!currentIds.has(id)) {
+          node.remove();
+          rowNodes.delete(id);
+        }
       }
     }
-
-    batchRows.forEach((row, index) => {
-      const existing = rowNodes.get(row.item.id);
-      const node = syncRow(row, existing);
+    for (let index = appendFrom; index < batchRows.length; index++) {
+      const row = batchRows[index];
+      const node = syncRow(row, rowNodes.get(row.item.id));
       rowNodes.set(row.item.id, node);
       if (list.children[index] !== node) list.insertBefore(node, list.children[index] ?? null);
-    });
+    }
     updateBatchControls();
   }
 
@@ -799,7 +891,13 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     return node;
   }
 
-  function showBatch(items: PublicRow[], downloadPlan?: DownloadPlan) {
+  function showBatch(items: PublicRow[], downloadPlan?: DownloadPlan, pending?: BatchProgress) {
+    stopResolution();
+    progress = pending;
+    checkIncoming = true;
+    paused = false;
+    progressBar.hidden = pause.hidden = stop.hidden = false;
+    renderProgress();
     dialogSession++;
     rowNodes.clear();
     list.replaceChildren();
@@ -810,6 +908,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     renderBatch();
     dialog.insertBefore(feedback, list);
     if (!dialog.open) dialog.showModal();
+    scheduleNext();
   }
 
   async function load() {
@@ -821,15 +920,15 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       const reply = await send({ type: 'resolve', files: domSelection(doc) });
       if (!active) return;
       if (!reply.ok) report(reply.error, 'error');
-      else await showResolved(reply.rows ?? [], reply.downloadPlan);
+      else await showResolved(reply.rows ?? [], reply.downloadPlan, reply.progress);
     } catch (error) {
       report(friendlyError(error, 'LinkSwift 无法解析所选文件。'), 'error');
     }
   }
 
-  async function showResolved(items: PublicRow[], downloadPlan?: DownloadPlan) {
-    if (items.length > 1) {
-      showBatch(items, downloadPlan);
+  async function showResolved(items: PublicRow[], downloadPlan?: DownloadPlan, pending?: BatchProgress) {
+    if (items.length > 1 || pending) {
+      showBatch(items, downloadPlan, pending);
       return;
     }
     const [item] = items;
@@ -859,12 +958,18 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     }] : [];
   }
 
-  function cliAction(row: Row, batch: boolean): Action {
-    return { label: '复制命令', run: () => run(async () => {
+  function cliAction(row: Row, batch: boolean, confirmed = false): Action {
+    return { label: confirmed ? '确认复制命令' : '复制命令', run: () => run(async () => {
       const session = dialogSession;
-      const reply = await send({ type: 'copy_cli', rowId: row.item.id });
+      const reply = await send({ type: 'copy_cli', rowId: row.item.id, ...(confirmed ? { confirmed: true } : {}) });
       if (!active || session !== dialogSession) return;
       const actions = batch ? [] : cleanupAction([row], false);
+      if (reply.ok && reply.sensitive) {
+        report('命令包含 Cookie 或访问令牌，可能留在剪贴板和终端历史中。请勿分享。', '', [
+          cliAction(row, batch, true), { label: '取消', run: hideFeedback }, ...actions,
+        ]);
+        return;
+      }
       if (!reply.ok || !reply.copy) {
         report(reply.ok ? '未收到下载命令。' : reply.error, 'error', [cliAction(row, batch), ...actions]);
         return;
@@ -889,22 +994,39 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     }
   }
 
-  function copyAction(entries: Row[], batch: boolean, links?: DirectLinks): Action {
-    return { label: batch ? '复制所选直链' : '复制直链', run: () => run(async () => {
-      if (!links) {
-        const reply = await send({ type: 'copy_direct', rowIds: entries.map(({ item }) => item.id) });
-        if (!active) return;
+  function combineLinks(groups: DirectLinks[]): DirectLinks {
+    const requiresHeaders = groups.some((group) => group.requiresHeaders);
+    if (groups.some((group) => group.sensitive)) return { sensitive: true, requiresHeaders };
+    return { copy: groups.map((group) => group.copy).join('\n'), requiresHeaders };
+  }
+
+  function copyAction(entries: Row[], batch: boolean, links?: DirectLinks, confirmed = false): Action {
+    return { label: confirmed ? '确认复制直链' : batch ? '复制所选直链' : '复制直链', run: () => run(async () => {
+      if (links) return copy(entries, batch, links);
+      const session = dialogSession;
+      const groups: DirectLinks[] = [];
+      for (let i = 0; i < entries.length; i += 1000) {
+        const rowIds = entries.slice(i, i + 1000).map(({ item }) => item.id);
+        const reply = await send({ type: 'copy_direct', rowIds, ...(confirmed ? { confirmed: true } : {}) });
+        if (!active || session !== dialogSession) return;
         if (!reply.ok || !reply.links) {
           report(reply.ok ? '直链地址无效。' : reply.error, 'error', [openSettingsAction]);
           return;
         }
-        links = reply.links;
+        groups.push(reply.links);
       }
-      await copy(entries, batch, links);
+      await copy(entries, batch, combineLinks(groups));
     }) };
   }
 
   async function copy(entries: Row[], batch: boolean, links: DirectLinks, automatic = false) {
+    if (links.sensitive) {
+      report('直链包含访问令牌，复制后可能留在剪贴板历史中。请勿分享。', '', [
+        copyAction(entries, batch, undefined, true), { label: '取消', run: hideFeedback },
+        ...(batch ? [] : [cliAction(entries[0], false), ...cleanupAction(entries, false)]),
+      ]);
+      return;
+    }
     const session = dialogSession;
     const copied = await writeClipboard(shadow, links.copy);
     if (!active || (batch && session !== dialogSession)) return;
@@ -932,9 +1054,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
         if (!active || session !== dialogSession || (before === links.length && group.some((row) => !row.done))) return;
       }
       if (links.length) {
-        await copy(entries, batch, {
-          copy: links.map((item) => item.copy).join('\n'), requiresHeaders: links.some((item) => item.requiresHeaders),
-        }, true);
+        await copy(entries, batch, combineLinks(links), true);
       } else report(`已处理 ${entries.length} 个文件。`, 'success');
       return;
     }
@@ -1064,6 +1184,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   anchor[route.placement](host);
   return () => {
     active = false;
+    stopResolution();
     runtime?.onMessage?.removeListener(authorizationResult);
     clearTimeout(feedbackTimer);
     if (dialog.open) dialog.close();

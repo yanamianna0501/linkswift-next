@@ -18,8 +18,10 @@ export type PublicJob = {
   snapshot: Snapshot | null;
   saveDir?: string;
   relativePath?: string;
-  problem?: 'offline' | 'source' | 'engine';
+  problem?: 'offline' | 'source' | 'engine' | 'storage';
 };
+
+export type QueueUpdate = { reset?: true; jobs: PublicJob[]; removed: string[] };
 
 type PickDirectory = { type: 'pick_directory'; initialDir?: string };
 export type DownloadPlan = {
@@ -32,10 +34,10 @@ export type DownloadOutcome = {
   failed: { id: string; error: string }[];
   links?: DirectLinks;
 };
-export type DirectLinks = {
-  copy: string;
-  requiresHeaders: boolean;
-};
+export type DirectLinks = { requiresHeaders: boolean } & (
+  | { sensitive: true; copy?: never }
+  | { sensitive?: false; copy: string }
+);
 export type SettingsDirectoryUpdate = {
   type: 'settings.directory';
   target: DirectoryTarget;
@@ -53,11 +55,16 @@ export type EngineStatus = {
   error?: string;
 };
 
+export type BatchProgress = { id: string; total: number; offset: number; delay: number };
+
 export type PageMessage =
   | { type: 'resolve'; files: Selection[] }
+  | { type: 'resolve.next'; id: string; offset: number }
+  | { type: 'resolve.stop'; id: string }
   | { type: 'download'; rowIds: string[]; planVersion?: string; forceBrowserDownload?: boolean }
-  | { type: 'copy_direct'; rowIds: string[] }
-  | { type: 'copy_cli' | 'saveShareToDrive' | 'cleanup_temp_save'; rowId: string }
+  | { type: 'copy_direct'; rowIds: string[]; confirmed?: true }
+  | { type: 'copy_cli'; rowId: string; confirmed?: true }
+  | { type: 'saveShareToDrive' | 'cleanup_temp_save'; rowId: string }
   | { type: 'oauth.begin' | 'oauth.complete' | 'open_settings' | 'pending_cleanup' };
 
 export type UIMessage =
@@ -80,6 +87,7 @@ export type ReplyData = ({
 }) | ({
   ok: true;
   rows?: PublicRow[];
+  progress?: BatchProgress;
   jobs?: PublicJob[];
   settings?: Settings;
   downloadPlan?: DownloadPlan;
@@ -90,5 +98,6 @@ export type ReplyData = ({
   chunks?: Chunk[];
   next?: number | null;
   copy?: string;
+  sensitive?: true;
   links?: DirectLinks;
 });

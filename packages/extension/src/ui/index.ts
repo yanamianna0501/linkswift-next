@@ -1,7 +1,7 @@
 import './style.css';
 import type { Chunk, ErrorCode, Phase } from '@linkswift/protocol';
 import { engineInstallGuide } from '../shared/engine-install';
-import type { PublicJob, ReplyData, SettingsDirectoryUpdate, UIMessage } from '../shared/messages';
+import type { PublicJob, QueueUpdate, ReplyData, SettingsDirectoryUpdate, UIMessage } from '../shared/messages';
 import { migrateSettings, settingsKey } from '../worker/settings';
 import { loadSettings } from './settings';
 import type { SettingsPanel } from './settings';
@@ -25,7 +25,8 @@ const chunkStates: Record<Chunk['state'], string> = {
 const problems: Record<NonNullable<PublicJob['problem']>, string> = {
   engine: '正在等待下载引擎响应',
   offline: '引擎连接已断开',
-  source: '请返回原网盘页面重新选中文件并下载',
+  storage: '扩展无法保存任务状态，请检查浏览器存储空间',
+  source: '请打开原网盘或分享页，登录后点击继续',
 };
 const engineErrors: Record<ErrorCode, string> = {
   INVALID: '请求参数无效',
@@ -466,61 +467,66 @@ function showJobs(jobs: PublicJob[]) {
   empty.hidden = jobs.length > 0;
 
   for (const [index, job] of jobs.entries()) {
-    const old = history.get(job.id);
-    const item = old ?? createJob(job);
-    const snapshot = job.snapshot;
-    const phase = snapshot?.phase;
-    const current = Number(snapshot?.committedBytes ?? 0);
-    const total = snapshot?.totalBytes === null ? null : Number(snapshot?.totalBytes ?? 0);
-    const fraction = phase === 'completed' ? 1 : total && total > 0 ? current / total : null;
-    if (fraction === null) item.progress.removeAttribute('value');
-    else {
-      item.progress.max = 1;
-      item.progress.value = fraction;
-    }
-
-    const effectivePhase = phase ?? 'queued';
-    item.node.dataset.phase = effectivePhase;
-    item.progress.dataset.phase = effectivePhase;
-    item.state.textContent = phase ? phases[phase] : '等待引擎';
-    item.state.dataset.phase = effectivePhase;
-    const saveDir = job.saveDir ?? snapshot?.saveDir;
-    const relativePath = job.relativePath ?? snapshot?.relativePath;
-    const directory = [saveDir && '保存目录 ' + saveDir, relativePath && '相对目录 ' + relativePath]
-      .filter(Boolean).join(' · ');
-    if (item.directory.textContent !== directory) {
-      item.directory.textContent = directory;
-      item.directory.title = directory;
-    }
-    item.directory.hidden = !directory;
-
-    const counts = snapshot?.chunkCounts;
-    const metricItems: { text: string; className?: string }[] = [
-      phase ? { text: phases[phase], className: 'metric-phase' } : null,
-      job.problem ? { text: problems[job.problem], className: 'metric-error' } : phase ? null : { text: problems.engine },
-      snapshot?.error ? { text: engineErrors[snapshot.error], className: 'metric-error' } : null,
-      snapshot ? { text: `${formatBytes(current)}${total === null ? '' : ' / ' + formatBytes(total)}` } : null,
-      fraction === null ? null : { text: `${numberFormat.format(fraction * 100)}%`, className: 'metric-percent' },
-      snapshot && phase === 'downloading' ? { text: formatSpeed(snapshot.bytesPerSecond) } : null,
-      snapshot?.etaSeconds != null && phase === 'downloading' ? { text: formatEta(snapshot.etaSeconds) } : null,
-      counts ? { text: `${counts.committed} 已落盘 / ${counts.inFlight} 传输中 / ${counts.pending} 等待` } : null,
-    ].filter((entry): entry is { text: string; className?: string } => entry !== null);
-
-    const renderedText = metricItems.map(({ text }) => text).join(' · ');
-    if (item.metrics.textContent !== renderedText) {
-      item.metrics.replaceChildren(...metricItems.flatMap((entry, position) => {
-        const span = element('span', entry.text);
-        if (entry.className) span.className = entry.className;
-        return [...(position ? [' · '] : []), span];
-      }));
-    }
-
-    const changed = !old || old.job.snapshot?.phase !== phase;
-    item.job = job;
-    if (changed) renderControls(item);
-    history.set(job.id, item);
-    if (jobList.children[index] !== item.node) jobList.insertBefore(item.node, jobList.children[index] ?? null);
+    if (history.get(job.id)?.job !== job) renderJob(job);
+    const node = history.get(job.id)!.node;
+    if (jobList.children[index] !== node) jobList.insertBefore(node, jobList.children[index] ?? null);
   }
+}
+
+function renderJob(job: PublicJob) {
+  const old = history.get(job.id);
+  const item = old ?? createJob(job);
+  const snapshot = job.snapshot;
+  const phase = snapshot?.phase;
+  const current = Number(snapshot?.committedBytes ?? 0);
+  const total = snapshot?.totalBytes === null ? null : Number(snapshot?.totalBytes ?? 0);
+  const fraction = phase === 'completed' ? 1 : total && total > 0 ? current / total : null;
+  if (fraction === null) item.progress.removeAttribute('value');
+  else {
+    item.progress.max = 1;
+    item.progress.value = fraction;
+  }
+
+  const effectivePhase = phase ?? 'queued';
+  item.node.dataset.phase = effectivePhase;
+  item.progress.dataset.phase = effectivePhase;
+  item.state.textContent = phase ? phases[phase] : '等待引擎';
+  item.state.dataset.phase = effectivePhase;
+  const saveDir = job.saveDir ?? snapshot?.saveDir;
+  const relativePath = job.relativePath ?? snapshot?.relativePath;
+  const directory = [saveDir && '保存目录 ' + saveDir, relativePath && '相对目录 ' + relativePath]
+    .filter(Boolean).join(' · ');
+  if (item.directory.textContent !== directory) {
+    item.directory.textContent = directory;
+    item.directory.title = directory;
+  }
+  item.directory.hidden = !directory;
+
+  const counts = snapshot?.chunkCounts;
+  const metricItems: { text: string; className?: string }[] = [
+    phase ? { text: phases[phase], className: 'metric-phase' } : null,
+    job.problem ? { text: problems[job.problem], className: 'metric-error' } : phase ? null : { text: problems.engine },
+    snapshot?.error ? { text: engineErrors[snapshot.error], className: 'metric-error' } : null,
+    snapshot ? { text: `${formatBytes(current)}${total === null ? '' : ' / ' + formatBytes(total)}` } : null,
+    fraction === null ? null : { text: `${numberFormat.format(fraction * 100)}%`, className: 'metric-percent' },
+    snapshot && phase === 'downloading' ? { text: formatSpeed(snapshot.bytesPerSecond) } : null,
+    snapshot?.etaSeconds != null && phase === 'downloading' ? { text: formatEta(snapshot.etaSeconds) } : null,
+    counts ? { text: `${counts.committed} 已落盘 / ${counts.inFlight} 传输中 / ${counts.pending} 等待` } : null,
+  ].filter((entry): entry is { text: string; className?: string } => entry !== null);
+
+  const renderedText = metricItems.map(({ text }) => text).join(' · ');
+  if (item.metrics.textContent !== renderedText) {
+    item.metrics.replaceChildren(...metricItems.flatMap((entry, position) => {
+      const span = element('span', entry.text);
+      if (entry.className) span.className = entry.className;
+      return [...(position ? [' · '] : []), span];
+    }));
+  }
+
+  const changed = !old || old.job.snapshot?.phase !== phase;
+  item.job = job;
+  if (changed) renderControls(item);
+  history.set(job.id, item);
 }
 
 function onRuntimeMessage(message: SettingsDirectoryUpdate, sender: chrome.runtime.MessageSender) {
@@ -537,59 +543,112 @@ function onStorageChange(changes: Record<string, chrome.storage.StorageChange>, 
 void loadSettings(settings, send, engine);
 void engine.check();
 
-let polling = false;
-let generation = 0;
-function poll() {
-  if (polling || document.hidden) return;
-  polling = true;
-  const current = generation;
-  void (async () => {
-    try {
-      const result = await send({ type: 'queue' });
-      if (current !== generation) return;
-      if (result.ok) {
-        if (pollError) {
-          pollError = '';
-          syncBanner();
-        }
-        showJobs(result.jobs ?? []);
-      } else {
-        skeleton.hidden = true;
-        empty.hidden = history.size > 0;
-        pollError = result.error || '无法读取下载队列。';
-        syncBanner();
-      }
-    } catch {
-      if (current !== generation) return;
-      skeleton.hidden = true;
-      empty.hidden = history.size > 0;
-      pollError = 'LinkSwift 暂不可用。';
-      syncBanner();
-    } finally {
-      if (current === generation) polling = false;
-    }
-  })();
+const jobs = new Map<string, PublicJob>();
+const isHistory = (job: PublicJob) => job.snapshot?.phase === 'completed' || job.snapshot?.phase === 'canceled';
+const historyPage = 50;
+let visibleHistory = historyPage;
+const more = action('显示更多历史任务', () => {
+  visibleHistory += historyPage;
+  renderQueue();
+});
+more.hidden = true;
+queue.append(more);
+
+function renderQueue() {
+  let past = 0;
+  showJobs([...jobs.values()].reverse().filter((job) => !isHistory(job) || ++past <= visibleHistory));
+  more.hidden = past <= visibleHistory;
+  more.textContent = '显示更多历史任务（剩余 ' + Math.max(0, past - visibleHistory) + ' 个）';
 }
-let timer: number | undefined;
+
+function updateQueue(update: QueueUpdate) {
+  if (pollError) {
+    pollError = '';
+    syncBanner();
+  }
+  let layout = update.reset || update.removed.length > 0;
+  if (update.reset) jobs.clear();
+  for (const id of update.removed) jobs.delete(id);
+  for (const job of update.jobs) {
+    const old = jobs.get(job.id);
+    if (!old || old.snapshot?.phase !== job.snapshot?.phase) layout = true;
+    jobs.set(job.id, job);
+  }
+  if (layout) renderQueue();
+  else for (const job of update.jobs) if (history.has(job.id)) renderJob(job);
+}
+
+let started = false;
+let port: chrome.runtime.Port | undefined;
+let retryTimer: number | undefined;
+let generation = 0;
+function connectQueue() {
+  if (!started || port || document.hidden) return;
+  clearTimeout(retryTimer);
+  const current = ++generation;
+  function retry(error: string) {
+    if (generation !== current) return;
+    port = undefined;
+    skeleton.hidden = true;
+    empty.hidden = history.size > 0;
+    pollError = error;
+    syncBanner();
+    retryTimer = window.setTimeout(connectQueue, 1000);
+  }
+  if (!chrome.runtime.connect) {
+    void send({ type: 'queue' }).then((reply) => {
+      if (current !== generation) return;
+      if (!reply.ok) return retry(reply.error);
+      updateQueue({ reset: true, jobs: [...reply.jobs ?? []].reverse(), removed: [] });
+      retryTimer = window.setTimeout(connectQueue, 1000);
+    }).catch(() => retry('LinkSwift 暂不可用。'));
+    return;
+  }
+  try {
+    port = chrome.runtime.connect({ name: 'linkswift.queue' });
+    port.onMessage.addListener((update: QueueUpdate) => {
+      if (generation === current) updateQueue(update);
+    });
+    port.onDisconnect.addListener(() => {
+      void chrome.runtime.lastError;
+      retry('正在重新连接下载队列…');
+    });
+  } catch {
+    retry('LinkSwift 暂不可用。');
+  }
+}
+
+function disconnectQueue() {
+  generation++;
+  clearTimeout(retryTimer);
+  port?.disconnect();
+  port = undefined;
+}
+
+function visibilityChanged() {
+  if (document.hidden) disconnectQueue();
+  else connectQueue();
+}
+
 function start() {
-  if (timer !== undefined || !app.isConnected) return;
+  if (started || !app.isConnected) return;
+  started = true;
   chrome.runtime.onMessage?.addListener(onRuntimeMessage);
   chrome.storage?.onChanged?.addListener(onStorageChange);
+  document.addEventListener('visibilitychange', visibilityChanged);
   if (settings.onlinkswiftSettings) {
     void send({ type: 'settings' }).then((reply) => {
       if (reply.ok && reply.settings) settings.onlinkswiftSettings?.(reply.settings);
     }).catch(() => undefined);
   }
-  poll();
-  timer = window.setInterval(poll, 250);
+  connectQueue();
 }
 window.addEventListener('pageshow', start);
 window.addEventListener('pagehide', () => {
-  if (timer === undefined) return;
-  generation++;
-  polling = false;
-  clearInterval(timer);
-  timer = undefined;
+  if (!started) return;
+  started = false;
+  disconnectQueue();
+  document.removeEventListener('visibilitychange', visibilityChanged);
   chrome.runtime.onMessage?.removeListener(onRuntimeMessage);
   chrome.storage?.onChanged?.removeListener(onStorageChange);
 });
