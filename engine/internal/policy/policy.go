@@ -115,7 +115,13 @@ func redirect(req *http.Request, via []*http.Request) error {
 
 // Client applies a second origin limit to the actual HTTP requests, including
 // redirected traffic from otherwise unrelated scheduler origins.
-func Client() *http.Client {
+func Client() *http.Client { return ClientWithIdleTimeout(30 * time.Second) }
+
+// ClientWithIdleTimeout bounds a stalled body independently of transfer duration.
+func ClientWithIdleTimeout(idle time.Duration) *http.Client {
+	if idle <= 0 {
+		idle = 30 * time.Second
+	}
 	base := &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     true,
@@ -126,7 +132,7 @@ func Client() *http.Client {
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
-	return &http.Client{Transport: &originTransport{base: base, gates: make(map[string]*gate)}, CheckRedirect: redirect}
+	return &http.Client{Transport: &originTransport{base: base, idle: idle, gates: make(map[string]*gate)}, CheckRedirect: redirect}
 }
 
 type gate struct {
@@ -136,6 +142,7 @@ type gate struct {
 
 type originTransport struct {
 	base  *http.Transport
+	idle  time.Duration
 	mu    sync.Mutex
 	gates map[string]*gate
 }
@@ -174,12 +181,16 @@ func (t *originTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		<-g.slots
 		forget()
 	}
-	res, err := t.base.RoundTrip(req)
+	ctx, cancel := context.WithCancel(req.Context())
+	res, err := t.base.RoundTrip(req.WithContext(ctx))
 	if err != nil {
+		cancel()
 		release()
 		return nil, err
 	}
-	res.Body = &heldBody{ReadCloser: res.Body, release: release}
+	body := &heldBody{ReadCloser: res.Body, idle: t.idle, release: release, cancel: cancel}
+	body.timer = time.AfterFunc(t.idle, cancel)
+	res.Body = body
 	return res, nil
 }
 
@@ -187,10 +198,35 @@ type heldBody struct {
 	io.ReadCloser
 	once    sync.Once
 	release func()
+	cancel  context.CancelFunc
+	timer   *time.Timer
+	idle    time.Duration
+	mu      sync.Mutex
+	closed  bool
+	err     error
+}
+
+func (b *heldBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err != nil {
+		b.timer.Stop()
+	} else if n > 0 && !b.closed {
+		b.timer.Reset(b.idle)
+	}
+	return n, err
 }
 
 func (b *heldBody) Close() error {
-	err := b.ReadCloser.Close()
-	b.once.Do(b.release)
-	return err
+	b.once.Do(func() {
+		b.mu.Lock()
+		b.closed = true
+		b.timer.Stop()
+		b.mu.Unlock()
+		b.cancel()
+		b.err = b.ReadCloser.Close()
+		b.release()
+	})
+	return b.err
 }

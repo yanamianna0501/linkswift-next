@@ -26,14 +26,14 @@ try {
 }
 `
 
-func (System) Pick(ctx context.Context, initialDir, title string) (string, error) {
+func (s System) Pick(ctx context.Context, initialDir, title string) (string, error) {
 	if title == "" {
 		title = "Choose a download folder"
 	}
 	command := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", chooseFolder)
 	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	command.Env = append(command.Environ(), "LINKSWIFT_PICKER_TITLE="+title, "LINKSWIFT_PICKER_DIR="+initialDir)
-	output, err := command.Output()
+	output, err := s.output(command)
 	if err != nil {
 		return "", fmt.Errorf("Windows folder dialog failed: %w", err)
 	}

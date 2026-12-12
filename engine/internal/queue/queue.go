@@ -26,21 +26,41 @@ const (
 )
 
 type Engine struct {
-	mu       sync.Mutex
-	ctx      context.Context
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
-	client   *http.Client
-	slots    *scheduler
-	store    *checkpoint.Store
-	output   string
-	stateKey string
-	linkFile func(string, string) error
-	jobs     map[string]*job
-	sessions map[*Session]struct{}
+	// mu guards registry and sessions only. Never wait for a job lock or
+	// perform filesystem operations with mu held. Lock order is job -> engine.
+	files           chan struct{}
+	unavailable     map[string]error
+	pending         map[string]chan struct{}
+	history         []string
+	pruning         bool
+	historyErr      error
+	pruneMu         sync.Mutex
+	syncPublication func(string, string, bool) error
+	save            func(*checkpoint.Record, *os.File) error
+	mu              sync.Mutex
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+	client          *http.Client
+	slots           *scheduler
+	store           *checkpoint.Store
+	output          string
+	stateKey        string
+	linkFile        func(string, string) error
+	jobs            map[string]*job
+	sessions        map[*Session]struct{}
+}
+
+type runResult struct {
+	done     chan struct{}
+	snapshot ipc.Snapshot
+	code     string
 }
 
 type job struct {
+	mu           sync.Mutex
+	result       *runResult
+	unreserved   bool
 	record       checkpoint.Record
 	seq          ipc.UInt
 	bytes        int64
@@ -51,7 +71,6 @@ type job struct {
 	attempts     map[int64]int64
 	inFlight     map[int64]bool
 	cancel       context.CancelFunc
-	done         chan struct{}
 	stop         string
 }
 
@@ -86,12 +105,15 @@ func open(store *checkpoint.Store, state, output string) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	records, err := store.Load()
+	unavailable := make(map[string]error)
+	records, err := store.LoadReporting(func(id string, err error) { unavailable[id] = err })
 	if err != nil {
 		return nil, err
 	}
 	e := &Engine{
-		client: policy.Client(), slots: newScheduler(), store: store, output: output, linkFile: os.Link,
+		unavailable: unavailable, pending: make(map[string]chan struct{}), files: make(chan struct{}, globalLimit),
+		syncPublication: syncPublication, save: store.Save,
+		client: policy.Client(), slots: newScheduler(), store: store, output: output,
 		stateKey: hex.EncodeToString(key[:16]), jobs: make(map[string]*job), sessions: make(map[*Session]struct{}),
 	}
 	if _, err := e.stagingDir(output, true); err != nil {
@@ -99,9 +121,12 @@ func open(store *checkpoint.Store, state, output string) (*Engine, error) {
 	}
 	for _, r := range records {
 		if err := e.recover(r); err != nil {
-			return nil, err
+			e.unavailable[r.Spec.JobID] = err
+			continue
 		}
+		e.remember(e.jobs[r.Spec.JobID])
 	}
+	e.restoreHistory()
 	e.ctx, e.cancel = context.WithCancel(context.Background())
 	return e, nil
 }
@@ -123,14 +148,18 @@ func (e *Engine) recover(r checkpoint.Record) error {
 		// Legacy checkpoints used the host download directory for staging and publishing.
 		recovered.SaveDir = e.output
 	}
+	if _, err := checkedSubdirs(recovered.SaveDir, nil, false); err != nil {
+		return err
+	}
 	if !r.Published && r.PublishName != "" {
 		published, err := e.recoverPublication(&recovered)
 		if err != nil {
 			return err
 		}
 		if published {
+			recovered.FinishedAt = finishTime()
 			recovered.Published, recovered.Phase, recovered.Error = true, "completed", ""
-		} else if r.MovePending && r.Phase == "completed" {
+		} else {
 			recovered.Phase, recovered.Error = "needs_source", ""
 		}
 	}
@@ -139,7 +168,9 @@ func (e *Engine) recover(r checkpoint.Record) error {
 	default:
 		recovered.Phase, recovered.Error = "needs_source", ""
 	}
-	if recovered.Phase != "completed" {
+	if recovered.Published {
+		recovered.Bitmap = nil
+	} else {
 		recovered.PublishName, recovered.Digest = "", ""
 	}
 	recovered.MovePending = false
@@ -149,28 +180,35 @@ func (e *Engine) recover(r checkpoint.Record) error {
 		}
 		recovered.Bitmap = nil
 	}
-	if recovered.Phase != r.Phase || recovered.PublishName != r.PublishName ||
-		recovered.Published != r.Published || recovered.SaveDir != r.SaveDir || r.MovePending {
-		if err := e.store.Save(&recovered, nil); err != nil {
-			return err
-		}
+	// The old high-water mark might itself have been delivered. Make the
+	// next block durable even when no recovery transition was needed.
+	seq := recovered.SequenceEnd
+	if err := reserve(&recovered); err != nil {
+		return err
+	}
+	if err := e.save(&recovered, nil); err != nil {
+		return err
 	}
 	if recovered.Published {
 		if err := e.removePart(&recovered); err != nil {
 			return err
 		}
 	}
-	j := newJob(recovered, recovered.SequenceEnd)
+	j := newJob(recovered, seq+1)
 	j.recount()
 	e.jobs[r.Spec.JobID] = j
 	return nil
 }
 
 func (j *job) recount() {
-	if j.record.Mode == "stream" {
-		if j.record.Published {
-			j.bytes = j.record.Size
+	if j.record.Published {
+		j.bytes = j.record.Size
+		if j.record.Mode == "range" {
+			j.committed = fetch.Count(j.record.Size)
 		}
+		return
+	}
+	if j.record.Mode == "stream" {
 		return
 	}
 	// Visit only the recorded prefix; the object size may be much larger.
@@ -190,7 +228,7 @@ func (e *Engine) Close() error {
 	e.mu.Unlock()
 	e.wg.Wait()
 	e.client.CloseIdleConnections()
-	return e.store.Close()
+	return errors.Join(e.historyErr, e.store.Close())
 }
 
 func (j *job) snapshot() ipc.Snapshot {
@@ -237,7 +275,7 @@ func (j *job) chunks(from int64, limit int) ([]ipc.Chunk, *int64) {
 		start, end := fetch.Bounds(index, j.record.Size)
 		chunk := ipc.Chunk{Index: index, Start: ipc.UInt(start), End: ipc.UInt(end), Attempts: j.attempts[index]}
 		switch {
-		case j.record.Has(index):
+		case j.record.Published || j.record.Has(index):
 			chunk.State, chunk.Attempts = "committed", max(1, chunk.Attempts)
 		case j.inFlight[index]:
 			chunk.State, chunk.Attempts = "in_flight", max(1, chunk.Attempts)
@@ -252,43 +290,72 @@ func (j *job) chunks(from int64, limit int) ([]ipc.Chunk, *int64) {
 	return result, nil
 }
 
-// emit runs under e.mu. The durable sequence reservation lets resumed hosts
-// advance even if the last emitted progress snapshot had no checkpoint write.
-func (e *Engine) emit(j *job, force bool) {
+func reserve(r *checkpoint.Record) error {
+	const maxSeq = ipc.UInt(1<<63 - 1)
+	if r.SequenceEnd == maxSeq {
+		return errors.New("sequence exhausted")
+	}
+	r.SequenceEnd += min(sequenceBlock, maxSeq-r.SequenceEnd)
+	return nil
+}
+
+// persist reserves the next event in the same replacement as the transition.
+// Callers hold j.mu, so no intermediate state is observable by RPC readers.
+func (e *Engine) persist(j *job, r *checkpoint.Record, part *os.File) error {
+	if j.seq == r.SequenceEnd {
+		if err := reserve(r); err != nil {
+			return err
+		}
+	}
+	return e.save(r, part)
+}
+
+func (e *Engine) emit(j *job, force bool) error {
 	now := time.Now()
 	if !force && now.Sub(j.lastProgress) < progressInterval {
-		return
+		return nil
 	}
 	if j.seq == j.record.SequenceEnd {
-		old := j.record.SequenceEnd
-		if old > ipc.UInt(1<<63-1)-sequenceBlock {
-			return
+		r := j.record
+		if err := e.persist(j, &r, nil); err != nil {
+			return err
 		}
-		j.record.SequenceEnd += sequenceBlock
-		if err := e.store.Save(&j.record, nil); err != nil {
-			j.record.SequenceEnd = old
-			return
-		}
+		j.record.SequenceEnd = r.SequenceEnd
 	}
 	j.lastProgress = now
 	j.seq++
 	event := ipc.Event{V: 1, Event: "progress", Snapshot: j.snapshot()}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	for session := range e.sessions {
 		if after, found := session.jobs[j.record.Spec.JobID]; found && j.seq > after {
 			session.send(event)
 			session.jobs[j.record.Spec.JobID] = j.seq
 		}
 	}
+	return nil
 }
 
-func (e *Engine) phase(j *job, next, code string) bool {
-	j.record.Phase, j.record.Error = next, code
-	ok := e.store.Save(&j.record, nil) == nil
-	if !ok {
-		j.record.Phase, j.record.Error = "failed", "IO"
+func (e *Engine) phase(j *job, next, code string) error {
+	r := j.record
+	r.Phase, r.Error = next, code
+	if next == "canceled" {
+		r.FinishedAt = finishTime()
 	}
-	e.emit(j, true)
-	return ok
+	if err := e.persist(j, &r, nil); err != nil {
+		// Report a local I/O failure only within an already durable block.
+		// Leave the previous on-disk intent intact for recovery.
+		if j.seq == j.record.SequenceEnd {
+			j.unreserved = true
+		} else {
+			j.record.Phase, j.record.Error = "failed", "IO"
+			err = errors.Join(err, e.emit(j, true))
+		}
+		return err
+	}
+	j.record = r
+	j.unreserved = false
+	return e.emit(j, true)
 }
 
 type Session struct {
@@ -315,68 +382,94 @@ func (s *Session) Close() {
 func (s *Session) Handle(req ipc.Request) {
 	e := s.engine
 	e.mu.Lock()
+	if s.closed {
+		e.mu.Unlock()
+		return
+	}
+	if e.ctx.Err() != nil {
+		s.send(ipc.Reply{V: 1, ID: req.ID, Error: "CONFLICT"})
+		e.mu.Unlock()
+		return
+	}
+	// Close waits for RPCs admitted before cancellation, including submits
+	// which may still start a worker after releasing the registry lock.
+	e.wg.Add(1)
+	defer e.wg.Done()
+	j := e.jobs[req.JobID]
+	unavailable := e.unavailable[req.JobID]
+	e.mu.Unlock()
+
+	var code string
+	if req.Op == "submit" {
+		j, code = e.submit(*req.Spec, *req.Source)
+	} else if unavailable != nil {
+		code = "IO"
+	} else if j == nil {
+		code = "NOT_FOUND"
+	}
+	reply := ipc.Reply{V: 1, ID: req.ID}
+	if code == "" {
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		switch {
+		case j.unreserved:
+			code = "IO"
+		case req.Op == "chunks":
+			reply.Chunks, reply.Next = j.chunks(req.From, req.Limit)
+		case req.Op == "pause" || req.Op == "cancel":
+			reply.Snapshot, code = e.control(j, req.Op)
+		case req.Op == "resume":
+			code = e.resume(j, *req.Source)
+		case req.Op == "get" || req.Op == "submit" || req.Op == "subscribe":
+		default:
+			code = "INVALID"
+		}
+		if code == "" && reply.Snapshot == nil && req.Op != "chunks" {
+			snapshot := j.snapshot()
+			reply.Snapshot = &snapshot
+		}
+	}
+	reply.OK, reply.Error = code == "", code
+	e.mu.Lock()
 	defer e.mu.Unlock()
 	if s.closed {
 		return
 	}
-	sendError := func(code string) { s.send(ipc.Reply{V: 1, ID: req.ID, Error: code}) }
-	if e.ctx.Err() != nil {
-		sendError("CONFLICT")
-		return
-	}
-	sendSnapshot := func(j *job) {
-		snapshot := j.snapshot()
-		s.send(ipc.Reply{V: 1, ID: req.ID, OK: true, Snapshot: &snapshot})
-	}
-	if req.Op == "submit" {
-		j, code := e.submit(*req.Spec, *req.Source)
-		if code != "" {
-			sendError(code)
-		} else {
-			sendSnapshot(j)
-		}
-		return
-	}
-	j := e.jobs[req.JobID]
-	if j == nil {
-		sendError("NOT_FOUND")
-		return
-	}
-	switch req.Op {
-	case "get":
-		sendSnapshot(j)
-	case "subscribe":
-		sendSnapshot(j)
-		s.jobs[j.record.Spec.JobID] = max(req.AfterSeq, j.seq)
+	s.send(reply)
+	if reply.OK && req.Op == "subscribe" && e.jobs[req.JobID] == j {
+		s.jobs[req.JobID] = max(req.AfterSeq, j.seq)
 		e.sessions[s] = struct{}{}
-	case "chunks":
-		chunks, next := j.chunks(req.From, req.Limit)
-		s.send(ipc.Reply{V: 1, ID: req.ID, OK: true, Chunks: chunks, Next: next})
-	case "pause", "cancel":
-		code := e.control(j, req.Op)
-		if s.closed {
-			return
-		}
-		if code != "" {
-			sendError(code)
-		} else {
-			sendSnapshot(j)
-		}
-	case "resume":
-		phase := j.record.Phase
-		if j.done != nil || (phase != "paused" && phase != "needs_source" && phase != "failed") {
-			sendError("CONFLICT")
-		} else if _, err := policy.Parse(req.Source.URL); err != nil {
-			sendError("DENIED")
-		} else if !e.phase(j, "queued", "") {
-			sendError("IO")
-		} else {
-			e.start(j, *req.Source)
-			sendSnapshot(j)
-		}
-	default:
-		sendError("INVALID")
 	}
+}
+
+func (e *Engine) resume(j *job, source ipc.Source) string {
+	phase := j.record.Phase
+	if j.result != nil || (phase != "paused" && phase != "needs_source" && phase != "failed") {
+		return "CONFLICT"
+	}
+	if _, err := policy.Parse(source.URL); err != nil {
+		return "DENIED"
+	}
+	if j.record.PublishName != "" {
+		// Never reopen a part which could already be linked to a final file.
+		published, err := e.recoverPublication(&j.record)
+		if err != nil {
+			return "IO"
+		}
+		if published {
+			if err := e.complete(j); err != nil {
+				return "IO"
+			}
+			e.remember(j)
+			return ""
+		}
+		j.record.PublishName, j.record.Digest, j.record.MovePending = "", "", false
+	}
+	if e.phase(j, "queued", "") != nil {
+		return "IO"
+	}
+	e.start(j, source)
+	return ""
 }
 
 func (e *Engine) submit(spec ipc.Spec, source ipc.Source) (*job, string) {
@@ -388,11 +481,37 @@ func (e *Engine) submit(spec ipc.Spec, source ipc.Source) (*job, string) {
 	if _, err := policy.Parse(source.URL); err != nil {
 		return nil, "DENIED"
 	}
-	if existing := e.jobs[spec.JobID]; existing != nil {
-		if reflect.DeepEqual(existing.record.Spec, spec) {
-			return existing, ""
+	// Serialize only submissions for this ID while creating directories.
+	for {
+		e.mu.Lock()
+		if e.unavailable[spec.JobID] != nil {
+			e.mu.Unlock()
+			return nil, "IO"
 		}
-		return nil, "CONFLICT"
+		if existing := e.jobs[spec.JobID]; existing != nil {
+			e.mu.Unlock()
+			existing.mu.Lock()
+			defer existing.mu.Unlock()
+			if reflect.DeepEqual(existing.record.Spec, spec) {
+				return existing, ""
+			}
+			return nil, "CONFLICT"
+		}
+		if wait := e.pending[spec.JobID]; wait != nil {
+			e.mu.Unlock()
+			<-wait
+			continue
+		}
+		wait := make(chan struct{})
+		e.pending[spec.JobID] = wait
+		e.mu.Unlock()
+		defer func() {
+			e.mu.Lock()
+			delete(e.pending, spec.JobID)
+			close(wait)
+			e.mu.Unlock()
+		}()
+		break
 	}
 	saveDir := e.output
 	if spec.SaveDir != "" {
@@ -415,54 +534,58 @@ func (e *Engine) submit(spec ipc.Spec, source ipc.Source) (*job, string) {
 	j := newJob(checkpoint.Record{
 		Spec: spec, SaveDir: saveDir, Phase: "queued", Mode: "unknown", Size: size, SequenceEnd: sequenceBlock,
 	}, 1)
-	if err := e.store.Save(&j.record, nil); err != nil {
+	if err := e.save(&j.record, nil); err != nil {
 		return nil, "IO"
 	}
+	j.mu.Lock()
+	e.mu.Lock()
 	e.jobs[spec.JobID] = j
+	e.mu.Unlock()
 	e.start(j, source)
+	j.mu.Unlock()
 	return j, ""
 }
 
-func (e *Engine) control(j *job, operation string) string {
+func (e *Engine) control(j *job, operation string) (*ipc.Snapshot, string) {
 	next := "paused"
 	if operation == "cancel" {
 		next = "canceled"
 	}
 	if j.record.Phase == next {
-		return ""
+		return nil, ""
 	}
-	if j.record.Phase == "completed" || j.record.Phase == "canceled" {
-		return "CONFLICT"
+	if j.record.Phase == "completed" || j.record.Phase == "canceled" || j.record.PublishName != "" {
+		return nil, "CONFLICT"
 	}
-	if j.done == nil {
-		if !e.stopJob(j, next) {
-			return "IO"
+	run := j.result
+	if run == nil {
+		if err := e.stopJob(j, next); err != nil {
+			return nil, "IO"
 		}
-		return ""
+		e.remember(j)
+		return nil, ""
 	}
 	if j.stop == "" || next == "canceled" {
 		j.stop = next
 	}
 	j.cancel()
-	done := j.done
-	e.mu.Unlock()
-	<-done
-	e.mu.Lock()
-	if j.record.Phase == "failed" {
-		return "IO"
+	j.mu.Unlock()
+	<-run.done
+	j.mu.Lock()
+	if run.code != "" {
+		return nil, run.code
 	}
-	return ""
+	return &run.snapshot, ""
 }
 
-func (e *Engine) stopJob(j *job, next string) bool {
+func (e *Engine) stopJob(j *job, next string) error {
 	if next == "canceled" {
 		e.clear(j)
+		if err := e.removePart(&j.record); err != nil {
+			return errors.Join(err, e.phase(j, "failed", "IO"))
+		}
 	}
-	ok := e.phase(j, next, "")
-	if next == "canceled" {
-		ok = e.remove(j) && ok
-	}
-	return ok
+	return e.phase(j, next, "")
 }
 
 func (e *Engine) remove(j *job) bool {
@@ -472,21 +595,31 @@ func (e *Engine) remove(j *job) bool {
 func (e *Engine) clear(j *job) {
 	j.record.ETag, j.record.Digest, j.record.PublishName = "", "", ""
 	j.record.MovePending = false
+	j.record.LastModified, j.record.ResourceKey = "", ""
 	j.record.Bitmap = nil
 	j.bytes, j.committed = 0, 0
 	j.resetAttempts()
 }
 
-func openPart(path string) (*os.File, error) {
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+func openPart(dir, path string) (*os.File, error) {
+	tree, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer tree.Close()
+	path, err = filepath.Rel(dir, path)
+	if err != nil {
+		return nil, err
+	}
+	file, err := tree.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err == nil || !errors.Is(err, fs.ErrExist) {
 		return file, err
 	}
-	entry, err := os.Lstat(path)
+	entry, err := tree.Lstat(path)
 	if err != nil || !entry.Mode().IsRegular() {
 		return nil, errors.New("invalid staging file")
 	}
-	file, err = os.OpenFile(path, os.O_RDWR, 0)
+	file, err = tree.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return nil, err
 	}

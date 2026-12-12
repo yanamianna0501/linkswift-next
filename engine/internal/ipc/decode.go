@@ -79,7 +79,7 @@ func CorrelationID(payload []byte) string {
 	if len(payload) == 0 || len(payload) > MaxFrameBytes || !utf8.Valid(payload) {
 		return ""
 	}
-	fields := readObject(payload)
+	fields := readFields(payload)
 	var id string
 	fields.match("id", &id, uuidPattern)
 	if fields.err != nil {
@@ -144,7 +144,7 @@ func decodeRequest(fields *wireObject) (Request, error) {
 }
 
 func decodeSpec(body []byte) (Spec, error) {
-	fields := readObject(body)
+	fields := readFields(body)
 	var spec Spec
 	fields.match("jobId", &spec.JobID, uuidPattern)
 	fields.read("provider", &spec.Provider)
@@ -160,7 +160,7 @@ func decodeSpec(body []byte) (Spec, error) {
 }
 
 func decodeSource(body []byte) (Source, error) {
-	fields := readObject(body)
+	fields := readFields(body)
 	var source Source
 	var headers [][]*string
 	var cookies []json.RawMessage
@@ -185,7 +185,7 @@ func decodeSource(body []byte) (Source, error) {
 	}
 	source.Cookies = make([]Cookie, 0, len(cookies))
 	for _, rawCookie := range cookies {
-		cookieFields := readObject(rawCookie)
+		cookieFields := readFields(rawCookie)
 		var cookie Cookie
 		cookieFields.match("name", &cookie.Name, cookieNamePattern)
 		cookieFields.match("value", &cookie.Value, cookieValuePattern)
@@ -258,7 +258,7 @@ func decodeEvent(fields *wireObject) (Event, error) {
 }
 
 func decodeChunk(body []byte) (Chunk, error) {
-	fields := readObject(body)
+	fields := readFields(body)
 	var chunk Chunk
 	chunk.Index = fields.count("index")
 	chunk.Attempts = fields.count("attempts")
@@ -272,7 +272,7 @@ func decodeChunk(body []byte) (Chunk, error) {
 }
 
 func decodeSnapshot(body []byte) (Snapshot, error) {
-	fields := readObject(body)
+	fields := readFields(body)
 	var snapshot Snapshot
 	fields.match("jobId", &snapshot.JobID, uuidPattern)
 	fields.read("seq", &snapshot.Seq)
@@ -285,7 +285,7 @@ func decodeSnapshot(body []byte) (Snapshot, error) {
 	fields.readNullable("sha256", &snapshot.SHA256)
 	fields.readNullable("error", &snapshot.Error)
 	fields.readPaths(&snapshot.SaveDir, &snapshot.RelativePath)
-	counts := readObject(fields.take("chunkCounts"))
+	counts := readFields(fields.take("chunkCounts"))
 	snapshot.ChunkCounts = ChunkCounts{
 		Pending: counts.count("pending"), InFlight: counts.count("inFlight"), Committed: counts.count("committed"),
 	}
@@ -298,6 +298,53 @@ func decodeSnapshot(body []byte) (Snapshot, error) {
 	return snapshot, fields.finish()
 }
 
+// UniqueKeys checks every object, including those embedded in array values.
+// Token decodes escaped keys before comparison. UseNumber avoids float overflow.
+func UniqueKeys(data []byte) bool {
+	if !json.Valid(data) {
+		return false
+	} // Enforce the standard library nesting limit before recursion.
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.UseNumber()
+	var value func() bool
+	value = func() bool {
+		tok, err := d.Token()
+		if err != nil {
+			return false
+		}
+		switch tok {
+		case json.Delim('{'):
+			seen := make(map[string]bool)
+			for d.More() {
+				key, err := d.Token()
+				name, ok := key.(string)
+				if err != nil || !ok || seen[name] {
+					return false
+				}
+				seen[name] = true
+				if !value() {
+					return false
+				}
+			}
+		case json.Delim('['):
+			for d.More() {
+				if !value() {
+					return false
+				}
+			}
+		default:
+			return true
+		}
+		_, err = d.Token()
+		return err == nil
+	}
+	if !value() {
+		return false
+	}
+	_, err := d.Token()
+	return err == io.EOF
+}
+
 // wireObject consumes fields by exact, case-sensitive name. Finish rejects leftovers.
 type wireObject struct {
 	fields map[string]json.RawMessage
@@ -305,6 +352,14 @@ type wireObject struct {
 }
 
 func readObject(body []byte) *wireObject {
+	if !UniqueKeys(body) {
+		return &wireObject{err: ErrInvalidEnvelope}
+	}
+	return readFields(body)
+}
+
+// Nested fields have already passed the recursive key check.
+func readFields(body []byte) *wireObject {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	object := &wireObject{fields: make(map[string]json.RawMessage)}
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
@@ -403,3 +458,11 @@ func (object *wireObject) finish() error {
 	}
 	return object.err
 }
+
+// ValidState checks the wire enums also used by durable snapshots.
+func ValidState(phase, mode, code string) bool {
+	return slices.Contains(phases, phase) && slices.Contains(modes, mode) &&
+		(code == "" || slices.Contains(errorCodes, code))
+}
+
+func ValidDigest(value string) bool { return digestPattern.MatchString(value) }

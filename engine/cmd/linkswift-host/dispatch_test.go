@@ -14,6 +14,7 @@ import (
 	"github.com/linkswift/linkswift-next/engine/internal/httpdbg"
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
 	"github.com/linkswift/linkswift-next/engine/internal/queue"
+	"github.com/linkswift/linkswift-next/engine/internal/testnet"
 )
 
 const pickerRequestID = "12345678-0000-4000-8000-123456789abc"
@@ -131,13 +132,15 @@ func nativeRequests(t *testing.T, h *host) func(ipc.Request) ipc.Reply {
 func debugRequests(t *testing.T, h *host) func(ipc.Request) ipc.Reply {
 	t.Helper()
 	const origin = "https://debug.example"
-	server, err := httpdbg.Listen("127.0.0.1:0", []string{origin}, h.newSession)
+	var network testnet.Network
+	server, err := httpdbg.NewServer(network.Listen(t), []string{origin}, h.newSession)
 	if err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve() }()
-	client := &http.Client{Timeout: 3 * time.Second}
+	client := network.Client()
+	client.Timeout = 3 * time.Second
 	t.Cleanup(func() {
 		client.CloseIdleConnections()
 		_ = server.Close()

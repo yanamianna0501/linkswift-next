@@ -3,44 +3,48 @@ package policy
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
+	"github.com/linkswift/linkswift-next/engine/internal/testnet"
 )
 
 func TestRedirectCredentialsNeverReturnAfterCrossingOrigin(t *testing.T) {
+	var network testnet.Network
 	var primaryURL string
 	ready := make(chan struct{})
-	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	secondary := network.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assertCredentials(t, r, false)
 		<-ready
 		http.Redirect(w, r, primaryURL+"/returned", http.StatusFound)
 	}))
-	defer secondary.Close()
-	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+	primary := network.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/":
 			assertCredentials(t, r, true)
 			http.Redirect(w, r, "/same", http.StatusFound)
 		case "/same":
 			assertCredentials(t, r, true)
-			http.Redirect(w, r, secondary.URL, http.StatusFound)
+			http.Redirect(w, r, secondary, http.StatusFound)
 		case "/returned":
 			assertCredentials(t, r, false)
 			w.WriteHeader(http.StatusNoContent)
 		}
 	}))
-	defer primary.Close()
-	primaryURL = primary.URL
+
+	primaryURL = primary
 	close(ready)
 	client := Client()
+	client.Transport.(*originTransport).base.DialContext = network.DialContext
 	defer client.CloseIdleConnections()
 	req, err := Request(context.Background(), ipc.Source{
-		URL:     primary.URL + "/?private=1",
+		URL:     primary + "/?private=1",
 		Headers: []ipc.Header{{"authorization", "secret"}, {"referer", "https://example.org/private"}},
 		Cookies: []ipc.Cookie{{Name: "session", Value: "secret"}},
 	})
@@ -69,15 +73,17 @@ func assertCredentials(t *testing.T, r *http.Request, present bool) {
 func TestRedirectLimitAndDestination(t *testing.T) {
 	for _, target := range []string{"/", "file:///etc/hosts", "http://user:password@127.0.0.1/"} {
 		t.Run(strings.Split(target, ":")[0], func(t *testing.T) {
+			var network testnet.Network
 			var count atomic.Int32
-			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			s := network.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				count.Add(1)
 				http.Redirect(w, r, target, http.StatusFound)
 			}))
-			defer s.Close()
+
 			c := Client()
+			c.Transport.(*originTransport).base.DialContext = network.DialContext
 			defer c.CloseIdleConnections()
-			res, err := c.Get(s.URL)
+			res, err := c.Get(s)
 			if res != nil {
 				res.Body.Close()
 			}
@@ -92,5 +98,42 @@ func TestRedirectLimitAndDestination(t *testing.T) {
 				t.Errorf("requests = %d, want %d", got, want)
 			}
 		})
+	}
+}
+
+func TestIdleTimeoutResetsOnBodyProgress(t *testing.T) {
+	var network testnet.Network
+	url := network.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for range 6 {
+			io.WriteString(w, "x")
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+		<-r.Context().Done()
+	}))
+	client := ClientWithIdleTimeout(200 * time.Millisecond)
+	client.Timeout = 3 * time.Second
+	transport := client.Transport.(*originTransport)
+	transport.base.DialContext = network.DialContext
+	defer client.CloseIdleConnections()
+	res, err := client.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	data, err := io.ReadAll(res.Body)
+	res.Body.Close()
+	res.Body.Close()
+	if err == nil || string(data) != "xxxxxx" || time.Since(start) > 2*time.Second {
+		t.Fatal(string(data), err, time.Since(start))
+	}
+	transport.mu.Lock()
+	defer transport.mu.Unlock()
+	if len(transport.gates) != 0 {
+		t.Fatal("stalled request leaked its origin slot")
 	}
 }

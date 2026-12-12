@@ -28,3 +28,5 @@ func SyncDir(dir string) error {
 	}
 	return errors.Join(file.Sync(), file.Close())
 }
+
+func replaceFile(src, dst string) error { return os.Rename(src, dst) }

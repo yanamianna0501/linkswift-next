@@ -39,7 +39,7 @@ func SHA256(ctx context.Context, file *os.File, size int64) (string, error) {
 }
 
 func Candidate(name string, collision int) string {
-	if collision == 0 {
+	if collision == 0 && len(name) <= 255 {
 		return name
 	}
 	ext := filepath.Ext(name)
@@ -47,7 +47,10 @@ func Candidate(name string, collision int) string {
 	if stem == "" || len(ext) > 32 {
 		stem, ext = name, ""
 	}
-	suffix := " (" + strconv.Itoa(collision) + ")" + ext
+	suffix := ext
+	if collision != 0 {
+		suffix = " (" + strconv.Itoa(collision) + ")" + ext
+	}
 	limit := min(len(stem), 255-len(suffix))
 	for limit < len(stem) && !utf8.RuneStart(stem[limit]) {
 		limit--
@@ -55,13 +58,25 @@ func Candidate(name string, collision int) string {
 	return stem[:limit] + suffix
 }
 
-func Linked(part, destination string) bool {
+func Linked(part, destination string) (bool, error) {
 	staged, err := os.Lstat(part)
-	if err != nil || !staged.Mode().IsRegular() {
-		return false
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !staged.Mode().IsRegular() {
+		return false, errors.New("invalid staging file")
 	}
 	target, err := os.Lstat(destination)
-	return err == nil && os.SameFile(staged, target)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(staged, target), nil
 }
 
 // MatchesFile confirms a moved publication after a crash interrupted its checkpoint.

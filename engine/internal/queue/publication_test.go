@@ -230,3 +230,63 @@ func TestRecoverExclusivePublication(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicationDurabilityAndRetry(t *testing.T) {
+	for _, step := range []string{"sync", "checkpoint", "move"} {
+		t.Run(step, func(t *testing.T) {
+			e := testEngine(t)
+			j, part, dst := stagePublication(t, e)
+			e.jobs[testID] = j
+			var events []string
+			s := e.NewSession(func(v ipc.Envelope) {
+				if event, ok := v.(ipc.Event); ok {
+					events = append(events, event.Snapshot.Phase)
+				}
+			})
+			defer s.Close()
+			s.Handle(ipc.Request{Op: "subscribe", JobID: testID})
+			if step == "move" {
+				e.linkFile = func(string, string) error { return errors.ErrUnsupported }
+			}
+			if step == "checkpoint" {
+				e.save = func(r *checkpoint.Record, f *os.File) error {
+					if r.Published {
+						return syscall.ENOSPC
+					}
+					return e.store.Save(r, f)
+				}
+			} else {
+				e.syncPublication = func(string, string, bool) error { return syscall.EIO }
+			}
+			if failure := e.publish(e.ctx, j, j.record.Digest); failure == nil || failure.Code != "IO" {
+				t.Fatal(failure)
+			}
+			if j.record.Published || j.record.Phase == "completed" || j.record.PublishName == "" || len(events) != 0 {
+				t.Fatal(j.record, events)
+			}
+			if err := e.phase(j, "failed", "IO"); err != nil {
+				t.Fatal(err)
+			}
+			records, err := e.store.Load()
+			if err != nil || len(records) != 1 || records[0].Published || records[0].PublishName == "" {
+				t.Fatal(records, err)
+			}
+			e.save, e.syncPublication = e.store.Save, syncPublication
+			if code := e.resume(j, ipc.Source{URL: "https://example.org/"}); code != "" {
+				t.Fatal(code)
+			}
+			if len(events) != 2 || events[0] != "failed" || events[1] != "completed" || !j.record.Published {
+				t.Fatal(events, j.record)
+			}
+			if data, err := os.ReadFile(dst); err != nil || string(data) != publicationData {
+				t.Fatal(string(data), err)
+			}
+			if _, err := os.Stat(part); !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if entries, err := os.ReadDir(filepath.Dir(dst)); err != nil || len(entries) != 1 {
+				t.Fatal(entries, err)
+			}
+		})
+	}
+}

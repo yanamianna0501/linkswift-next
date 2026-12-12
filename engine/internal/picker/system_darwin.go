@@ -24,11 +24,11 @@ const chooseFolder = `on run argv
 	end try
 end run`
 
-func (System) Pick(ctx context.Context, initialDir, title string) (string, error) {
+func (s System) Pick(ctx context.Context, initialDir, title string) (string, error) {
 	if title == "" {
 		title = "Choose a download folder"
 	}
-	output, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-e", chooseFolder, "--", title, initialDir).Output()
+	output, err := s.output(exec.CommandContext(ctx, "/usr/bin/osascript", "-e", chooseFolder, "--", title, initialDir))
 	if err != nil {
 		return "", fmt.Errorf("macOS folder dialog failed: %w", err)
 	}

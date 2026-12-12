@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/linkswift/linkswift-next/engine/internal/ipc"
 )
 
 type Picker interface {
@@ -14,7 +17,16 @@ type Picker interface {
 	Pick(ctx context.Context, initialDir, title string) (string, error)
 }
 
-type System struct{}
+type System struct {
+	run func(*exec.Cmd) ([]byte, error)
+}
+
+func (s System) output(cmd *exec.Cmd) ([]byte, error) {
+	if s.run != nil {
+		return s.run(cmd)
+	}
+	return cmd.Output()
+}
 
 // Select handles the common input and output rules for all picker implementations.
 func Select(ctx context.Context, picker Picker, initialDir, title string) (string, error) {
@@ -31,7 +43,7 @@ func Select(ctx context.Context, picker Picker, initialDir, title string) (strin
 	if err != nil || path == "" {
 		return "", err
 	}
-	if !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
+	if !filepath.IsAbs(path) || !ipc.ValidSaveDir(path) || !ipc.ValidSaveDir(filepath.Clean(path)) {
 		return "", errors.New("folder picker returned an invalid directory")
 	}
 	return filepath.Clean(path), nil

@@ -32,9 +32,9 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 		for ; active > 0; active-- {
 			<-results
 		}
-		e.mu.Lock()
+		j.mu.Lock()
 		clear(j.inFlight)
-		e.mu.Unlock()
+		j.mu.Unlock()
 	}()
 	pending := make([]delayedRange, 0, maxDelayedRanges)
 	count := fetch.Count(result.Size)
@@ -47,11 +47,11 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 				work = pending[index]
 				pending = append(pending[:index], pending[index+1:]...)
 			} else if len(pending) < maxDelayedRanges {
-				e.mu.Lock()
+				j.mu.Lock()
 				for cursor < count && j.record.Has(cursor) {
 					cursor++
 				}
-				e.mu.Unlock()
+				j.mu.Unlock()
 				if cursor == count {
 					break
 				}
@@ -60,13 +60,13 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 			} else {
 				break
 			}
-			e.mu.Lock()
+			j.mu.Lock()
 			j.inFlight[work.index] = true
 			// A first attempt's count can be derived from its state.
 			if work.attempt > 1 {
 				j.attempts[work.index] = work.attempt
 			}
-			e.mu.Unlock()
+			j.mu.Unlock()
 			active++
 			go func(index, attempt int64) {
 				start, end := fetch.Bounds(index, result.Size)
@@ -100,10 +100,10 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 			if timer != nil {
 				timer.Stop()
 			}
-			e.mu.Lock()
+			j.mu.Lock()
 			delete(j.inFlight, outcome.index)
 			if ctx.Err() != nil {
-				e.mu.Unlock()
+				j.mu.Unlock()
 				return nil
 			}
 			failure := outcome.failure
@@ -112,7 +112,7 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 			} else {
 				j.attempts[outcome.index] = outcome.attempt
 			}
-			e.mu.Unlock()
+			j.mu.Unlock()
 			if failure != nil {
 				if !failure.Retry || outcome.attempt == fetch.Attempts {
 					return failure
@@ -138,13 +138,17 @@ func firstDue(pending []delayedRange, now time.Time) int {
 
 func (e *Engine) commit(j *job, file *os.File, index int64) *fetch.Failure {
 	j.record.Mark(index)
-	if err := e.store.Save(&j.record, file); err != nil {
+	r := j.record
+	if err := e.persist(j, &r, file); err != nil {
 		j.record.Unmark(index)
 		return fetch.Fault("IO")
 	}
+	j.record.SequenceEnd = r.SequenceEnd
 	start, end := fetch.Bounds(index, j.record.Size)
 	j.bytes += end - start + 1
 	j.committed++
-	e.emit(j, false)
+	if e.emit(j, false) != nil {
+		return fetch.Fault("IO")
+	}
 	return nil
 }

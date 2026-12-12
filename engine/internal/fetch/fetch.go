@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	ChunkSize  int64 = 4 << 20
-	BufferSize       = 64 << 10
-	Attempts         = 5
+	ChunkSize     int64 = 4 << 20
+	BufferSize          = 64 << 10
+	Attempts            = 5
+	MaxRetryAfter       = 2 * time.Minute
 )
 
 type Failure struct {
@@ -55,22 +56,21 @@ func Status(res *http.Response) *Failure {
 
 func retryAfter(header string) time.Duration {
 	s := strings.TrimSpace(header)
-	if seconds, err := strconv.ParseUint(s, 10, 64); err == nil {
-		const max = time.Duration(1<<63 - 1)
-		if seconds > uint64(max/time.Second) {
-			return max
+	if seconds, err := strconv.ParseUint(s, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		if seconds > uint64(MaxRetryAfter/time.Second) {
+			return MaxRetryAfter
 		}
 		return time.Duration(seconds) * time.Second
 	}
 	if date, err := http.ParseTime(s); err == nil {
-		return max(0, time.Until(date))
+		return min(MaxRetryAfter, max(0, time.Until(date)))
 	}
 	return 0
 }
 
 func Backoff(attempt int, after time.Duration) time.Duration {
 	delay := min(8*time.Second, 250*time.Millisecond<<min(attempt-1, 5))
-	return max(after, min(8*time.Second, delay+time.Duration(rand.Int64N(int64(delay/2)))))
+	return max(min(after, MaxRetryAfter), min(8*time.Second, delay+time.Duration(rand.Int64N(int64(delay/2)))))
 }
 
 func Count(size int64) int64 {

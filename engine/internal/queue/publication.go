@@ -10,7 +10,11 @@ import (
 )
 
 func (e *Engine) publishCandidate(record *checkpoint.Record, part, dst string) error {
-	err := e.linkFile(part, dst)
+	link := e.linkFile
+	if link == nil {
+		link = func(src, dst string) error { return linkUnder(record.SaveDir, src, dst) }
+	}
+	err := link(part, dst)
 	if err == nil || errors.Is(err, fs.ErrExist) ||
 		(!errors.Is(err, errors.ErrUnsupported) && !unsupportedLink(err)) {
 		return err
@@ -24,7 +28,7 @@ func (e *Engine) publishCandidate(record *checkpoint.Record, part, dst string) e
 		return err
 	}
 	record.MovePending = true
-	if err := e.store.Save(record, nil); err != nil {
+	if err := e.save(record, nil); err != nil {
 		return err
 	}
 	// The move must still reject collisions that race with Lstat.
@@ -40,4 +44,27 @@ func syncPublication(part, dir string, moved bool) error {
 		return checkpoint.SyncDir(filepath.Dir(part))
 	}
 	return nil
+}
+
+// Root.Link was added in Go 1.25. Keep the Go 1.24 minimum while using
+// handle-relative publication on toolchains that support it.
+func linkUnder(dir, part, dst string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	linker, ok := any(root).(interface{ Link(string, string) error })
+	if !ok {
+		return os.Link(part, dst)
+	}
+	from, err := filepath.Rel(dir, part)
+	if err != nil {
+		return err
+	}
+	to, err := filepath.Rel(dir, dst)
+	if err != nil {
+		return err
+	}
+	return linker.Link(from, to)
 }

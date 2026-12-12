@@ -51,6 +51,23 @@ func Listen(addr string, allowedOrigins []string, newSession func(func(ipc.Envel
 	if err != nil || host != "127.0.0.1" {
 		return nil, errors.New("debug HTTP requires a 127.0.0.1 address with a port")
 	}
+	listener, err := net.Listen("tcp4", addr)
+	if err != nil {
+		return nil, err
+	}
+	s, err := NewServer(listener, allowedOrigins, newSession)
+	if err != nil {
+		listener.Close()
+	}
+	return s, err
+}
+
+// NewServer wraps an already bound IPv4 loopback listener.
+func NewServer(listener net.Listener, allowedOrigins []string, newSession func(func(ipc.Envelope)) Session) (*Server, error) {
+	host, _, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil || host != "127.0.0.1" {
+		return nil, errors.New("expected IPv4 loopback listener")
+	}
 	origins := make(map[string]struct{}, len(allowedOrigins))
 	for _, origin := range allowedOrigins {
 		if !validOrigin(origin) {
@@ -61,10 +78,6 @@ func Listen(addr string, allowedOrigins []string, newSession func(func(ipc.Envel
 	var secret [32]byte
 	if _, err := rand.Read(secret[:]); err != nil {
 		return nil, errors.New("could not generate debug token")
-	}
-	listener, err := net.Listen("tcp4", addr)
-	if err != nil {
-		return nil, err
 	}
 	server := &Server{
 		listener: listener, token: base64.RawURLEncoding.EncodeToString(secret[:]),

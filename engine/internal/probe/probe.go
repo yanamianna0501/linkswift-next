@@ -13,9 +13,10 @@ import (
 )
 
 type Result struct {
-	Mode string
-	Size int64 // -1 if the response and spec both omit a length.
-	ETag string
+	Mode         string
+	Size         int64 // -1 if the response and spec both omit a length.
+	ETag         string
+	LastModified string
 }
 
 func Get(ctx context.Context, client *http.Client, source ipc.Source, expected *ipc.UInt) (Result, *fetch.Failure) {
@@ -38,8 +39,14 @@ func Get(ctx context.Context, client *http.Client, source ipc.Source, expected *
 			(res.ContentLength >= 0 && res.ContentLength != 1) {
 			return Result{}, fetch.Fault("RANGE_INVALID")
 		}
-		size, err := ipc.ParseUInt(strings.TrimPrefix(ranges[0], "bytes 0-0/"))
-		if err != nil || size == 0 {
+		total := strings.TrimPrefix(ranges[0], "bytes 0-0/")
+		if total != "*" {
+			size, err := ipc.ParseUInt(total)
+			if err != nil || size == 0 {
+				return Result{}, fetch.Fault("RANGE_INVALID")
+			}
+			result.Size = int64(size)
+		} else if expected != nil && *expected == 0 {
 			return Result{}, fetch.Fault("RANGE_INVALID")
 		}
 		body, err := io.ReadAll(io.LimitReader(res.Body, 2))
@@ -49,9 +56,9 @@ func Get(ctx context.Context, client *http.Client, source ipc.Source, expected *
 		if len(body) != 1 {
 			return Result{}, fetch.Fault("RANGE_INVALID")
 		}
-		result.Size = int64(size)
 		tags := res.Header.Values("ETag")
-		if len(tags) == 1 && fetch.EntityTag(tags[0]) {
+		if result.Size > 0 && len(tags) == 1 && fetch.EntityTag(tags[0]) {
+			result.LastModified = res.Header.Get("Last-Modified")
 			result.Mode, result.ETag = "range", tags[0]
 		}
 	case http.StatusRequestedRangeNotSatisfiable:

@@ -32,32 +32,46 @@ func resolveSaveDir(dir string) (string, error) {
 // checkedSubdirs walks each component so staging and final subdirectories
 // cannot redirect downloads through a symlink or Windows junction.
 func checkedSubdirs(root string, parts []string, create bool) (string, error) {
-	check := func(dir string) error {
-		info, err := os.Lstat(dir)
-		if err == nil && !info.IsDir() {
-			err = errors.New("invalid download subdirectory")
-		}
-		return err
-	}
-	if err := check(root); err != nil {
+	info, err := os.Lstat(root)
+	if err != nil {
 		return "", err
 	}
+	if !info.IsDir() {
+		return "", errors.New("invalid download directory")
+	}
+	tree, err := os.OpenRoot(root)
+	if err != nil {
+		return "", err
+	}
+	defer tree.Close()
+	opened, err := tree.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		return "", errors.New("download directory changed")
+	}
+	var relative string
 	for _, part := range parts {
-		dir := filepath.Join(root, part)
+		if !ipc.ValidBasename(part) {
+			return "", errors.New("invalid download subdirectory")
+		}
+		relative = filepath.Join(relative, part)
 		if create {
-			if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
+			if err := tree.Mkdir(relative, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
 				return "", err
 			}
 		}
-		if err := check(dir); err != nil {
+		entry, err := tree.Lstat(relative)
+		if err != nil {
 			return "", err
+		}
+		if !entry.IsDir() {
+			return "", errors.New("invalid download subdirectory")
 		}
 		if create {
 			if err := checkpoint.SyncDir(root); err != nil {
 				return "", err
 			}
 		}
-		root = dir
+		root = filepath.Join(root, part)
 	}
 	return root, nil
 }
@@ -93,10 +107,13 @@ func (e *Engine) removePart(record *checkpoint.Record) error {
 	if err != nil {
 		return err
 	}
-	return checkpoint.RemovePart(part)
+	return checkpoint.RemovePart(record.SaveDir, part)
 }
 
 func (e *Engine) recoverPublication(record *checkpoint.Record) (bool, error) {
+	if _, err := checkedSubdirs(record.SaveDir, nil, false); err != nil {
+		return false, err
+	}
 	part, err := e.partPath(record, false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -121,8 +138,8 @@ func (e *Engine) recoverPublication(record *checkpoint.Record) (bool, error) {
 		if err != nil || !matches {
 			return false, err
 		}
-	} else if !verify.Linked(part, dst) {
-		return false, nil
+	} else if linked, err := verify.Linked(part, dst); err != nil || !linked {
+		return false, err
 	}
-	return true, syncPublication(part, dir, record.MovePending)
+	return true, e.syncPublication(part, dir, record.MovePending)
 }

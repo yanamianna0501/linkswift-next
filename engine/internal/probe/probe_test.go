@@ -3,10 +3,10 @@ package probe
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
+	"github.com/linkswift/linkswift-next/engine/internal/testnet"
 )
 
 func TestGet(t *testing.T) {
@@ -21,6 +21,9 @@ func TestGet(t *testing.T) {
 	}{
 		{name: "empty", status: 416, contentRange: "bytes */0", want: Result{Mode: "range", Size: 0}},
 		{name: "strong", status: 206, contentRange: "bytes 0-0/3", etag: `"identity"`, body: "a", expected: &expected, want: Result{Mode: "range", Size: 3, ETag: `"identity"`}},
+		{name: "unknown", status: 206, contentRange: "bytes 0-0/*", etag: `"identity"`, body: "a", want: Result{Mode: "stream", Size: -1}},
+		{name: "unknown with spec", status: 206, contentRange: "bytes 0-0/*", etag: `"identity"`, body: "a", expected: &expected, want: Result{Mode: "stream", Size: 3}},
+		{name: "unknown invalid body", status: 206, contentRange: "bytes 0-0/*", body: "aa", code: "RANGE_INVALID"},
 		{name: "weak", status: 206, contentRange: "bytes 0-0/3", etag: `W/"identity"`, body: "a", want: Result{Mode: "stream", Size: 3}},
 		{name: "ignored", status: 200, body: "abc", want: Result{Mode: "stream", Size: 3}},
 		{name: "malformed", status: 206, contentRange: "bytes 0-0/03", body: "a", code: "RANGE_INVALID"},
@@ -30,7 +33,8 @@ func TestGet(t *testing.T) {
 		{name: "expired", status: 401, code: "AUTH_EXPIRED"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var network testnet.Network
+			url := network.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "GET" || r.Header.Get("Range") != "bytes=0-0" || r.Header.Get("Accept-Encoding") != "identity" {
 					t.Error("incorrect probe request")
 				}
@@ -43,8 +47,9 @@ func TestGet(t *testing.T) {
 				w.WriteHeader(tc.status)
 				w.Write([]byte(tc.body))
 			}))
-			defer s.Close()
-			got, failure := Get(context.Background(), s.Client(), ipc.Source{URL: s.URL}, tc.expected)
+			client := network.Client()
+			defer client.CloseIdleConnections()
+			got, failure := Get(context.Background(), client, ipc.Source{URL: url}, tc.expected)
 			if tc.code != "" {
 				if failure == nil || failure.Code != tc.code {
 					t.Fatalf("failure = %v, want %s", failure, tc.code)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/linkswift/linkswift-next/engine/internal/fetch"
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
@@ -16,21 +17,24 @@ import (
 type Record struct {
 	Spec ipc.Spec
 	// SaveDir is the resolved host directory, including when Spec.SaveDir was omitted.
-	SaveDir     string
-	Phase       string
-	Mode        string
-	Size        int64
-	ETag        string
-	Generation  uint64
-	SequenceEnd ipc.UInt
-	Bitmap      []byte
-	Digest      string
-	Error       string
-	PublishName string
+	SaveDir      string
+	Phase        string
+	Mode         string
+	Size         int64
+	ETag         string
+	LastModified string `json:",omitempty"`
+	ResourceKey  string `json:",omitempty"`
+	Generation   uint64
+	SequenceEnd  ipc.UInt
+	Bitmap       []byte
+	Digest       string
+	Error        string
+	PublishName  string
 	// MovePending records an exclusive rename intent before the staging file is moved.
 	MovePending bool `json:",omitempty"`
 	// Once set, the completed destination was synced before staging removal.
-	Published bool
+	Published  bool
+	FinishedAt int64 `json:",omitempty"`
 }
 
 func (r *Record) Has(index int64) bool {
@@ -51,8 +55,12 @@ func (r *Record) Unmark(index int64) {
 }
 
 type Store struct {
-	dir  string
-	lock *os.File
+	dir      string
+	lock     *os.File
+	syncFile func(*os.File) error
+	replace  func(string, string) error
+	syncDir  func(string) error
+	remove   func(string) error
 }
 
 func Open(dir string) (*Store, error) {
@@ -63,47 +71,112 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{dir: dir, lock: lock}, nil
+	s := &Store{dir: dir, lock: lock, syncFile: (*os.File).Sync, replace: replaceFile, syncDir: SyncDir, remove: os.Remove}
+	if err := s.cleanTemps(); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) cleanTemps() error {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Type().IsRegular() && strings.HasPrefix(entry.Name(), ".checkpoint-") {
+			if err := s.remove(filepath.Join(s.dir, entry.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.lock.Close() }
 
 var jobFile = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json$`)
 
-func (s *Store) Load() ([]Record, error) {
+func (r *Record) valid(name string) bool {
+	count := fetch.Count(r.Size)
+	if r.Spec.JobID+".json" != name || r.Size < -1 || r.SequenceEnd < 0 ||
+		!ipc.ValidState(r.Phase, r.Mode, r.Error) || !ipc.ValidBasename(r.Spec.FileName) ||
+		(r.SaveDir != "" && (!ipc.ValidSaveDir(r.SaveDir) || !filepath.IsAbs(r.SaveDir))) ||
+		(r.Spec.SaveDir != "" && (!ipc.ValidSaveDir(r.Spec.SaveDir) || !filepath.IsAbs(r.Spec.SaveDir))) ||
+		(r.Spec.RelativePath != "" && !ipc.ValidRelativePath(r.Spec.RelativePath)) ||
+		(r.Spec.ExpectedBytes != nil && r.Size >= 0 && r.Size != int64(*r.Spec.ExpectedBytes)) ||
+		(r.Spec.ExpectedSHA256 != nil && !ipc.ValidDigest(*r.Spec.ExpectedSHA256)) ||
+		(r.ResourceKey != "" && !ipc.ValidDigest(r.ResourceKey)) ||
+		(r.Mode == "range" && r.Size < 0) ||
+		(r.Phase == "verifying" && r.Size < 0) ||
+		(r.Phase == "canceled" && len(r.Bitmap) != 0) ||
+		(r.ETag != "" && !fetch.EntityTag(r.ETag)) ||
+		(len(r.Bitmap) > 0 && r.ETag == "") ||
+		(r.Mode == "unknown" && (r.Phase == "downloading" || r.Phase == "verifying" || r.Phase == "completed")) ||
+		(r.Mode != "range" && len(r.Bitmap) != 0) || int64(len(r.Bitmap)) > (count+7)/8 ||
+		(count%8 != 0 && int64(len(r.Bitmap)) == (count+7)/8 && r.Bitmap[len(r.Bitmap)-1]>>(count%8) != 0) {
+		return false
+	}
+	if (r.Phase == "failed" && r.Error == "") ||
+		(r.Error != "" && r.Phase != "failed" && !(r.Phase == "needs_source" && r.Error == "AUTH_EXPIRED")) {
+		return false
+	}
+	if r.Published != (r.Phase == "completed") || r.Published && r.MovePending {
+		return false
+	}
+	if r.PublishName == "" {
+		return !r.Published && !r.MovePending && r.Digest == ""
+	}
+	return (r.Published || r.Phase == "verifying" || r.Phase == "failed" && r.Error == "IO") &&
+		r.Size >= 0 && ipc.ValidBasename(r.PublishName) && ipc.ValidDigest(r.Digest) &&
+		(r.Spec.ExpectedSHA256 == nil || *r.Spec.ExpectedSHA256 == r.Digest)
+}
+
+// Load isolates malformed records. Callers serving job requests use LoadReporting
+// to retain the IDs and avoid replacing unreadable checkpoints on resubmission.
+func (s *Store) Load() ([]Record, error) { return s.LoadReporting(nil) }
+
+func (s *Store) LoadReporting(invalid func(string, error)) ([]Record, error) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return nil, err
 	}
 	var records []Record
 	for _, entry := range entries {
-		if !jobFile.MatchString(entry.Name()) || !entry.Type().IsRegular() {
+		if !jobFile.MatchString(entry.Name()) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(s.dir, entry.Name()))
-		if err != nil {
-			return nil, err
-		}
 		var record Record
-		err = json.Unmarshal(data, &record)
-		maxBitmap := (fetch.Count(record.Size) + 7) / 8
-		if err != nil || record.Spec.JobID+".json" != entry.Name() ||
-			record.Size < -1 || record.SequenceEnd < 0 || int64(len(record.Bitmap)) > maxBitmap ||
-			!ipc.ValidBasename(record.Spec.FileName) ||
-			(record.SaveDir != "" && (!ipc.ValidSaveDir(record.SaveDir) || !filepath.IsAbs(record.SaveDir))) ||
-			(record.Spec.SaveDir != "" && !ipc.ValidSaveDir(record.Spec.SaveDir)) ||
-			(record.Spec.RelativePath != "" && !ipc.ValidRelativePath(record.Spec.RelativePath)) ||
-			(record.PublishName != "" && !ipc.ValidBasename(record.PublishName)) {
-			return nil, errors.New("invalid checkpoint")
+		err := errors.New("invalid checkpoint file")
+		if entry.Type().IsRegular() {
+			var data []byte
+			data, err = os.ReadFile(filepath.Join(s.dir, entry.Name()))
+			if err == nil {
+				err = json.Unmarshal(data, &record)
+				if err == nil && (!ipc.UniqueKeys(data) || !record.valid(entry.Name())) {
+					err = errors.New("invalid checkpoint")
+				}
+			}
+		}
+		if err != nil {
+			if invalid != nil {
+				invalid(strings.TrimSuffix(entry.Name(), ".json"), err)
+			}
+			continue
 		}
 		records = append(records, record)
 	}
 	return records, nil
 }
 
-func (s *Store) Save(record *Record, part *os.File) error {
+func (s *Store) Save(record *Record, part *os.File) (err error) {
+	name := record.Spec.JobID + ".json"
+	if !jobFile.MatchString(name) {
+		return errors.New("invalid checkpoint name")
+	}
 	if part != nil {
-		if err := part.Sync(); err != nil {
+		if err := s.syncFile(part); err != nil {
 			return err
 		}
 	}
@@ -111,24 +184,51 @@ func (s *Store) Save(record *Record, part *os.File) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	replaced := false
+	defer func() {
+		if !replaced {
+			if cleanup := s.remove(file.Name()); !errors.Is(cleanup, fs.ErrNotExist) {
+				err = errors.Join(err, cleanup)
+			}
+		}
+	}()
 	err = json.NewEncoder(file).Encode(record)
 	if err == nil {
-		err = file.Sync()
+		err = s.syncFile(file)
 	}
 	err = errors.Join(err, file.Close())
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(file.Name(), filepath.Join(s.dir, record.Spec.JobID+".json")); err != nil {
+	if err = s.replace(file.Name(), filepath.Join(s.dir, name)); err != nil {
 		return err
 	}
-	return SyncDir(s.dir)
+	replaced = true
+	return s.syncDir(s.dir)
+}
+
+func (s *Store) Delete(id string) error {
+	if !jobFile.MatchString(id + ".json") {
+		return errors.New("invalid checkpoint name")
+	}
+	if err := s.remove(filepath.Join(s.dir, id+".json")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return s.syncDir(s.dir)
 }
 
 // RemovePart is idempotent, including recovery after an interrupted cleanup.
-func RemovePart(path string) error {
-	err := os.Remove(path)
+func RemovePart(dir, path string) error {
+	tree, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer tree.Close()
+	name, err := filepath.Rel(dir, path)
+	if err != nil {
+		return err
+	}
+	err = tree.Remove(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}

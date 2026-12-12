@@ -237,3 +237,36 @@ func TestSaveDirCharacterLimit(t *testing.T) {
 		t.Fatal("saveDir limit must count Unicode code points")
 	}
 }
+
+func TestNestedDuplicateKeysAndEscapes(t *testing.T) {
+	for _, raw := range []string{
+		`{"a":[[{"x":1,"\u0078":2}]]}`,
+		`{"source":{"cookies":[{"name":"a","name":"b"}]}}`,
+		`{"snapshot":{"chunkCounts":{"pending":0,"pending":1}}}`,
+	} {
+		if UniqueKeys([]byte(raw)) {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	if !UniqueKeys([]byte(`[{"key":1},{"key":2}]`)) {
+		t.Fatal("distinct objects share a key set")
+	}
+	for _, suffix := range []string{"/%", "/%GG", "/?a=%0", "/?a=%gg", "#%zz"} {
+		if validSourceURL("https://example.org" + suffix) {
+			t.Errorf("accepted %s", suffix)
+		}
+	}
+	for _, host := range []string{"256.0.0.1", "example.42", "1.2.3.4.5", "1.09", "0x100000000"} {
+		if validSourceURL("https://" + host + "/") {
+			t.Error(host)
+		}
+	}
+	for _, host := range []string{"127.1", "0x7f.0.0.1", "[::1]", "1.example"} {
+		if !validSourceURL("https://" + host + "/") {
+			t.Error(host)
+		}
+	}
+	if !validSourceURL("https://example.org/中文?ticket=%2F%25") {
+		t.Fatal("rejected valid escapes")
+	}
+}

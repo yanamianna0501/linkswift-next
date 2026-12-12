@@ -23,6 +23,7 @@ import (
 const websocketGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 const (
+	wsIdle         = 60 * time.Second
 	wsContinuation = 0
 	wsText         = 1
 	wsBinary       = 2
@@ -32,10 +33,12 @@ const (
 )
 
 type socket struct {
-	conn    net.Conn
-	stream  *bufio.ReadWriter
-	writeMu sync.Mutex
-	closed  bool
+	conn         net.Conn
+	stream       *bufio.ReadWriter
+	writeMu      sync.Mutex
+	closed       bool
+	idle         time.Duration
+	writeTimeout time.Duration
 }
 
 type closeCode uint16
@@ -108,7 +111,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		ws.closeForError(closeCode(1008), 1008)
 		return
 	}
-	_ = conn.SetReadDeadline(time.Time{})
+	ws.idle = wsIdle
 	s.subscribe(r.Context(), ws)
 }
 
@@ -129,11 +132,19 @@ func hasHeaderToken(values []string, token string) bool {
 
 func (s *Server) authenticate(payload []byte) bool {
 	var request map[string]string
-	return json.Unmarshal(payload, &request) == nil && len(request) == 2 &&
+	return ipc.UniqueKeys(payload) && json.Unmarshal(payload, &request) == nil && len(request) == 2 &&
 		request["type"] == "auth" && s.matchesToken(request["token"])
 }
 
 func (s *Server) subscribe(ctx context.Context, ws *socket) {
+	if ws.idle <= 0 {
+		ws.idle = wsIdle
+	}
+	if ws.conn.SetReadDeadline(time.Now().Add(ws.idle)) != nil {
+		return
+	}
+	ticker := time.NewTicker(ws.idle / 3)
+	defer ticker.Stop()
 	outgoing := make(chan ipc.Envelope, 64)
 	overflow := make(chan struct{}, 1)
 	session := s.newSession(func(envelope ipc.Envelope) {
@@ -171,6 +182,12 @@ func (s *Server) subscribe(ctx context.Context, ws *socket) {
 
 	for {
 		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if ws.writeFrame(wsPing, nil) != nil {
+				return
+			}
 		case <-readerDone:
 			return
 		case <-overflow:
@@ -208,6 +225,11 @@ func (ws *socket) readMessage(limit int, authenticating bool) ([]byte, error) {
 		opcode, final, payload, err := ws.readFrame(limit)
 		if err != nil {
 			return nil, err
+		}
+		if !authenticating && ws.idle > 0 && (opcode == wsPong || final && (opcode == wsText || opcode == wsContinuation)) {
+			if err := ws.conn.SetReadDeadline(time.Now().Add(ws.idle)); err != nil {
+				return nil, err
+			}
 		}
 		switch opcode {
 		case wsClose:
@@ -321,7 +343,13 @@ func (ws *socket) writeFrame(opcode byte, payload []byte) error {
 		return net.ErrClosed
 	}
 	ws.closed = opcode == wsClose
-	_ = ws.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	timeout := ws.writeTimeout
+	if timeout == 0 {
+		timeout = 3 * time.Second
+	}
+	if err := ws.conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
 	var header [10]byte
 	header[0] = opcode | 0x80
 	size := 2

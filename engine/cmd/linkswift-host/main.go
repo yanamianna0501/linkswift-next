@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/linkswift/linkswift-next/engine/internal/httpdbg"
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
@@ -97,17 +98,33 @@ func run() int {
 }
 
 func native(parent context.Context, input io.ReadCloser, output io.WriteCloser, host *host) int {
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	// Closing an inherited blocking Unix descriptor may itself wait on I/O.
+	// Neither the reader nor either Close is on the shutdown critical path.
+	defer func() { go input.Close(); go output.Close() }()
 	pickerCtx, stopPicking := context.WithCancel(ctx)
 	defer stopPicking()
 	var picking sync.WaitGroup
 	out := make(chan ipc.Envelope, 128)
 	finished := make(chan struct{})
+	type frame struct {
+		body []byte
+		err  error
+	}
+	frames := make(chan frame)
 	go func() {
-		<-ctx.Done()
-		input.Close()
-		output.Close()
+		for {
+			body, err := ipc.ReadFrame(input)
+			select {
+			case frames <- frame{body, err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
 	}()
 	go func() {
 		defer close(finished)
@@ -120,8 +137,11 @@ func native(parent context.Context, input io.ReadCloser, output io.WriteCloser, 
 					return
 				}
 				payload, err := ipc.EncodeEnvelope(envelope)
-				if err != nil || ipc.WriteFrame(output, payload) != nil {
-					cancel()
+				if err == nil {
+					err = ipc.WriteFrame(output, payload)
+				}
+				if err != nil {
+					cancel(err)
 					return
 				}
 			}
@@ -131,7 +151,7 @@ func native(parent context.Context, input io.ReadCloser, output io.WriteCloser, 
 		select {
 		case out <- envelope:
 		default:
-			cancel()
+			cancel(errors.New("native output overflow"))
 		}
 	}
 	session := host.newSession(send)
@@ -140,11 +160,28 @@ func native(parent context.Context, input io.ReadCloser, output io.WriteCloser, 
 		picking.Wait()
 		session.Close()
 		close(out)
-		<-finished
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-finished:
+		case <-ctx.Done():
+		case <-timer.C:
+			cancel(errors.New("native output drain timeout"))
+		}
+		if cause := context.Cause(ctx); cause != nil && cause != context.Cause(parent) {
+			fmt.Fprintln(os.Stderr, "linkswift: native output failed")
+			return 1
+		}
 		return status
 	}
 	for {
-		payload, err := ipc.ReadFrame(input)
+		var next frame
+		select {
+		case <-ctx.Done():
+			return finish(0)
+		case next = <-frames:
+		}
+		payload, err := next.body, next.err
 		if errors.Is(err, io.EOF) || ctx.Err() != nil {
 			return finish(0)
 		}

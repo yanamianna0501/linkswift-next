@@ -33,27 +33,36 @@ $registryRoots = @{
     edge = 'HKCU:\Software\Microsoft\Edge\NativeMessagingHosts'
 }
 $browsers = if ($Browser -eq 'all') { @('chrome', 'chromium', 'edge') } else { @($Browser) }
+$failures = @()
 foreach ($selected in $browsers) {
-    $manifestDir = Join-Path $env:LOCALAPPDATA "LinkSwift\NativeMessagingHosts\$selected"
-    $manifestPath = Join-Path $manifestDir "$hostName.json"
-    [void][IO.Directory]::CreateDirectory($manifestDir)
-    $tempPath = Join-Path $manifestDir ([Guid]::NewGuid().ToString())
     try {
-        [IO.File]::WriteAllText($tempPath, $json, [Text.UTF8Encoding]::new($false))
-        if ([IO.File]::Exists($manifestPath)) {
-            [IO.File]::Replace($tempPath, $manifestPath, $null)
-        } else {
-            [IO.File]::Move($tempPath, $manifestPath)
+        $manifestDir = Join-Path $env:LOCALAPPDATA "LinkSwift\NativeMessagingHosts\$selected"
+        $manifestPath = Join-Path $manifestDir "$hostName.json"
+        [void][IO.Directory]::CreateDirectory($manifestDir)
+        $tempPath = Join-Path $manifestDir ([Guid]::NewGuid().ToString())
+        try {
+            [IO.File]::WriteAllText($tempPath, $json, [Text.UTF8Encoding]::new($false))
+            if ([IO.File]::Exists($manifestPath)) {
+                [IO.File]::Replace($tempPath, $manifestPath, $null)
+            } else {
+                [IO.File]::Move($tempPath, $manifestPath)
+            }
+        } finally {
+            [IO.File]::Delete($tempPath)
         }
-    } finally {
-        [IO.File]::Delete($tempPath)
-    }
 
-    $registryRoot = $registryRoots[$selected]
-    $registryKey = Join-Path $registryRoot $hostName
-    if (-not (Test-Path -LiteralPath $registryKey)) {
-        [void](New-Item -Path $registryKey -Force)
+        $registryRoot = $registryRoots[$selected]
+        $registryKey = Join-Path $registryRoot $hostName
+        if (-not (Test-Path -LiteralPath $registryKey)) {
+            [void](New-Item -Path $registryKey -Force)
+        }
+        Set-Item -LiteralPath $registryKey -Value $manifestPath
+        Write-Output "$registryKey -> $manifestPath"
+    } catch {
+        $failures += $selected
+        Write-Warning "Registration failed for $selected. $($_.Exception.Message)"
     }
-    Set-Item -LiteralPath $registryKey -Value $manifestPath
-    Write-Output "$registryKey -> $manifestPath"
+}
+if ($failures.Count) {
+    throw "Registration incomplete for $($failures -join ', '). Re-run the installer to retry."
 }

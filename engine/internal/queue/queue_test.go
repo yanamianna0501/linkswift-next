@@ -31,11 +31,11 @@ func TestOrderedSubscriptionRespectsAfterSeq(t *testing.T) {
 	s := e.NewSession(func(event ipc.Envelope) { received = append(received, event) })
 	defer s.Close()
 	s.Handle(ipc.Request{V: 1, ID: testID, Op: "subscribe", JobID: testID, AfterSeq: 11})
-	e.mu.Lock()
+	j.mu.Lock()
 	e.emit(j, true)
 	e.emit(j, false) // Suppressed by the transfer progress limit.
 	e.emit(j, true)  // Immediate phase-driven emission crosses the requested sequence.
-	e.mu.Unlock()
+	j.mu.Unlock()
 	if len(received) != 2 {
 		t.Fatalf("received %d envelopes, expected reply followed by one event", len(received))
 	}
@@ -269,11 +269,12 @@ func TestPausedJobsResumeToTheirOriginalDirectories(t *testing.T) {
 	defer s.Close()
 	for _, spec := range specs {
 		request(s, ipc.Request{Op: "resume", JobID: spec.JobID, Source: &src})
-		e.mu.Lock()
-		done := e.jobs[spec.JobID].done
-		e.mu.Unlock()
-		if done != nil {
-			receive(t, done)
+		j := e.jobs[spec.JobID]
+		j.mu.Lock()
+		run := j.result
+		j.mu.Unlock()
+		if run != nil {
+			receive(t, run.done)
 		}
 		request(s, ipc.Request{Op: "get", JobID: spec.JobID})
 		if reply.Snapshot.Phase != "completed" {

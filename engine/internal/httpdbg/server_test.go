@@ -2,8 +2,10 @@ package httpdbg
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
+	"github.com/linkswift/linkswift-next/engine/internal/testnet"
 )
 
 const (
@@ -62,9 +65,15 @@ func TestPickDirectoryRPC(t *testing.T) {
 	}
 }
 
-func start(t *testing.T, origins ...string) *Server {
+type debugServer struct {
+	*Server
+	network *testnet.Network
+}
+
+func start(t *testing.T, origins ...string) *debugServer {
 	t.Helper()
-	s, err := Listen("127.0.0.1:0", origins, func(send func(ipc.Envelope)) Session {
+	n := new(testnet.Network)
+	s, err := NewServer(n.Listen(t), origins, func(send func(ipc.Envelope)) Session {
 		return testSession{send: send}
 	})
 	if err != nil {
@@ -80,7 +89,7 @@ func start(t *testing.T, origins ...string) *Server {
 			t.Error(err)
 		}
 	})
-	return s
+	return &debugServer{s, n}
 }
 
 func TestRPC(t *testing.T) {
@@ -109,7 +118,9 @@ func TestRPC(t *testing.T) {
 		{"subscription over HTTP", "POST", s.Addr(), testOrigin, secret, subscribeRequest, 400},
 		{"preflight", "OPTIONS", s.Addr(), testOrigin, "", "", 204},
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := s.network.Client()
+	client.Timeout = 5 * time.Second
+	defer client.CloseIdleConnections()
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			req, err := http.NewRequest(test.method, "http://"+s.Addr()+"/v1/rpc", strings.NewReader(test.body))
@@ -162,7 +173,9 @@ func TestAllowedOrigins(t *testing.T) {
 		}
 	}
 	for _, origin := range []string{"*", "null", "https://a.example/", "https://a.example?token=x"} {
-		if srv, err := Listen("127.0.0.1:0", []string{origin}, nil); err == nil {
+		l := s.network.Listen(t)
+		defer l.Close()
+		if srv, err := NewServer(l, []string{origin}, nil); err == nil {
 			srv.Close()
 			t.Fatalf("allowed invalid origin %s", origin)
 		}
@@ -174,9 +187,11 @@ type wsClient struct {
 	reader *bufio.Reader
 }
 
-func upgrade(t *testing.T, s *Server, origin string, status int) wsClient {
+func upgrade(t *testing.T, s *debugServer, origin string, status int) wsClient {
 	t.Helper()
-	conn, err := net.DialTimeout("tcp4", s.Addr(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	conn, err := s.network.DialContext(ctx, "tcp4", s.Addr())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,5 +311,98 @@ func TestWebSocketAuthentication(t *testing.T) {
 				t.Fatal("unauthenticated connection remained open")
 			}
 		})
+	}
+}
+
+func TestFragmentedMessageBoundary(t *testing.T) {
+	for _, extra := range []int{0, 1} {
+		var data bytes.Buffer
+		for _, size := range []int{ipc.MaxFrameBytes / 2, ipc.MaxFrameBytes/2 + extra} {
+			op := byte(wsText)
+			if data.Len() > 0 {
+				op = 0x80 | wsContinuation
+			}
+			data.Write([]byte{op, 0xff})
+			binary.Write(&data, binary.BigEndian, uint64(size))
+			data.Write(make([]byte, 4))
+			data.WriteString(strings.Repeat("x", size))
+		}
+		ws := &socket{stream: bufio.NewReadWriter(bufio.NewReader(&data), bufio.NewWriter(io.Discard))}
+		payload, err := ws.readMessage(ipc.MaxFrameBytes, false)
+		if extra == 0 && (err != nil || len(payload) != ipc.MaxFrameBytes) || extra == 1 && err != closeCode(1009) {
+			t.Fatal(len(payload), err)
+		}
+	}
+}
+
+func TestSocketBackpressureAndHeartbeat(t *testing.T) {
+	for _, mode := range []string{"overflow", "slow", "idle"} {
+		t.Run(mode, func(t *testing.T) {
+			server, client := net.Pipe()
+			defer client.Close()
+			client.SetDeadline(time.Now().Add(2 * time.Second))
+			ws := &socket{conn: server, stream: bufio.NewReadWriter(bufio.NewReader(server), bufio.NewWriter(server)), idle: 300 * time.Millisecond, writeTimeout: 100 * time.Millisecond}
+			s := &Server{newSession: func(send func(ipc.Envelope)) Session {
+				n := map[string]int{"overflow": 65, "slow": 1}[mode]
+				for range n {
+					send(ipc.Reply{ID: requestID, V: 1, Error: "IO"})
+				}
+				return testSession{send: send}
+			}}
+			done := make(chan struct{})
+			go func() { s.subscribe(t.Context(), ws); close(done) }()
+			switch mode {
+			case "overflow":
+				var header [2]byte
+				for {
+					if _, err := io.ReadFull(client, header[:]); err != nil {
+						t.Fatal(err)
+					}
+					body := make([]byte, header[1])
+					if _, err := io.ReadFull(client, body); err != nil {
+						t.Fatal(err)
+					}
+					if header[0] == 0x80|wsClose {
+						if len(body) != 2 || binary.BigEndian.Uint16(body) != 1013 {
+							t.Fatal(body)
+						}
+						break
+					}
+				}
+			case "idle":
+				c := wsClient{conn: client, reader: bufio.NewReader(client)}
+				c.read(t, wsPing)
+				c.send(t, 0x80|wsPong, "")
+				c.read(t, wsPing)
+				if _, err := io.Copy(io.Discard, c.reader); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("stale socket remained open")
+			}
+		})
+	}
+}
+
+func TestConcurrentShutdown(t *testing.T) {
+	s := start(t)
+	client := upgrade(t, s, testOrigin, 101)
+	client.send(t, 0x80|wsText, `{"type":"auth","token":"`+s.Token()+`"}`)
+	client.send(t, 0x80|wsText, subscribeRequest)
+	client.read(t, wsText)
+	done := make(chan error, 8)
+	for range cap(done) {
+		go func() { done <- s.Close() }()
+	}
+	for range cap(done) {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := io.Copy(io.Discard, client.reader); err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Fatal(err)
 	}
 }
