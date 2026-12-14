@@ -37,6 +37,15 @@ it('accepts the exporter payloads with or without an Aria2 token', async () => {
   }
 });
 
+it('validates the full RPC payload while retaining only a UTF-8 preview', async () => {
+  const reply = await aria('aria2.addUri', [urls, { ...options, header: ['X-Test: ' + '文'.repeat(2000)] }]);
+  expect(JSON.parse(reply.body)).toMatchObject({ id: 42, result: expect.any(String) });
+  const [entry] = reply.records;
+  expect(entry).toMatchObject({ truncated: true, body: null });
+  expect(Buffer.byteLength(entry.raw)).toBeLessThanOrEqual(4096);
+  expect(entry.raw).not.toContain('�');
+});
+
 it.each([
   ['aria2.getVersion', ['token:']],
   ['aria2.getVersion', ['fixture']],

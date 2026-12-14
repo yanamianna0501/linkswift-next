@@ -111,9 +111,9 @@ flowchart LR
 
 ### 2. Go 高并发流式本地下载引擎（替代浏览器内存 Blob 拼装）
 - **按需拉起、零常驻端口**：默认经 **Chrome Native Messaging**（`stdin`/`stdout` 4 字节小端长度前缀 + JSON）通信；仅在手动传入 `--debug-http` 时启用受限回环调试通道（`127.0.0.1` 绑定 + 启动随机 Bearer Secret + `Origin`/`Host` 校验）。
-- **自适应分片**。引擎通过 `GET Range: bytes=0-0` 探测文件长度和强 `ETag`，不满足分片条件时使用单流下载。分片请求从 4 MiB 起步，根据文件大小和实测吞吐量合并相邻缺失区间，每次最多 64 MiB。写入仍使用 64 KiB 缓冲和 `WriteAt`。侧边栏和断点位图继续按 4 MiB 计数，兼容旧断点，一个 HTTP 请求可以对应多个分片。
+- **自适应分片**。引擎通过 `GET Range: bytes=0-0` 探测文件长度和强 `ETag`，不满足分片条件时使用单流下载。分片请求从 4 MiB 起步，根据文件大小和实测吞吐量合并相邻缺失区间，每次最多 64 MiB。数据按最多 256 KiB 聚合后通过 `WriteAt` 写入。侧边栏和断点位图继续按 4 MiB 计数，兼容旧断点，一个 HTTP 请求可以对应多个分片。
 - **自适应并发**。全局最多 16 个请求，每个来源最多 8 个，单任务在 1–4 个请求之间调整。遇到可重试错误、持续高延迟或延迟上升伴随吞吐下降时降低并发，连续成功后逐步恢复。退避期间释放调度槽位，遇到 `429` 或有效的 `Retry-After` 时也暂停为该任务分派新分片。重定向最多 5 跳，跨 Origin 自动剥离 `Cookie`、`Authorization` 和 `Referer`。
-- **批量断点**。每批最多 64 MiB，从首个请求完成起计时 150 ms，达到任一阈值即提交。暂停和传输结束也会提交剩余批次。引擎先同步 `.part`，再原子替换断点并报告已提交进度。异常退出后，未提交的部分需要重新下载。续传时检查资源身份与强 `ETag`。
+- **批量断点**。同一请求内每完成一个 4 MiB 分片即可加入断点批次。每批最多 64 MiB，从首个分片入批起计时 150 ms，达到任一阈值即提交。暂停和传输结束也会提交剩余批次。引擎先同步 `.part`，再原子替换断点并报告已提交进度。异常退出后，未提交的部分需要重新下载。续传时检查资源身份与强 `ETag`。
 - **有序校验**。下载期间从临时文件开头按顺序计算 SHA-256。分片乱序到达时只读取已提交的连续区间，续传会重新校验已有数据，单流重试会重置校验。完成时等待读完剩余部分，若提供了预期摘要，还须比对通过。最后通过同卷硬链接或独占重命名发布文件，避免覆盖已有文件。
 
 <details>
@@ -158,7 +158,7 @@ flowchart LR
 3. 双击 `install-host.bat` 并粘贴扩展 ID 完成本地下载引擎注册。
 4. 打开扩展「设置」→ 展开「安装下载引擎」→ 点击「重新检测连接」，确认显示**下载引擎已连接**即可使用。
 
-> 维护者可运行 `npm run build:windows-bundle` 重新生成解压目录与 ZIP 发布包。
+> 维护者可运行 `npm run build:windows-bundle` 重新生成解压目录与 ZIP 发布包，需安装 `zip` 和 `unzip`、Windows PowerShell 或 `python3` 其中一组工具。
 
 ### 方式 B：从源码构建与本地体验（Node.js ≥ 26 & Go ≥ 1.24）
 
@@ -189,7 +189,7 @@ npm run verify
 ```
 
 > - 本地平台二进制输出到 `engine/bin/`，交叉编译产物按 `engine/bin/<GOOS>-<GOARCH>/` 隔离存放。
-> - 仓库根目录提供 [Dockerfile](Dockerfile)（基于 `golang:1.27.4` 离线复现编译），支持通过 `docker buildx build` 导出静态产物。
+> - 仓库根目录提供 [Dockerfile](Dockerfile)，可用 `docker buildx build --platform linux/amd64 --output type=local,dest=engine/bin/linux-amd64 .` 导出静态产物。离线构建需预先在构建器中缓存 `golang:1.27.4` 基础镜像。
 
 #### 3. 启动离线 `MockDrive` 并在浏览器体验（macOS / Linux / Windows）
 
@@ -235,7 +235,7 @@ LINKSWIFT_E2E_BROWSER=ego npm run test:e2e
 # 可视化调试可追加 LINKSWIFT_E2E_HEADED=1
 ```
 
-> 注：Chrome 137+ 正式版限制 `--load-extension` 侧载，请使用 Playwright `chromium` 或 macOS `ego`。
+> 注：Chrome 137+ 正式版限制 `--load-extension` 侧载，请使用 Playwright `chromium` 或 macOS `ego`。依赖 Native Messaging 宿主的 8 个用例仅在 macOS / Linux 运行，Windows 跳过这 8 个用例。
 
 ---
 

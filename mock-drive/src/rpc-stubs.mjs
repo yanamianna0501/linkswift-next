@@ -1,4 +1,4 @@
-import { json, readBody, readJson, send } from './http.mjs';
+import { bodyPreview, json, readBody, readJson, send } from './http.mjs';
 
 const aria2 = '/jsonrpc';
 const abdm = '/start-headless-download';
@@ -35,9 +35,10 @@ export async function handleRpc(request, response, url, records, faults = []) {
   const contentType = request.headers['content-type'] ?? '';
   const body = contentType.includes('application/json') ? readJson(raw) :
     contentType.includes('application/x-www-form-urlencoded') ? Object.fromEntries(new URLSearchParams(raw)) : raw;
+  const preview = bodyPreview(raw);
   records.push({
     method: request.method, path: url.pathname, query: Object.fromEntries(url.searchParams),
-    headers: { ...request.headers }, body, raw,
+    headers: { ...request.headers }, body: preview.truncated ? null : body, ...preview,
   });
   switch (url.searchParams.get('case') ?? faults.shift()) {
     case 'timeout':

@@ -6,21 +6,25 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-test('local and cross-compiled host output paths', async (t) => {
+test('pins the native host despite inherited Go targets and isolates explicit cross builds', async (t) => {
   const bin = fileURLToPath(new URL('../bin/', import.meta.url));
   const host = { GOHOSTOS: 'darwin', GOHOSTARCH: 'arm64' };
-  let target;
-  let output;
-  t.mock.method(childProcess, 'execFileSync', () => JSON.stringify({ ...host, ...target }));
+  const inherited = { GOOS: 'windows', GOARCH: 'amd64' };
+  const build = (key) => import(`./build.mjs?target=${key}`);
+  let actual;
+  t.mock.method(childProcess, 'execFileSync', () => JSON.stringify({ ...host, ...inherited }));
   t.mock.method(fs, 'mkdirSync', () => {});
-  t.mock.method(childProcess, 'spawnSync', (command, args) => {
+  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    const { GOOS, GOARCH, CGO_ENABLED } = options.env;
     assert.equal(command, 'go');
-    output = args[args.indexOf('-o') + 1];
+    actual = { GOOS, GOARCH, CGO_ENABLED, output: args[args.indexOf('-o') + 1] };
     return { status: 0 };
   });
   syncBuiltinESMExports();
   const exitCode = process.exitCode;
+  const { argv, env: originalEnv } = process;
   try {
+    process.env = { ...originalEnv, ...inherited };
     for (const [GOOS, GOARCH, folder, filename] of [
       ['darwin', 'arm64', '', 'linkswift-host'],
       ['darwin', 'amd64', 'darwin-amd64', 'linkswift-host'],
@@ -30,11 +34,16 @@ test('local and cross-compiled host output paths', async (t) => {
       ['windows', 'arm64', '', 'linkswift-host.exe'],
     ]) {
       if (GOOS === 'windows' && GOARCH === 'arm64') host.GOHOSTOS = 'windows';
-      target = { GOOS, GOARCH };
-      await import(`./build.mjs?target=${GOOS}-${GOARCH}`);
-      assert.equal(output, join(bin, folder, filename));
+      process.argv = argv.slice(0, 2);
+      if (folder) process.argv.push(`--target=${GOOS}/${GOARCH}`);
+      await build(`${GOOS}-${GOARCH}`);
+      assert.deepEqual(actual, { GOOS, GOARCH, CGO_ENABLED: '0', output: join(bin, folder, filename) });
     }
+    process.argv = [...argv.slice(0, 2), '--target=../escape'];
+    await assert.rejects(build('invalid'), /Expected --target/);
   } finally {
+    process.env = originalEnv;
+    process.argv = argv;
     process.exitCode = exitCode;
     t.mock.restoreAll();
     syncBuiltinESMExports();

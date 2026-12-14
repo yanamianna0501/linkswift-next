@@ -17,6 +17,13 @@ export function redirect(response, destination, status = 302) {
   send(response, status, '', 'text/plain; charset=utf-8', { location: destination });
 }
 
+// Retain at most 4 KiB of raw text, never a substring backed by the full payload.
+export function bodyPreview(raw) {
+  if (Buffer.byteLength(raw) <= 4096) return { raw };
+  const prefix = Buffer.allocUnsafe(4096);
+  return { raw: prefix.toString('utf8', 0, prefix.write(raw)), truncated: true };
+}
+
 export async function readBody(request) {
   const chunks = [];
   let bytes = 0;

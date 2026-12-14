@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Locator, Page, Worker } from 'playwright';
 import { getFixture, type startMockDrive } from '../../../../mock-drive/src/server.mjs';
-import { clickToolbar, expect, test, toolbar } from './fixtures';
+import { clickToolbar, expect, holdPagination, test, toolbar } from './fixtures';
 
 const large = getFixture('large')!;
 const one = getFixture('one')!;
@@ -279,14 +279,16 @@ test('resolves an Aliyun folder in stages and exports only the current selection
   for (const file of ['large', 'empty', 'multi', 'folder']) {
     await page.locator('[data-file-id="' + file + '"]').getByRole('checkbox').check();
   }
+  const tick = await holdPagination(worker, page);
   await clickToolbar(worker, page, 'button.primary');
   const text = async (selector: string) => (await toolbar(worker, page, selector))?.text;
   await expect.poll(() => text('.resolution span')).toBe('已解析 3 / 5');
   await clickToolbar(worker, page, '.resolution button:first-of-type');
+  await expect.poll(() => text('.resolution span')).toBe('已暂停 3 / 5');
+  await tick();
   await clickToolbar(worker, page, 'li:first-child input');
   await clickToolbar(worker, page, '.batch-bar button');
   await expect.poll(() => text('.status')).toBe('已推送至 Aria2：2 个文件');
-  await delay(1100);
   expect(await text('.resolution span')).toBe('已暂停 3 / 5');
   expect(drive.records.replay.filter(({ path }) => path === '/v2/file/get_download_url')).toHaveLength(3);
   await clickToolbar(worker, page, '.resolution button:first-of-type');
@@ -460,6 +462,29 @@ test('pushes a single file directly to configured Motrix and offers clipboard fa
   expect(command).toContain(link);
 });
 
+test('completes a browser download and saves the expected bytes', async ({ drive, extension }) => {
+  const { context, worker, root } = extension;
+  const settings = await extension.openUI('popup.html#settings');
+  await settings.getByLabel('下载模式').selectOption('browser');
+  await settings.getByRole('button', { name: '保存设置' }).click();
+  await expect(settings.getByText('设置已保存。')).toBeVisible();
+
+  const page = await context.newPage();
+  const directory = join(root, 'browser-downloads');
+  const cdp = await context.newCDPSession(page);
+  // Delegate to Chrome so chrome.downloads can determine the filename.
+  await cdp.send('Browser.setDownloadBehavior', { behavior: 'default' });
+  await page.goto(drive.origin + '/ui/mcloud/home');
+  await page.locator('[data-file-id=unicode]').getByRole('checkbox').check();
+  await clickToolbar(worker, page, 'button.primary');
+  const url = drive.origin + '/files/unicode';
+  await expect.poll(() => worker.evaluate(async url => {
+    const [item] = await chrome.downloads.search({ url });
+    return item && { state: item.state, bytes: item.bytesReceived, exists: item.exists };
+  }, url)).toEqual({ state: 'complete', bytes: Number(unicode.size), exists: true });
+  await expectFile(directory, unicode);
+});
+
 test('waits for confirmation before attempting a browser download with required headers', async ({ drive, extension }) => {
   const { context, worker } = extension;
   const settings = await extension.openUI('popup.html#settings');
@@ -532,7 +557,7 @@ test('reports malformed RPC replies and retries only the rejected batch item', a
   drive.rpcFaults.push('ok', 'reject');
   await clickToolbar(worker, page, submit);
   await expect.poll(async () => (await toolbar(worker, page, '.status'))?.text)
-    .toBe('已推送至 Aria2 1 个文件，1 个失败。 导出失败：请求被导出器拒绝。');
+    .toBe('已推送至 Aria2：1 个文件，1 个失败。 导出失败：请求被导出器拒绝。');
   expect(await toolbar(worker, page, 'li[data-done=true] input:disabled')).not.toBeNull();
   expect(await toolbar(worker, page, 'li[data-failed=true] input:checked:enabled')).not.toBeNull();
   await clickToolbar(worker, page, submit);

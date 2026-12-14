@@ -67,13 +67,17 @@ export async function handleProviderApi(request, response, url, context, provide
       return json(response, 401, { error: 'missing_credentials' });
     }
     if (mode && !faultModes.includes(mode)) return json(response, 400, { error: 'invalid_mode' });
+    const scenario = url.searchParams.get('scenario') ?? '';
+    const job = url.searchParams.get('job') ?? '';
+    const scope = url.searchParams.get('scope');
     const expiresAtMs = Date.now() + 60_000;
     const items = [...new Set(body.ids)].filter((id) => getFixture(id)).map((id) => {
-      const key = provider + ':' + id + ':' + mode;
-      const renewed = mode === 'expired' && context.fileAttempts.has('resolution:' + key);
-      if (mode === 'expired') context.fileAttempts.set('resolution:' + key, 1);
+      const key = JSON.stringify([provider, id, job]);
+      const resolved = mode === 'expired' && context.faults.get(scenario).resolved;
+      const renewed = resolved && resolved.has(key);
+      if (resolved) resolved.add(key);
       return {
-        id, expiresAtMs, url: outputUrl(context, id, provider, { case: mode, auth, ticket: renewed ? 'renewed' : '' }),
+        id, expiresAtMs, url: outputUrl(context, id, provider, { case: mode, auth, scenario, job, scope, ticket: renewed ? 'renewed' : '' }),
       };
     });
     return json(response, 200, { items });

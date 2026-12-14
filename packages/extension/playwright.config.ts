@@ -11,7 +11,7 @@ if (browser === 'ego' && process.platform !== 'darwin') {
 
 export default defineConfig({
   testDir: './test/e2e',
-  outputDir: fileURLToPath(new URL('../../.cache/playwright-results/', import.meta.url)),
+  outputDir: process.env.LINKSWIFT_E2E_OUTPUT_DIR ?? fileURLToPath(new URL('../../.cache/playwright-results/', import.meta.url)),
   // The OS clipboard can be shared even across independent persistent contexts.
   workers: 1,
   timeout: 45_000,

@@ -2,16 +2,19 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const engine = join(root, 'engine');
-const cache = join(root, '.cache');
-// Use Go's actual target (including go env -w and GOARCH defaults).
-const { GOOS, GOARCH, GOHOSTOS, GOHOSTARCH } = JSON.parse(execFileSync(
-  'go', ['env', '-json', 'GOOS', 'GOARCH', 'GOHOSTOS', 'GOHOSTARCH'],
+// Native builds (including pretest:e2e) must always refresh the host binary.
+const { values: { target } } = parseArgs({ options: { target: { type: 'string' } } });
+const { GOHOSTOS, GOHOSTARCH } = JSON.parse(execFileSync(
+  'go', ['env', '-json', 'GOHOSTOS', 'GOHOSTARCH'],
   { cwd: engine, encoding: 'utf8' },
 ));
-if (![GOOS, GOARCH].every(value => /^[a-z0-9]+$/.test(value))) throw new Error('Invalid Go target');
+const platform = target ?? `${GOHOSTOS}/${GOHOSTARCH}`;
+if (!/^[a-z0-9]+\/[a-z0-9]+$/.test(platform)) throw new Error('Expected --target=GOOS/GOARCH');
+const [GOOS, GOARCH] = platform.split('/');
 const local = GOOS === GOHOSTOS && GOARCH === GOHOSTARCH;
 const bin = join(engine, 'bin', local ? '' : `${GOOS}-${GOARCH}`);
 mkdirSync(bin, { recursive: true });
@@ -20,9 +23,7 @@ const result = spawnSync('go', ['build', '-trimpath', '-o', output, './cmd/links
   cwd: engine,
   env: {
     ...process.env,
-    GOCACHE: process.env.GOCACHE || join(cache, 'go-build'),
-    GOPATH: process.env.GOPATH || join(cache, 'gopath'),
-    GOMODCACHE: process.env.GOMODCACHE || join(cache, 'gomod'),
+    GOOS, GOARCH,
     CGO_ENABLED: '0',
   },
   stdio: 'inherit',

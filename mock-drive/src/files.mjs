@@ -22,15 +22,20 @@ const sizes = new Map([
 export const fixtureIds = Object.freeze([...sizes.keys()]);
 export const uiFixtureIds = Object.freeze(['unicode', 'large', 'malicious', 'empty', 'one', 'multi']);
 const metadata = new Map();
+// SHA-256 of all 8192 generated blocks. Verified against fileBytes in tests.
+const largeDigest = 'b4c2ecb25351c3709a18f10af2f680da93682d68a68352496ad8fffde1f7edb3';
 
 export function* fileBytes(start, end, changed = false) {
   for (let cursor = start; cursor < end;) {
-    const block = Buffer.from(template);
     const offset = cursor % blockSize;
-    block.writeUInt32LE(Math.floor(cursor / blockSize));
     const length = Math.min(blockSize - offset, end - cursor);
-    if (changed && cursor === start) block[offset] ^= 0xff;
-    yield block.subarray(offset, offset + length);
+    const block = Buffer.allocUnsafe(length);
+    template.copy(block, 0, offset, offset + length);
+    // Only the first four bytes of each block encode its little-endian index.
+    const index = Math.floor(cursor / blockSize);
+    for (let i = 0; i < length && offset + i < 4; i++) block[i] = index >>> (8 * (offset + i));
+    if (changed && cursor === 0) block[0] ^= 0xff;
+    yield block;
     cursor += length;
   }
 }
@@ -41,9 +46,13 @@ export function getFixture(id) {
   const cached = metadata.get(id);
   if (cached) return cached;
   const [name, size] = entry;
-  const sha = createHash('sha256');
-  for (const block of fileBytes(0, size)) sha.update(block);
-  const fixture = Object.freeze({ id, name, size: String(size), sha256: sha.digest('hex') });
+  let sha256 = largeDigest;
+  if (id !== 'large512') {
+    const sha = createHash('sha256');
+    for (const block of fileBytes(0, size)) sha.update(block);
+    sha256 = sha.digest('hex');
+  }
+  const fixture = Object.freeze({ id, name, size: String(size), sha256 });
   metadata.set(id, fixture);
   return fixture;
 }

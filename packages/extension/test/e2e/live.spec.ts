@@ -1,8 +1,6 @@
-import { existsSync } from 'node:fs';
 import { expect, test } from './fixtures';
 
 test.use({ build: 'live' });
-test.skip(!existsSync(new URL('../../dist-live/manifest.json', import.meta.url)), 'Run npm run build:live for live profile coverage.');
 
 test('mounts on a supported live drive route and ignores lookalike domains', async ({ extension }) => {
   const page = await extension.context.newPage();

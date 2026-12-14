@@ -91,6 +91,7 @@ export const test = base.extend<{
     const profile = join(root, 'profile');
     const extensionDir = join(root, 'extension');
     const config = join(root, '.config');
+    const downloadsPath = join(root, 'browser-downloads');
     const hostName = 'org.linkswift.e2e_' + randomUUID().replaceAll('-', '');
     let context: BrowserContext | undefined;
     try {
@@ -103,13 +104,21 @@ export const test = base.extend<{
       if (staged === bundle) throw new Error('Could not isolate the native host name in worker.js');
       await writeFile(script, staged);
 
+      // Keep Chrome's own filename selection inside the temporary profile when
+      // a test opts out of Playwright's GUID-based download manager.
+      await mkdir(join(profile, 'Default'), { recursive: true });
+      await mkdir(downloadsPath);
+      await writeFile(join(profile, 'Default', 'Preferences'), JSON.stringify({
+        download: { default_directory: downloadsPath, prompt_for_download: false },
+      }));
+
       const launch = async (previousId?: string) => {
         context = await chromium.launchPersistentContext(profile, {
           ...launchOptions,
           channel,
           headless,
           reducedMotion: 'reduce',
-          downloadsPath: join(root, 'browser-downloads'),
+          downloadsPath,
           env: {
             ...process.env, HOME: root, CFFIXED_USER_HOME: root,
             XDG_CONFIG_HOME: config, CHROME_CONFIG_HOME: config, XDG_CACHE_HOME: join(root, '.cache'),
@@ -229,6 +238,32 @@ export async function clickToolbar(worker: Worker, page: Page, selector: string)
   } finally {
     await activation.dispose();
   }
+}
+
+// Playwright's page clock does not cover the extension's isolated world.
+// Hold the next one-second pagination timer until the test has clicked Pause.
+export async function holdPagination(worker: Worker, page: Page) {
+  const tabId = await worker.evaluate(async url => (await chrome.tabs.query({ url }))[0].id!, page.url());
+  await worker.evaluate(async tabId => {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const browser: Window = window;
+        const original = browser.setTimeout;
+        browser.setTimeout = (handler, ms, ...args) => {
+          if (ms !== 1000 || typeof handler !== 'function') return original.call(browser, handler, ms, ...args);
+          browser.setTimeout = original;
+          window.addEventListener('linkswift-test-tick', () => handler(...args), { once: true });
+          document.documentElement.dataset.timerHeld = 'true';
+          return -1;
+        };
+      },
+    });
+  }, tabId);
+  return async () => {
+    await expect(page.locator('html')).toHaveAttribute('data-timer-held', 'true');
+    await page.evaluate(() => window.dispatchEvent(new Event('linkswift-test-tick')));
+  };
 }
 
 export { expect };

@@ -13,8 +13,60 @@ export const faultModes = Object.freeze([
 const validModes = new Set(faultModes);
 export const aliyunShareBlocked = 'share-blocked';
 
+// ?scenario= isolates a run, ?job= distinguishes simultaneous transfers of
+// the same file. An origin cooldown applies to every file in that scenario.
+export class FaultScenarios {
+  #runs = new Map();
+
+  reset(scenario) {
+    if (scenario === undefined) this.#runs.clear();
+    else this.#runs.delete(scenario);
+  }
+
+  get(scenario) {
+    let run = this.#runs.get(scenario);
+    if (!run) {
+      run = { jobs: new Map(), origins: new Map(), changed: new Set(), resolved: new Set() };
+      this.#runs.set(scenario, run);
+    }
+    return run;
+  }
+
+  request(url, request, mode) {
+    const params = url.searchParams;
+    const run = this.get(params.get('scenario') ?? '');
+    const resource = url.origin + url.pathname;
+    const key = JSON.stringify([resource, mode, params.get('job') ?? '']);
+    const job = run.jobs.get(key) ?? { phase: 'initial', deadline: 0 };
+    const now = Date.now();
+    const originDeadline = run.origins.get(url.origin) ?? 0;
+    const remaining = Math.max(job.deadline, originDeadline) - now;
+    if (remaining > 0) return { retryAfter: Math.ceil(remaining / 1000) };
+
+    const get = request.method === 'GET';
+    const probe = get && job.phase === 'initial' && request.headers['if-range'] === undefined &&
+      /^bytes=0-0$/i.test(request.headers.range ?? '');
+    if (get && job.phase !== 'transfer') {
+      job.phase = probe ? 'probed' : 'transfer';
+      run.jobs.set(key, job);
+      if (!probe && mode === 'transient-503') return { outage: true };
+      if (!probe && mode === 'etag-change') run.changed.add(resource);
+      if (!probe && mode === 'rate-limited') {
+        // Inject once per selected scope. An expired origin deadline marks a spent fault.
+        const shared = params.get('scope') === 'origin';
+        if (!shared || !originDeadline) {
+          if (shared) run.origins.set(url.origin, now + 1000);
+          else job.deadline = now + 1000;
+          return { retryAfter: 1 };
+        }
+      }
+    }
+    return { probe, changed: mode === 'etag-change' && run.changed.has(resource) };
+  }
+}
+
 function parseRange(header, size) {
-  const match = /^bytes=(\d*)-(\d*)$/.exec(header ?? '');
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header ?? '');
   if (!match || size === 0) return null;
   if (match[1] === '') {
     const count = Number(match[2]);
@@ -45,14 +97,13 @@ function allowed(request, url, origin) {
   return true;
 }
 
-async function* streamBytes(start, end, mode, signal, context) {
-  // Gate whole range responses, never the one-byte capability probe. The host
-  // commits progress only after receiving an entire range.
-  if (mode === 'slow' && end - start > 1) {
+async function* streamBytes(start, end, mode, signal, context, changed, probe) {
+  // A permit releases one transfer, including a one-byte file.
+  if (mode === 'slow' && !probe) {
     while (context.slow.permits === 0) await once(context.slow, 'release', { signal });
     context.slow.permits--;
   }
-  for (const block of fileBytes(start, end, mode === 'hash-mismatch')) {
+  for (const block of fileBytes(start, end, changed || mode === 'hash-mismatch')) {
     if (mode === 'slow' && context.slowDelayMs) await delay(context.slowDelayMs, undefined, { signal });
     yield block;
   }
@@ -91,23 +142,16 @@ export async function handleFile(request, response, url, context, cross) {
   }
 
   const size = Number(file.size);
-  const probe = rangeHeader === 'bytes=0-0';
-  const key = `${id}:${mode}`;
-  const seen = context.fileAttempts.get(key) ?? 0;
-  if (request.method === 'GET' && !probe) {
-    context.fileAttempts.set(key, seen + 1);
-    if (mode === 'transient-503' && seen === 0) return send(response, 503, 'Simulated outage');
-    if (mode === 'rate-limited' && seen === 0) {
-      return send(response, 429, 'Simulated rate limit', undefined, { 'retry-after': '1' });
-    }
-  }
-  const canonicalEtag = `"${file.sha256}"`;
-  const changed = mode === 'etag-change' && request.method === 'GET' && !probe;
-  const etag = changed ? `"${file.sha256}-changed"` : canonicalEtag;
+  const { probe, changed, retryAfter, outage } = context.faults.request(url, request, mode);
+  if (outage) return send(response, 503, 'Simulated outage');
+  if (retryAfter) return send(response, 429, 'Simulated rate limit', undefined, { 'retry-after': String(retryAfter) });
+  const etag = changed ? `"${file.sha256}-changed"` : `"${file.sha256}"`;
   const acceptsRange = mode !== 'ignore-range';
-  const useRange = acceptsRange && rangeHeader && (!request.headers['if-range'] || request.headers['if-range'] === etag);
+  const useRange = request.method === 'GET' && acceptsRange && /^bytes=/i.test(rangeHeader ?? '') &&
+    (!request.headers['if-range'] || request.headers['if-range'] === etag);
   const bounds = useRange ? parseRange(rangeHeader, size) : null;
-  if (request.headers['if-match'] && !['*', etag].includes(request.headers['if-match'])) {
+  const match = request.headers['if-match'];
+  if (match !== undefined && match.trim() !== '*' && !match.split(',').some(tag => tag.trim() === etag)) {
     return send(response, 412, '', undefined, { etag });
   }
   if (useRange && !bounds) {
@@ -135,7 +179,7 @@ export async function handleFile(request, response, url, context, cross) {
   const abort = new AbortController();
   const stop = () => abort.abort();
   response.once('close', stop);
-  const stream = Readable.from(streamBytes(start, end, mode, abort.signal, context));
+  const stream = Readable.from(streamBytes(start, end, mode, abort.signal, context, changed, probe));
   context.records.streams.active++;
   context.records.streams.peak = Math.max(context.records.streams.peak, context.records.streams.active);
   try {

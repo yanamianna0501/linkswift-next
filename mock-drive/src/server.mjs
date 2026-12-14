@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { faultModes, handleFile } from './faults.mjs';
+import { FaultScenarios, faultModes, handleFile } from './faults.mjs';
 import { fixtureIds, getFixture } from './files.mjs';
 import { htmlHeaders, htmlType, redirect, send } from './http.mjs';
 import { oauth, sessionCookie } from './oauth.mjs';
@@ -11,6 +11,42 @@ import { handleProviderApi, handleReplay, providers } from './providers.mjs';
 import { handleRpc, isRpcPath } from './rpc-stubs.mjs';
 
 export { faultModes, fixtureIds, getFixture, providers };
+
+// Charge the full serialized record (including parsed bodies) against each ring.
+export class RequestHistory {
+  #slots;
+  #head = 0;
+  #count = 0;
+  #bytes = 0;
+  #budget;
+
+  constructor(capacity = 2048, budget = 2 * 1024 * 1024) {
+    if (!Number.isSafeInteger(capacity) || capacity < 1 || !Number.isSafeInteger(budget) || budget < 1) {
+      throw new RangeError('Invalid history limits');
+    }
+    this.#slots = new Array(capacity);
+    this.#budget = budget;
+  }
+
+  push(value) {
+    const bytes = Buffer.byteLength(JSON.stringify(value));
+    if (bytes > this.#budget) return;
+    const slots = this.#slots;
+    while (this.#count === slots.length || this.#bytes + bytes > this.#budget) {
+      this.#bytes -= slots[this.#head].bytes;
+      slots[this.#head] = undefined;
+      this.#head = (this.#head + 1) % slots.length;
+      this.#count--;
+    }
+    slots[(this.#head + this.#count) % slots.length] = { value, bytes };
+    this.#count++;
+    this.#bytes += bytes;
+  }
+
+  snapshot() {
+    return Array.from({ length: this.#count }, (_, i) => this.#slots[(this.#head + i) % this.#slots.length].value);
+  }
+}
 
 const bindHost = '127.0.0.1';
 const uiDocument = (delay) => `<!doctype html>
@@ -66,7 +102,7 @@ async function route(request, response, context, cross) {
   if (request.method === 'OPTIONS') return send(response, 204);
   const path = url.pathname;
   context.records.requests.push({
-    cross, method: request.method, path, query: Object.fromEntries(url.searchParams), headers: { ...request.headers },
+    timestamp: Date.now(), cross, method: request.method, path, query: Object.fromEntries(url.searchParams), headers: { ...request.headers },
   });
   if (/^\/files\/[^/]+$/.test(path)) return handleFile(request, response, url, context, cross);
   if (cross) return send(response, 404);
@@ -125,21 +161,29 @@ export async function startMockDrive({ port = 0, crossPort = 0, mountDelayMs = 1
     readFile(new URL('./ui.css', import.meta.url), 'utf8'),
     readFile(new URL('./oauth-callback.mjs', import.meta.url), 'utf8'),
   ]);
+  const records = {
+    requests: new RequestHistory(), rpc: new RequestHistory(),
+    cross: new RequestHistory(), replay: new RequestHistory(), streams: { active: 0, peak: 0 },
+  };
   /** @type {{
-   * requests: Array<{cross: boolean, method?: string, path: string, query: Record<string, string>, headers: object}>,
-   * rpc: Array<{method?: string, path: string, query: Record<string, string>, headers: object, body: unknown, raw: string}>,
+   * requests: Array<{timestamp: number, cross: boolean, method?: string, path: string, query: Record<string, string>, headers: object}>,
+   * rpc: Array<{method?: string, path: string, query: Record<string, string>, headers: object, body: unknown, raw: string, truncated?: boolean}>,
    * cross: Array<{id: string, method?: string, range?: string, cookie?: string, authorization?: string, referer?: string, headers: object}>,
    * replay: Array<{provider: string, path: string, method?: string, headers: object, query: Record<string, string>, body: unknown}>,
    * streams: {active: number, peak: number}
    * }} */
-  const records = {
-    requests: [], rpc: [], cross: [], replay: [], streams: { active: 0, peak: 0 },
+  const history = {
+    get requests() { return records.requests.snapshot(); },
+    get rpc() { return records.rpc.snapshot(); },
+    get cross() { return records.cross.snapshot(); },
+    get replay() { return records.replay.snapshot(); },
+    streams: records.streams,
   };
   // Extension settings disallow endpoint query strings. Queue per-request outcomes for batch tests.
   /** @type {Array<'ok' | 'reject' | 'malformed' | 'timeout' | 'http'>} */
   const rpcFaults = [];
   const context = {
-    records, rpcFaults, assets: { script, style, callback }, fileAttempts: new Map(), consents: new Map(), authCodes: new Map(),
+    records, rpcFaults, assets: { script, style, callback }, faults: new FaultScenarios(), consents: new Map(), authCodes: new Map(),
     mountDelayMs, slowDelayMs, slow: Object.assign(new EventEmitter(), { permits: Infinity }),
     origin: '', crossOrigin: '', aliyunFiles: new Map(),
   };
@@ -156,8 +200,12 @@ export async function startMockDrive({ port = 0, crossPort = 0, mountDelayMs = 1
   return {
     origin: context.origin,
     crossOrigin: context.crossOrigin,
-    records,
+    records: history,
     rpcFaults,
+    /** @param {string} [scenario] */
+    resetFaults(scenario) {
+      context.faults.reset(scenario);
+    },
     setSlowPermits(count = Infinity) {
       if (count !== Infinity && (!Number.isSafeInteger(count) || count < 0)) throw new RangeError('Invalid permit count');
       context.slow.permits = count;

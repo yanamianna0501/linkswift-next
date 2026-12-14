@@ -1,9 +1,10 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
-  copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
+  copyFileSync, cpSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
   statSync, writeFileSync,
 } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -14,6 +15,56 @@ const bundle = join(stage, name);
 const archive = join(stage, name + '.zip');
 const bin = join(bundle, 'engine', 'bin');
 const scripts = join(bundle, 'engine', 'scripts');
+const exe = join(bin, 'linkswift-host.exe');
+const goEnv = {
+  ...process.env, GOENV: 'off', GOFLAGS: '', GOWORK: 'off', GOTOOLCHAIN: 'local',
+  GOOS: 'windows', GOARCH: 'amd64', GOAMD64: 'v1', CGO_ENABLED: '0',
+};
+
+function sha256(path) {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+// Hash paths and actual build inputs, including untracked source in a dirty checkout.
+function sourceFingerprint() {
+  const files = globSync([
+    'LICENSE', 'package*.json', 'tsconfig*.json', 'scripts/*.mjs',
+    'engine/go.*', 'engine/{cmd,internal,scripts}/**/*',
+    'packages/extension/{package.json,*.html,src/**/*,assets/**/*,manifest/live.json,scripts/**/*}',
+    'packages/protocol/{package.json,src/**/*}',
+  ], { cwd: root }).filter(path => statSync(join(root, path)).isFile());
+  const hash = createHash('sha256');
+  for (const path of files.map(path => path.split(sep).join('/')).sort()) {
+    hash.update(path).update('\0').update(sha256(join(root, path)));
+  }
+  return hash.digest('hex');
+}
+
+function bundleHashes(directory) {
+  const paths = readdirSync(directory, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .map(entry => relative(directory, join(entry.parentPath, entry.name)).split(sep).join('/')).sort();
+  return Object.fromEntries(paths.map(path => [path, sha256(join(directory, path))]));
+}
+
+function verifyHost() {
+  const bytes = readFileSync(exe);
+  const offset = bytes.length >= 64 ? bytes.readUInt32LE(0x3c) : 0;
+  if (offset < 64 || offset + 6 > bytes.length || bytes.readUInt16LE(0) !== 0x5a4d ||
+      bytes.readUInt32LE(offset) !== 0x4550 || bytes.readUInt16LE(offset + 4) !== 0x8664) {
+    throw new Error('Expected a Windows x86-64 PE executable');
+  }
+  const metadata = execFileSync('go', ['version', '-m', exe], {
+    cwd: engine, env: goEnv, encoding: 'utf8',
+  }).split(/\r?\n/).map(line => line.trim());
+  for (const field of [
+    'path\tgithub.com/linkswift/linkswift-next/engine/cmd/linkswift-host',
+    'build\t-buildmode=exe', 'build\t-trimpath=true', 'build\tCGO_ENABLED=0',
+    'build\tGOOS=windows', 'build\tGOARCH=amd64', 'build\tGOAMD64=v1',
+  ]) {
+    if (!metadata.includes(field)) throw new Error(`Missing go version -m entry: ${field}`);
+  }
+}
 
 /** @param {string} command @param {string[]} args @param {import('node:child_process').SpawnSyncOptions} options */
 function run(command, args, options) {
@@ -22,9 +73,9 @@ function run(command, args, options) {
   if (result.status !== 0) throw new Error(`${command} failed (${result.signal ?? result.status})`);
 }
 
-function packageZip() {
+function packageZip(expected) {
   const unpacked = join(stage, 'unpacked');
-  const entries = ['extension', 'engine', 'install-host.bat', 'README-WINDOWS.txt'];
+  const entries = readdirSync(bundle);
   const options = { cwd: bundle, env: {
     ...process.env, LINKSWIFT_BUNDLE_ARCHIVE: archive, LINKSWIFT_BUNDLE_UNPACKED: unpacked,
   } };
@@ -55,13 +106,9 @@ function packageZip() {
       continue;
     }
     if (!statSync(archive).size) throw new Error('Empty ZIP archive');
-    for (const entry of readdirSync(bundle, { recursive: true, withFileTypes: true })) {
-      if (!entry.isFile()) continue;
-      const source = join(entry.parentPath, entry.name);
-      const path = relative(bundle, source);
-      if (!readFileSync(source).equals(readFileSync(join(unpacked, path)))) {
-        throw new Error(`ZIP verification failed for ${path}`);
-      }
+    const actual = bundleHashes(unpacked);
+    for (const path of new Set([...Object.keys(expected), ...Object.keys(actual)])) {
+      if (actual[path] !== expected[path]) throw new Error(`ZIP verification failed for ${path}`);
     }
     return;
   }
@@ -71,22 +118,15 @@ function packageZip() {
 const previous = join(stage, 'previous');
 let keepBackup = false;
 try {
+  const fingerprint = sourceFingerprint();
+  const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   mkdirSync(bin, { recursive: true });
   mkdirSync(scripts, { recursive: true });
   console.log('Cross-compiling linkswift-host.exe for windows/amd64');
-  run('go', ['build', '-trimpath', '-o', join(bin, 'linkswift-host.exe'), './cmd/linkswift-host'], {
-    cwd: engine,
-    env: {
-      ...process.env,
-      GOCACHE: process.env.GOCACHE || join(root, '.cache', 'go-build'),
-      GOPATH: process.env.GOPATH || join(root, '.cache', 'gopath'),
-      GOMODCACHE: process.env.GOMODCACHE || join(root, '.cache', 'gomod'),
-      GOOS: 'windows',
-      GOARCH: 'amd64',
-      CGO_ENABLED: '0',
-    },
+  run('go', ['build', '-trimpath', '-o', exe, './cmd/linkswift-host'], {
+    cwd: engine, env: goEnv,
   });
-  if (!statSync(join(bin, 'linkswift-host.exe')).size) throw new Error('Empty Windows host');
+  verifyHost();
 
   const npm = process.env.npm_execpath;
   if (npm) run(process.execPath, [npm, 'run', 'build:live'], { cwd: root });
@@ -95,7 +135,8 @@ try {
 
   const extension = join(root, 'packages', 'extension');
   cpSync(join(extension, 'dist-live'), join(bundle, 'extension'), { recursive: true });
-  if (!readFileSync(join(extension, 'manifest', 'live.json')).equals(readFileSync(join(bundle, 'extension', 'manifest.json')))) {
+  const live = readFileSync(join(extension, 'manifest', 'live.json'));
+  if (JSON.parse(live.toString()).version !== version || !live.equals(readFileSync(join(bundle, 'extension', 'manifest.json')))) {
     throw new Error('Bundled manifest does not match the live profile');
   }
   copyFileSync(join(engine, 'scripts', 'install-host.ps1'), join(scripts, 'install-host.ps1'));
@@ -109,12 +150,17 @@ try {
     '   点击“加载已解压的扩展程序”，选择包内的 extension 文件夹并复制扩展 ID。',
     '3. 双击 install-host.bat，粘贴扩展 ID 并回车。',
     '   也可在解压目录的命令提示符中运行 install-host.bat <扩展ID>。',
+    '   默认合并已有授权。可追加 -Browsers chrome,edge 指定浏览器，或用 -ReplaceOrigins 替换授权。',
     '4. 打开 LinkSwift → 安装下载引擎 → 重新检测连接。',
     '   若移动了整个目录，请重新加载扩展，并用当前扩展 ID 重新注册引擎。',
     '',
   ].join('\r\n'));
 
-  packageZip();
+  const manifest = { version, sourceFingerprint: fingerprint, sha256: bundleHashes(bundle) };
+  const manifestPath = join(bundle, 'bundle-manifest.json');
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  packageZip({ ...manifest.sha256, 'bundle-manifest.json': sha256(manifestPath) });
+  if (sourceFingerprint() !== fingerprint) throw new Error('Source files changed during build');
   const output = join(root, name);
   if (existsSync(output)) renameSync(output, previous);
   try {

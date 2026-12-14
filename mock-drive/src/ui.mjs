@@ -200,6 +200,7 @@ function createList(files, provider, share, shareId, projectionOnly, onSelection
     const selection = files.filter((file) => checked.has(file.id));
     const selected = records.filter((file) => checked.has(file.id));
     container.__vue__ = {
+      files,
       selection,
       share: shareData,
       selectList: selected.map((item) => ({ item })),
