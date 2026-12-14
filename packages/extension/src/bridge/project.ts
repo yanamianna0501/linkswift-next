@@ -1,3 +1,4 @@
+import type { SelectionError } from '../shared/messages';
 import type { Provider } from '@linkswift/protocol';
 
 export type ProjectionOptions = {
@@ -5,20 +6,25 @@ export type ProjectionOptions = {
   provider: Provider;
   classroom: boolean;
   selection: boolean;
+  exactPage?: boolean;
   fileIds?: string[];
 };
 
 export type Projection = {
   files: unknown[];
+  listingPending?: boolean;
   selectionOverflow?: boolean;
+  selectionCount?: number;
+  selectionErrors?: SelectionError[];
   storage: Record<string, string>;
   share: Record<string, unknown>;
 };
 
 // Chrome serializes this function to run in MAIN. Keep all dependencies inside it.
 export function projectPage(options: ProjectionOptions): Projection | null {
-  // The sender URL can omit the fragment on hash-routed pages.
-  if (location.href.split('#', 1)[0] !== options.href.split('#', 1)[0]) return null;
+  // Chrome can omit the fragment on ordinary list pages.
+  if (location.href !== options.href &&
+      (options.exactPage || location.href.split('#', 1)[0] !== options.href)) return null;
   const { provider } = options;
   type Bag = Record<string, unknown>;
   const record = (value: unknown): Bag => value && typeof value === 'object' ? value as Bag : {};
@@ -33,6 +39,18 @@ export function projectPage(options: ProjectionOptions): Projection | null {
       if (scalar(item) && (typeof item !== 'string' || item.length <= 8192)) result[key] = item;
     }
     return result;
+  };
+  const validate = (files: Bag[], count: number) => {
+    if (!options.selection) return { files: [] };
+    const selectionErrors: SelectionError[] = [];
+    files.forEach(({ id, name }, index) => {
+      if (typeof id !== 'string' || !id || id.length > 256 || /[\r\n\0]/.test(id) || !id.isWellFormed()) {
+        selectionErrors.push({ index, field: 'id' });
+      } else if (typeof name !== 'string' || !name || name.length > 1024 || name.includes('\0') || !name.isWellFormed()) {
+        selectionErrors.push({ index, field: 'name' });
+      }
+    });
+    return { files, selectionCount: count, selectionErrors, ...(count > 256 && { selectionOverflow: true }) };
   };
   const vue = (selector: string) => record(record(document.querySelector(selector)).__vue__);
   const react = (selector: string, ...keySets: string[][]) => {
@@ -77,7 +95,7 @@ export function projectPage(options: ProjectionOptions): Projection | null {
     const raw = record(rawFile);
     const file = { ...raw, ...row };
     // MobX accessors can be non-enumerable or leave fields unset on the model.
-    for (const key of ['driveId', 'drive_id', 'fileId', 'file_id', 'name', 'size', 'type', 'sha256']) {
+    for (const key of ['accountId', 'userId', 'driveId', 'drive_id', 'fileId', 'file_id', 'name', 'size', 'type', 'sha256']) {
       file[key] = row[key] ?? raw[key];
     }
     return file;
@@ -105,13 +123,23 @@ export function projectPage(options: ProjectionOptions): Projection | null {
 
   const shareFields = [
     'pwd_id', 'surl', 'bdstoken', 'uk', 'shareId', 'code', 'jsToken', 'sekey', 'sign', 'timestamp', 'stoken',
-    'primaryid', 'baiduid', 'shareToken', 'shareTokenExpiry', 'driveId',
+    'primaryid', 'baiduid', 'accountId', 'userId', 'shareToken', 'shareTokenExpiry', 'driveId',
   ];
   const metadata = [
     'path', 'drive_id', 'driveId', 'contentID', 'contentSuffix', 'downloadUrl', 'shareId', 'kind',
     'resType', 'FileId', 'share_fid_token', 'shareFidToken', 'stoken', 'S3KeyFlag', 's3keyFlag', 'Etag', 'etag',
     'Type', 'ShareKey',
   ];
+  const fileMetadata = (value: unknown) => {
+    const meta = fields(value, metadata);
+    const source = record(value);
+    for (const key of ['accountId', 'userId']) {
+      const id = source[key];
+      if (typeof id === 'number' && Number.isSafeInteger(id) && id >= 0) meta[key] = String(id);
+      if (typeof id === 'string' && /^[\w.@-]{1,256}$/.test(id)) meta[key] = id;
+    }
+    return meta;
+  };
   const aliyunShare: Bag = {};
   if (provider === 'aliyun') {
     const shareId = /^\/s\/([^/]+)/.exec(location.pathname)?.[1] ??
@@ -132,14 +160,17 @@ export function projectPage(options: ProjectionOptions): Projection | null {
           (typeof match === 'string' ? match : typeof parsed === 'string' ? parsed : undefined);
         if (typeof token !== 'string' || !token || token.length > 8192 || (/\s/.test(token) || token.includes('\0'))) return;
         const expiry = entry.expire_time ?? entry.expires_at ?? entry.expiration ?? entry.expiresAtMs ?? entry.expireTime;
-        return { token, expiry, scoped: scoped || Boolean(match) || bound === shareId };
+        const numeric = Number(expiry);
+        const until = Number.isFinite(numeric) ? (numeric < 1e10 ? numeric * 1000 : numeric) : Date.parse(String(expiry));
+        if (expiry != null && !(until > Date.now())) return;
+        return { token, expiry, until: until || 0, scoped: scoped || Boolean(match) || bound === shareId };
       };
       const bases = ['shareToken', 'share_token', 'shareTokenInfo', 'share_token_info'];
       const candidates = [sessionStorage, localStorage].flatMap((store) => bases.flatMap((base) => [
         ...['_', ':', '-'].map((separator) => readToken(store.getItem(base + separator + shareId), true)),
         readToken(store.getItem(base), false),
       ])).filter((candidate) => candidate !== undefined);
-      const current = candidates.find((candidate) => candidate.scoped) ?? candidates[0];
+      const current = candidates.sort((a, b) => Number(b.scoped) - Number(a.scoped) || b.until - a.until)[0];
       if (current) {
         aliyunShare.shareToken = current.token;
         aliyunShare.shareTokenExpiry = current.expiry;
@@ -148,17 +179,20 @@ export function projectPage(options: ProjectionOptions): Projection | null {
   }
   if (options.classroom) {
     const fixture = vue('[data-fixture-selection]');
+    // A reopened page mounts its listing asynchronously and starts with no checked rows.
+    if (options.fileIds && !Array.isArray(fixture.files)) {
+      return { listingPending: true, files: [], storage, share: {} };
+    }
     const files = options.fileIds
-      ? list(fixture.selection).filter((item) => options.fileIds!.includes(String(record(item).id)))
+      ? matches(fixture.files, options.fileIds, 'id')
       : list(fixture.selection);
     return {
-      ...(options.selection && files.length > 256 ? { selectionOverflow: true } : {}),
       storage,
       share: fields({ ...record(fixture.share), ...aliyunShare }, shareFields),
-      files: options.selection && files.length <= 256 ? files.map((file) => ({
+      ...validate(options.selection && files.length <= 256 ? files.map((file) => ({
         ...fields(file, ['id', 'name', 'size', 'sha256', 'folder']),
-        meta: fields(record(file).meta, metadata),
-      })) : [],
+        meta: fileMetadata(record(file).meta),
+      })) : [], files.length),
     };
   }
 
@@ -185,6 +219,7 @@ export function projectPage(options: ProjectionOptions): Projection | null {
       rows = [source.selectedList, core.selectedList, list(files.allFileList).filter((row) => record(row).selected)]
         .map(list).find((set) => set.length > 0) ?? [];
       const info = list(context.FILEINFO);
+      if (options.fileIds && list(files.allFileList).length) rows = matches(files.allFileList, options.fileIds, 'fs_id');
       let multiple = info.length > 1 || list(files.allFileList).length > 1;
       const root = document.querySelector('#app');
       if (/^\/(?:s|share|embed|aipan)\//.test(location.pathname) && root) {
@@ -252,14 +287,14 @@ export function projectPage(options: ProjectionOptions): Projection | null {
         return list(files).filter((item) => keys.has(String(aliyunId(record(item)))));
       };
       for (const files of [state.dataSource, state.items, state.files]) {
-        rows = matchFiles(files, state.selectedKeys ?? state.selectedRowKeys);
+        rows = matchFiles(files, options.fileIds ?? state.selectedKeys ?? state.selectedRowKeys);
         if (rows.length) break;
       }
       if (!rows.length) rows = list(state.selectedItems);
       if (!rows.length) rows = list(model.selectedItems);
       for (const files of [model.list, model.rawList]) {
         if (rows.length) break;
-        rows = matchFiles(files, model.selectedIds ?? record(model.selectModel).selected);
+        rows = matchFiles(files, options.fileIds ?? model.selectedIds ?? record(model.selectModel).selected);
       }
       if (!rows.length && share.shareId) {
         const banner = react('[class^="banner--"]', ['file'], ['fileInfo']);
@@ -290,6 +325,16 @@ export function projectPage(options: ProjectionOptions): Projection | null {
     if (options.selection) {
       rows = list(fileList.selectedList);
       if (!rows.length && detail) rows = [detail];
+      if (options.fileIds) {
+        const wanted = new Set(options.fileIds);
+        const listing = [fileList.allFileList, fileList.fileList, fileList.list, fileList.files,
+          record(fileList.fileListAO).fileList, record(vue('.share-content').fileListAO).fileList]
+          .map(list).find(items => items.length);
+        rows = (listing ?? rows).filter((item) => {
+          const row = record(item);
+          return wanted.has(String(row.fileId ?? row.file_id ?? row.id));
+        });
+      }
     }
   } else if (provider === 'xunlei' && options.selection) {
     for (const node of document.querySelectorAll('[class*="SourceListItem__item--"]')) {
@@ -315,13 +360,13 @@ export function projectPage(options: ProjectionOptions): Projection | null {
       ['dataSource'], ['loadedFileList'], ['files'], ['file']);
     const set = state.dataSource ?? state.loadedFileList ?? state.files;
     const selected = new Set(matches(set, record(state.rowSelection).selectedRowKeys, 'FileId'));
-    rows = list(set).filter((row) => selected.has(row) || record(row).checked === true);
+    rows = options.fileIds ? matches(set, options.fileIds, 'FileId') :
+      list(set).filter((row) => selected.has(row) || record(row).checked === true);
     const single = record(state.file);
     if (single.S3KeyFlag ?? single.s3keyFlag) rows.push(state.file);
   }
   return {
-    ...(rows.length > 256 ? { selectionOverflow: true } : {}),
-    files: (rows.length > 256 ? [] : rows).map((item) => {
+    ...validate((rows.length > 256 ? [] : rows).map((item) => {
       const source = record(item);
       const row = provider === 'aliyun' ? aliyunFile(source) : source;
       const id = provider === 'aliyun' ? aliyunId(source) : row.fs_id ?? row.fileId ?? row.file_id ?? row.contentID ?? row.fid ?? row.FileId ?? row.resId ?? row.id;
@@ -338,9 +383,9 @@ export function projectPage(options: ProjectionOptions): Projection | null {
         folder: row.folder === true || row.isdir === 1 || row.isdir === '1' || row.isFolder === true ||
           row.type === 'folder' || row.kind === 'drive#folder' || row.resType === 2 || row.Type === 1 ||
           row.file === false || mcloudFolder || (provider === 'aliyun' && row.type === 'backupfolder'),
-        meta: fields(row, metadata),
+        meta: fileMetadata(row),
       };
-    }).map((row) => ({ ...fields(row, ['id', 'name', 'size', 'sha256', 'folder']), meta: row.meta })),
+    }).map((row) => ({ ...fields(row, ['id', 'name', 'size', 'sha256', 'folder']), meta: row.meta })), rows.length),
     storage,
     share: fields(share, shareFields),
   };

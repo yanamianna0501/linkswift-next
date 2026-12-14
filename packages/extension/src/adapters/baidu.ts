@@ -1,3 +1,4 @@
+import { owner } from '../shared/identity'
 import {
   AdapterError, cookieHeader, downloadUrl, failAll, failure, hasAsciiWhitespaceOrControl, id, isShare, pathSegment,
   readJsonResponse, record, records, resolveEach, str, success, uint, urlWith,
@@ -106,7 +107,7 @@ async function listFolder(file: Selection, token: string, ctx: AdapterContext, b
         const name = str(item.server_filename ?? item.filename)
         if (fileId && name && !seenFiles.has(fileId)) {
           seenFiles.add(fileId)
-          output.push({ id: fileId, name, size: uint(item.size), relativePath })
+          output.push({ id: fileId, name, size: uint(item.size), relativePath, meta: owner(file.meta) })
         }
       }
       if (response.list.length < 1000) break

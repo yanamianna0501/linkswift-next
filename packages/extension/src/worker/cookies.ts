@@ -1,3 +1,4 @@
+import { Semaphore } from './semaphore';
 import { isSource } from '@linkswift/protocol';
 import type { Provider, Source } from '@linkswift/protocol';
 import { providerApi } from '../shared/routes';
@@ -26,21 +27,46 @@ function sameSite(page: string, target: string) {
     belongs('.' + site, page) && belongs('.' + site, target));
 }
 
+const reads = new Semaphore(6);
+
+export function cookieDiscovery(api: typeof chrome.cookies, tabId: number) {
+  let store: Promise<chrome.cookies.CookieStore | undefined> | undefined;
+  let frame: Promise<{ partitionKey: chrome.cookies.CookiePartitionKey } | null> | undefined;
+  return {
+    scopes: new Map<string, Promise<Source['cookies']>>(),
+    store: () => store ??= api.getAllCookieStores().then((stores) => stores.find((item) => item.tabIds.includes(tabId))),
+    frame: () => frame ??= api.getPartitionKey ? api.getPartitionKey({ tabId, frameId: 0 }).catch(() => null) : Promise.resolve(null),
+  };
+}
+
 export async function scopedCookies(
   api: typeof chrome.cookies, route: Route, target: URL, tabId: number, classroom: boolean, lookupOrigin?: string,
+  discovery = cookieDiscovery(api, tabId),
 ): Promise<Source['cookies']> {
   const permitted = (classroom ? fixtures : names)[route.provider];
   if (!permitted || target.username || target.password) return [];
   if (classroom ? target.origin !== route.page.origin : target.protocol !== 'https:' || target.port ||
     !sameSite(route.page.hostname, target.hostname)) return [];
-  const store = (await api.getAllCookieStores()).find((candidate) => candidate.tabIds.includes(tabId));
+  const store = await discovery.store();
   if (!store) return [];
   const filter = { url: (lookupOrigin ?? target.origin) + target.pathname, storeId: store.id };
-  const standard = (await api.getAll(filter)).filter((cookie) => !cookie.partitionKey);
-  const frame = api.getPartitionKey ? await api.getPartitionKey({ tabId, frameId: 0 }).catch(() => null) : null;
+  const frame = await discovery.frame();
   const key = frame?.partitionKey;
   const partitionKey = key?.topLevelSite && !key.hasCrossSiteAncestor ? key : undefined;
-  const partitioned = partitionKey ? await api.getAll({ ...filter, partitionKey }) : [];
+  const scope = JSON.stringify([permitted, filter, target.origin, partitionKey]);
+  let query = discovery.scopes.get(scope);
+  if (!query) {
+    query = readScope(api, target, permitted, filter, partitionKey);
+    discovery.scopes.set(scope, query);
+    void query.catch(() => discovery.scopes.delete(scope));
+  }
+  return (await query).slice();
+}
+
+async function readScope(api: typeof chrome.cookies, target: URL, permitted: readonly string[],
+  filter: { url: string; storeId: string }, partitionKey?: chrome.cookies.CookiePartitionKey) {
+  const standard = (await reads.run(() => api.getAll(filter))).filter((cookie) => !cookie.partitionKey);
+  const partitioned = partitionKey ? await reads.run(() => api.getAll({ ...filter, partitionKey })) : [];
   const result: Source['cookies'] = [];
   const collect = (cookie: chrome.cookies.Cookie) => {
     if (!permitted.includes(cookie.name) || !belongs(cookie.domain, target.hostname) ||
@@ -60,16 +86,17 @@ export async function scopedCookies(
   for (const cookie of [...partitioned, ...standard]) collect(cookie);
 
   if (typeof api.get === 'function') {
-    for (const name of permitted) {
-      if (result.some((saved) => saved.name === name)) continue;
+    await Promise.all(permitted.map(async (name) => {
+      if (result.some((saved) => saved.name === name)) return;
       const details = { ...filter, name };
       if (partitionKey) {
-        const cookie = await api.get({ ...details, partitionKey }).catch(() => null);
-        if (cookie?.name === name && collect(cookie)) continue;
+        const cookie = await reads.run(() => api.get({ ...details, partitionKey })).catch(() => null);
+        if (cookie?.name === name && cookie.partitionKey && collect(cookie)) return;
       }
-      const cookie = await api.get(details).catch(() => null);
+      const cookie = await reads.run(() => api.get(details)).catch(() => null);
       if (cookie?.name === name && !cookie.partitionKey) collect(cookie);
-    }
+    }));
+    result.sort((a, b) => permitted.indexOf(a.name) - permitted.indexOf(b.name));
   }
   return result;
 }

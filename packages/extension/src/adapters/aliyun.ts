@@ -1,3 +1,4 @@
+import { identifier, owner } from '../shared/identity'
 import { isSha256 } from '@linkswift/protocol'
 import {
   AdapterError, authHeader, downloadUrl, expirationMs, failure, hasAsciiWhitespaceOrControl,
@@ -112,7 +113,7 @@ async function expandFolder(
         output.push({
           id: fileId, name, size: uint(item.size), relativePath: folder.path,
           sha256: isSha256(item.sha256) ? item.sha256 : null,
-          meta: share ? { shareId: share.shareId } : { driveId },
+          meta: { ...owner(root.meta), ...(share ? { shareId: share.shareId } : { driveId }) },
         })
       }
     }
@@ -120,13 +121,14 @@ async function expandFolder(
   return output
 }
 
-function personalDrive(file: Selection, ctx: AdapterContext, token: Params) {
-  const explicit = id(file.meta?.driveId ?? file.meta?.drive_id)
-  if (explicit) return explicit
-  const routeDrive = (ctx.page.pathname + '/' + ctx.page.hash.slice(1))
+export function pageDrive(page: URL, token: Params) {
+  const routeDrive = (page.pathname + '/' + page.hash.slice(1))
     .match(/(?:^|\/)(backup|resource)(?:\/|$)/)?.[1]
-  const projected = id(ctx.share?.driveId)
-  return projected ?? id(token[(routeDrive ?? 'default') + '_drive_id'])
+  return identifier(token[(routeDrive ?? 'default') + '_drive_id'])
+}
+
+function personalDrive(file: Selection, ctx: AdapterContext, token: Params) {
+  return owner(file.meta).driveId ?? identifier(ctx.share?.driveId) ?? pageDrive(ctx.page, token)
 }
 
 function saveToDrive(request: RequestApi, driveId: string, share: Share) {
@@ -180,7 +182,7 @@ function connection(ctx: AdapterContext) {
   const shareToken = tokenValue(ctx.share?.shareToken)
   const shareExpiry = expirationMs(ctx.share?.shareTokenExpiry)
   const now = ctx.now ?? Date.now
-  const share = shareKey && shareToken && (!shareExpiry || shareExpiry > now())
+  const share = shareKey && shareToken && (ctx.share?.shareTokenExpiry == null || shareExpiry > now())
     ? { shareId: shareKey, token: shareToken } : undefined
   return { request, token, authorization, share, shareKey, shareMode, now }
 }
@@ -198,7 +200,7 @@ async function expand(files: Selection[], ctx: AdapterContext, api: ReturnType<t
         const expanded = await expandFolder(file, request, driveId, budget, shareMode ? share : undefined)
         queue.push(...(expanded.length ? expanded : [failure(file, 'NOT_FOUND')]))
       } catch (error) { queue.push(failure(file, error)) }
-    } else queue.push(file)
+    } else queue.push(driveId ? { ...file, meta: { ...file.meta, driveId } } : file)
   }
   return queue
 }

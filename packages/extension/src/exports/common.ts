@@ -1,4 +1,4 @@
-import { isPortableBasename, isRelativePath, isSaveDir } from '@linkswift/protocol'
+import { isSource, isPortableBasename, isRelativePath, isSaveDir } from '@linkswift/protocol'
 
 export interface ExportFile {
   url: string
@@ -48,10 +48,15 @@ export function endpoint(value: string, path: string, exact = false): URL | null
   return url
 }
 
+// Source exposes the protocol field-value validator under its own header allowlist.
+function validHeaderValue(value: string) {
+  return isSource({ url: 'https://example.invalid/', headers: [['referer', value]], cookies: [] })
+}
+
 export function validFile(file: ExportFile): boolean {
   return Boolean(safeAddress(file.url)) && isPortableBasename(file.name) &&
     Object.entries(file.headers ?? {}).every(([name, value]) =>
-      /^[!#$%&'*+.^_`|~0-9a-z-]+$/iu.test(name) && !/[\r\n\0]/u.test(value),
+      /^[!#$%&'*+.^_`|~0-9a-z-]+$/iu.test(name) && validHeaderValue(value),
     )
 }
 

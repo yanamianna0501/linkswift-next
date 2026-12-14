@@ -173,6 +173,15 @@ describe('live provider selection projection', () => {
     ]);
   });
 
+  it('projects only the requested Tianyi files with their own share IDs', () => {
+    history.replaceState({}, '', '/web/share');
+    mount('c-file-list', { __vue__: { shareId: 'page', selectedList: [], allFileList: [
+      { id: 1, name: 'first', shareId: 'one' }, { fileId: 2, fileName: 'second', shareId: 'two' },
+    ] } });
+    const page = projectPage({ href: location.href, provider: 'tcloud', classroom: false, selection: true, fileIds: ['2'] });
+    expect(page?.files).toMatchObject([{ id: '2', meta: { shareId: 'two' } }]);
+  });
+
   it.each(['share-content', 'c-file-list', 'info-detail'])('reads the Tcloud share ID from Vue on .%s', className => {
     history.replaceState({}, '', '/web/share');
     mount(className, { __vue__: { shareId: 42 } });
@@ -188,6 +197,23 @@ describe('live provider selection projection', () => {
       expect(detectRoute(`https://${host}/s/`, 'live')).toBeNull();
     },
   );
+
+  it.each([1, '2001-01-01T00:00:00Z', Date.now() - 1])('ignores an expired scoped token (%s)', expiry => {
+    history.replaceState({}, '', '/s/current');
+    sessionStorage.setItem('share_token_current', JSON.stringify({ token: 'expired', expires_at: expiry }));
+    localStorage.setItem('share_token_current', JSON.stringify({ token: 'valid', expires_at: Date.now() + 60_000 }));
+    expect(project('aliyun', false).share.shareToken).toBe('valid');
+  });
+
+  it('preserves mixed selection size and item validation failures', () => {
+    mount('list-view', { __vue__: { selectedList: [
+      { fs_id: 1, filename: 'ok' }, { fs_id: Number.MAX_SAFE_INTEGER + 1, filename: 'unsafe' },
+      { fs_id: 3, filename: 'x'.repeat(1025) },
+    ] } });
+    expect(project('baidu')).toMatchObject({ selectionCount: 3, selectionErrors: [
+      { index: 1, field: 'id' }, { index: 2, field: 'name' },
+    ] });
+  });
 
   it('projects Aliyun share tokens by ID, including when selection is disabled', () => {
     history.replaceState({}, '', '/s/current/folder/example');

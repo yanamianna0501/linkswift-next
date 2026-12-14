@@ -33,12 +33,26 @@ class NativeHostError extends Error {
   }
 }
 
+// v1 identifies successful responses by payload shape, not by an echoed op.
+function expected(request: Request) {
+  const { id, op } = request;
+  const jobId = op === 'submit' ? request.spec.jobId : op === 'pick_directory' ? undefined : request.jobId;
+  return (reply: unknown): reply is Reply => {
+    if (!isReply(reply, request.op === 'chunks' ? request : undefined) || reply.id !== id) return false;
+    if (!reply.ok) return true;
+    if (op === 'chunks') return 'chunks' in reply;
+    if (op === 'pick_directory') return 'path' in reply;
+    return 'snapshot' in reply && reply.snapshot.jobId === jobId;
+  };
+}
+
 export async function probeEngine(transport: Transport, extensionId: string): Promise<EngineStatus> {
   // A read-only lookup works with existing hosts. NOT_FOUND confirms the host answered.
   const hostName = nativeHostName;
   try {
-    const reply = await transport.send({ v: 1, id: crypto.randomUUID(), op: 'get', jobId: crypto.randomUUID() });
-    if (reply.ok || reply.error === 'NOT_FOUND') return { connected: true, hostName, extensionId };
+    const request = { v: 1, id: crypto.randomUUID(), op: 'get', jobId: crypto.randomUUID() } satisfies Request;
+    const reply = await transport.send(request);
+    if (expected(request)(reply) && (reply.ok || reply.error === 'NOT_FOUND')) return { connected: true, hostName, extensionId };
   } catch (error) {
     // Chrome's disconnect error may include native paths.
     if (error instanceof NativeHostError && error.reason) {
@@ -59,13 +73,27 @@ export async function pickDirectory(transport: Transport, initialDir: unknown) {
   return reply.cancelled ? { path: null, cancelled: true } as const : { path: reply.path, cancelled: false } as const;
 }
 
-type Pending = { resolve: (reply: Reply) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
+type Pending = {
+  matches: ReturnType<typeof expected>;
+  op: Request['op'];
+  jobId?: string;
+  endedAt?: bigint;
+  resolve: (reply: Reply) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
 const timeoutMs = 10_000;
 const pickerTimeoutMs = 5 * 60_000;
 
 export class NativeTransport implements Transport {
   private port: chrome.runtime.Port | null = null;
   private pending = new Map<string, Pending>();
+  private active = new Map<string, bigint>();
+  private idle?: ReturnType<typeof setTimeout>;
+  private lastResponse = 0;
+  private checking?: chrome.runtime.Port;
+  private retryAfter = 0;
+  private backoff = 500;
 
   constructor(
     private readonly connect: () => chrome.runtime.Port,
@@ -73,8 +101,35 @@ export class NativeTransport implements Transport {
     private readonly disconnected: () => void = () => undefined,
   ) {}
 
+  private releaseIdle() {
+    clearTimeout(this.idle);
+    if (this.pending.size || this.active.size || !this.port) return;
+    this.idle = setTimeout(() => {
+      if (this.pending.size || this.active.size) return;
+      const port = this.port;
+      this.port = null;
+      try { port?.disconnect(); } catch { /* Already closed. */ }
+    }, 15_000);
+  }
+
+  private observe(snapshot: Event['snapshot'], subscribe = false) {
+    const { jobId, seq, phase } = snapshot;
+    const last = this.active.get(jobId);
+    if (last !== undefined && BigInt(seq) < last) return;
+    if (['completed', 'failed', 'canceled'].includes(phase)) {
+      // Progress can overtake the initial subscription reply on the wire.
+      for (const pending of this.pending.values()) {
+        if (pending.jobId === jobId && pending.op === 'subscribe') pending.endedAt = BigInt(seq);
+      }
+      this.active.delete(jobId);
+    } else if (subscribe || last !== undefined) this.active.set(jobId, BigInt(seq));
+    else return;
+    this.releaseIdle();
+  }
+
   private open() {
     if (this.port) return this.port;
+    if (Date.now() < this.retryAfter) throw new NativeHostError('timeout');
     let port: chrome.runtime.Port;
     try {
       port = this.connect();
@@ -85,16 +140,29 @@ export class NativeTransport implements Transport {
       throw new NativeHostError(reason);
     }
     this.port = port;
+    this.lastResponse = Date.now();
     port.onMessage.addListener((value: unknown) => {
       if (this.port !== port) return;
-      if (isEvent(value)) this.update(value);
-      else if (isReply(value)) {
+      if (!isEvent(value) && !isReply(value)) return this.close();
+      if ('event' in value) {
+        this.observe(value.snapshot);
+        this.update(value);
+      } else {
         const entry = this.pending.get(value.id);
         if (!entry) return;
+        if (!entry.matches(value)) return this.close();
+        this.lastResponse = Date.now();
+        this.backoff = 500;
+        if (value.ok && 'snapshot' in value) {
+          if (entry.endedAt === undefined || entry.endedAt < BigInt(value.snapshot.seq)) {
+            this.observe(value.snapshot, entry.op === 'subscribe');
+          }
+        } else if (!value.ok && value.error === 'NOT_FOUND' && entry.jobId) this.active.delete(entry.jobId);
         this.pending.delete(value.id);
         clearTimeout(entry.timer);
         entry.resolve(value);
-      } else this.close();
+        this.releaseIdle();
+      }
     });
     port.onDisconnect.addListener(() => {
       const reason = runtimeDisconnectReason();
@@ -106,16 +174,41 @@ export class NativeTransport implements Transport {
     return port;
   }
 
-  async send(request: Request): Promise<Reply> {
+  private check(port: chrome.runtime.Port) {
+    if (this.checking === port || this.port !== port || [...this.pending.values()].some((p) => p.op === 'pick_directory')) return;
+    this.checking = port;
+    const started = Date.now();
+    void this.request({ v: 1, id: crypto.randomUUID(), op: 'get', jobId: crypto.randomUUID() }, true)
+      .catch(() => {
+        if (this.port !== port || this.lastResponse >= started || [...this.pending.values()].some((p) => p.op === 'pick_directory')) return;
+        this.retryAfter = Date.now() + this.backoff;
+        this.backoff = Math.min(30_000, this.backoff * 2);
+        this.close();
+      }).finally(() => {
+        if (this.checking === port) this.checking = undefined;
+      });
+  }
+
+  send(request: Request) {
+    return this.request(request, false);
+  }
+
+  private async request(request: Request, health: boolean): Promise<Reply> {
     validateRequest(request);
     const port = this.open();
+    clearTimeout(this.idle);
     return new Promise((resolve, reject) => {
       if (this.pending.has(request.id)) return reject(new Error('Duplicate request'));
       const timer = setTimeout(() => {
         this.pending.delete(request.id);
         reject(new NativeHostError('timeout'));
-      }, request.op === 'pick_directory' ? pickerTimeoutMs : timeoutMs);
-      this.pending.set(request.id, { resolve, reject, timer });
+        if (!health && Date.now() - this.lastResponse >= timeoutMs) this.check(port);
+        this.releaseIdle();
+      }, health ? 2000 : request.op === 'pick_directory' ? pickerTimeoutMs : timeoutMs);
+      this.pending.set(request.id, {
+        resolve, reject, timer, matches: expected(request), op: request.op,
+        jobId: 'jobId' in request ? request.jobId : undefined,
+      });
       try {
         port.postMessage(request); // Chrome adds the native framing.
       } catch {
@@ -130,6 +223,8 @@ export class NativeTransport implements Transport {
       entry.reject(new NativeHostError(reason));
     }
     this.pending.clear();
+    this.active.clear();
+    clearTimeout(this.idle);
   }
 
   close() {
@@ -198,7 +293,7 @@ export class DebugTransport implements Transport {
       reader.releaseLock();
     }
     const reply = parse(text + decoder.decode());
-    if (!isReply(reply) || reply.id !== request.id) throw new Error('Invalid debug reply');
+    if (!expected(request)(reply)) throw new Error('Invalid debug reply');
     return reply;
   }
 
@@ -219,6 +314,7 @@ export class DebugTransport implements Transport {
         else if (isReply(value)) {
           const entry = this.subscriptions.get(value.id);
           if (!entry) return;
+          if (!entry.matches(value)) return this.close();
           clearTimeout(entry.timer);
           this.subscriptions.delete(value.id);
           entry.resolve(value);
@@ -234,13 +330,14 @@ export class DebugTransport implements Transport {
   }
 
   private subscribe(request: Request): Promise<Reply> {
+    if (this.subscriptions.has(request.id)) return Promise.reject(new Error('Duplicate request'));
     const socket = this.open();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.subscriptions.delete(request.id);
         reject(new Error('Debug host timed out'));
       }, timeoutMs);
-      this.subscriptions.set(request.id, { resolve, reject, timer });
+      this.subscriptions.set(request.id, { resolve, reject, timer, matches: expected(request), op: request.op });
       const send = () => {
         if (this.subscriptions.has(request.id)) socket.send(JSON.stringify(request));
       };

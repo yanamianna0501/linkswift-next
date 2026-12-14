@@ -56,9 +56,9 @@ export function buildCliCommand(file: ExportFile, tool: CliTool, shell: CliShell
   const directory = file.saveDir ? dir : './' + dir
   if (shell === 'bash') {
     const path = quoteBash(directory)
-    return `mkdir -p -- ${path} && cd -- ${path} && ${command}`
+    return `mkdir -p -- ${path} && (cd -- ${path} && ${command})`
   }
   const path = quotePowerShell(directory)
   return `[void][System.IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(${path})); ` +
-    `if ($?) { Set-Location -LiteralPath ${path} -ErrorAction Stop; ${command} }`
+    `if ($?) { Push-Location -LiteralPath ${path} -ErrorAction Stop; try { ${command} } finally { Pop-Location } }`
 }

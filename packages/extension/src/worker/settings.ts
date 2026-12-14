@@ -177,6 +177,14 @@ export function migrateSettings(value: unknown): Settings {
 }
 
 export class SettingsStore {
+  private cached?: Settings;
+  revision = 0;
+
+  invalidate() {
+    this.cached = undefined;
+    this.revision++;
+  }
+
   private tail: Promise<unknown> = Promise.resolve();
   constructor(private readonly area: Area, private readonly session: Area) {}
 
@@ -187,7 +195,11 @@ export class SettingsStore {
   }
 
   private async read() {
-    return migrateSettings((await this.area.get(settingsKey))[settingsKey]);
+    if (this.cached) return this.cached;
+    const revision = this.revision;
+    const value = migrateSettings((await this.area.get(settingsKey))[settingsKey]);
+    if (revision === this.revision) this.cached = value;
+    return value;
   }
 
   get(): Promise<Settings> {
@@ -229,6 +241,7 @@ export class SettingsStore {
   }
 
   update(value: unknown, updates: SecretUpdate | SecretUpdate[] = []): Promise<Settings> {
+    this.invalidate();
     return this.serialize(async () => {
       const current = await this.read();
       const patch = object(value);
@@ -303,6 +316,6 @@ export class SettingsStore {
         await destination.remove(secretKey(secret.key));
       }
       return next;
-    });
+    }).finally(() => this.invalidate());
   }
 }

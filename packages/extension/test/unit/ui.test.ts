@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { idmDirectoryNotice } from '../../src/shared/download-controls';
 import { engineInstallGuide, installCommands } from '../../src/shared/engine-install';
-import type { PublicJob, ReplyData, UIMessage } from '../../src/shared/messages';
+import type { PublicJob, QueueUpdate, ReplyData, UIMessage } from '../../src/shared/messages';
 import { migrateSettings } from '../../src/worker/settings';
 
 const initial = migrateSettings(undefined);
@@ -62,6 +62,14 @@ async function mount(handler: (message: UIMessage) => ReplyData | Promise<ReplyD
   await import('../../src/ui/index');
 }
 
+async function mountQueue() {
+  const addListener = vi.fn<(listener: (update: QueueUpdate) => void) => void>();
+  const port = { disconnect: vi.fn(), onMessage: { addListener }, onDisconnect: { addListener: vi.fn() } };
+  vi.stubGlobal('chrome', { runtime: { sendMessage: send, connect: () => port } });
+  await mount();
+  return addListener.mock.lastCall![0];
+}
+
 beforeEach(() => {
   vi.resetModules();
   send.mockReset();
@@ -93,6 +101,7 @@ describe('extension tabs and downloads', () => {
     let connected = false;
     await mount((message) => message.type === 'engine.probe' ?
       { ok: true, engine: { connected, hostName: 'org.linkswift.engine', extensionId } } : { ok: true });
+    expect(send).not.toHaveBeenCalledWith({ type: 'engine.probe' });
     await openSettings();
     await vi.waitFor(() => expect(get('#settings-panel .engine-status').textContent).toBe('下载引擎未连接'));
     const guide = get<HTMLDetailsElement>('#settings-panel .engine-guide');
@@ -207,6 +216,73 @@ describe('extension tabs and downloads', () => {
     expect(send).not.toHaveBeenCalledWith({ type: 'queue' });
     window.dispatchEvent(new Event('pagehide'));
     expect(port.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it('opens the latest chunk summary, keeps it live and reuses the formatted metric nodes', async () => {
+    const push = await mountQueue();
+    const progress = (committed: number, speed: number) => ({
+      ...job,
+      snapshot: { ...job.snapshot!, bytesPerSecond: speed, etaSeconds: 10 - committed,
+        chunkCounts: { committed, pending: 9 - committed, inFlight: 1 } },
+    });
+    push({ reset: true, jobs: [job], removed: [] });
+    const details = button('分片详情');
+    const metrics = get('.metrics');
+    const spans = [...metrics.querySelectorAll('span')];
+    const phase = get('.metric-phase').firstChild;
+    const pill = get('article .pill').firstChild;
+    const percent = get('.metric-percent').firstChild;
+    const speed = spans.find((span) => span.textContent === '1 KiB/s')!;
+    const dialog = get<HTMLDialogElement>('dialog');
+    dialog.showModal = () => { dialog.open = true; };
+    push({ jobs: [progress(5, 2048)], removed: [] });
+    expect(button('分片详情')).toBe(details);
+    details.click();
+    expect(get('.chunk-subtitle').textContent).toBe(filename + ' · 5 已完成 / 1 传输中 / 4 等待');
+    expect(speed.textContent).toBe('2 KiB/s');
+    const speedText = speed.firstChild;
+    push({ jobs: [progress(6, 2049)], removed: [] });
+    expect(get('.chunk-subtitle').textContent).toBe(filename + ' · 6 已完成 / 1 传输中 / 3 等待');
+    expect(metrics.textContent).toContain('剩余 4 秒');
+    expect(speed.firstChild).toBe(speedText);
+    expect(get('.metric-phase').firstChild).toBe(phase);
+    expect(get('article .pill').firstChild).toBe(pill);
+    expect(get('.metric-percent').firstChild).toBe(percent);
+    expect([...metrics.querySelectorAll('span')].every((span, i) => span === spans[i])).toBe(true);
+    expect(send.mock.calls.filter(([message]) => message.type === 'chunks')).toHaveLength(1);
+  });
+
+  it('surfaces port restoration failures, allocated names, missing actions and cancellation transitions', async () => {
+    const push = await mountQueue();
+    const missing = { ...job, allocatedName: '课堂资料-示例 (2).bin', snapshot: null, missing: true, problem: 'engine' } as const;
+    push({ jobs: [], removed: [], restoreError: '任务队列恢复失败。' });
+    expect(get('.banner').textContent).toBe('任务队列恢复失败。');
+    push({ reset: true, jobs: [missing], removed: [] });
+    expect(get('.banner').textContent).toBe('');
+    expect(get('article h3').textContent).toBe(filename);
+    expect(get('.job-directory').textContent).toContain('保存为 ' + missing.allocatedName);
+    expect(get('.metrics').textContent).toBe('任务缺失');
+    expect(get<HTMLElement>('.count').hidden).toBe(true);
+    expect(document.querySelector('[data-control=resume], [data-control=cancel]')).toBeNull();
+    button('重新提交').click();
+    await vi.waitFor(() => expect(button('移除').disabled).toBe(false));
+    button('移除').click();
+    for (const action of ['resubmit', 'remove']) expect(send).toHaveBeenCalledWith({ type: 'control', jobId, action });
+    await vi.waitFor(() => expect(button('移除').disabled).toBe(false));
+    push({ jobs: [{ ...job, allocatedName: filename }], removed: [] });
+    expect(get<HTMLElement>('.job-directory').hidden).toBe(true);
+    expect(button('暂停').disabled).toBe(false);
+    push({ jobs: [{ ...job, cancelRequested: true }], removed: [] });
+    expect(get('.metric-phase').textContent).toBe('正在取消');
+    expect(button('正在取消…').disabled).toBe(true);
+    expect(document.querySelector('[data-control=pause]')).toBeNull();
+    push({ jobs: [], removed: [jobId] });
+    expect(document.querySelector('article')).toBeNull();
+  });
+
+  it('prefers the queue restore error returned by the polling fallback', async () => {
+    await mount(() => ({ ok: false, error: '读取失败', restoreError: '任务队列恢复失败。', retryable: true }));
+    await vi.waitFor(() => expect(get('.banner').textContent).toBe('任务队列恢复失败。'));
   });
 
   it('keeps the popup side panel button disabled until its window is resolved', async () => {

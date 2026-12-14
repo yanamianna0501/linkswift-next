@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { projectPage } from '../../src/bridge/project';
 import { observeRoutes } from '../../src/content/lifecycle';
-import { watchOnce, watchPersistent } from '../../src/content/observer';
+import { watchOnce } from '../../src/content/observer';
 import { domSelection, mountToolbar } from '../../src/content/toolbar';
 import type { PageMessage, ReplyData } from '../../src/shared/messages';
 import { detectRoute, safeUrl } from '../../src/shared/routes';
@@ -35,7 +35,11 @@ function mountTestToolbar(send: (message: PageMessage) => Promise<ReplyData>, pa
   const shadow = readShadow();
   const dialog = shadow.querySelector('dialog')!;
   dialog.showModal = () => { dialog.open = true; };
-  dialog.close = () => { dialog.open = false; dialog.dispatchEvent(new Event('close')); };
+  dialog.close = () => {
+    if (!dialog.open) return;
+    dialog.open = false;
+    setTimeout(() => dialog.dispatchEvent(new Event('close')), 0);
+  };
   return {
     mount, unmount, dialog, shadow,
     status: () => shadow.querySelector('.status')?.textContent,
@@ -72,8 +76,7 @@ describe('drive route and scoped observers', () => {
     const callback = vi.fn().mockReturnValueOnce(wait).mockResolvedValueOnce(true);
     const stop = watchOnce(parent, 'span', callback);
     parent.append(document.createElement('span'));
-    await flush();
-    expect(callback).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(callback).toHaveBeenCalledTimes(1));
     parent.append(document.createElement('span'));
     await flush();
     expect(callback).toHaveBeenCalledTimes(1);
@@ -86,23 +89,62 @@ describe('drive route and scoped observers', () => {
     stop();
   });
 
-  it('deduplicates persistent elements, respects scope and aborts on disposal', async () => {
-    const area = document.createElement('main');
-    const first = area.appendChild(document.createElement('button'));
-    document.body.append(area, document.createElement('button'));
-    const visit = vi.fn();
-    const stop = watchPersistent(area, 'button', visit, { attributes: true });
-    await flush();
-    first.setAttribute('aria-pressed', 'true');
-    area.append(document.createElement('button'));
-    await flush();
-    expect(visit).toHaveBeenCalledTimes(2);
-    const signal: AbortSignal = visit.mock.calls[0][1];
-    stop();
-    expect(signal.aborted).toBe(true);
-    area.append(document.createElement('button'));
-    await flush();
-    expect(visit).toHaveBeenCalledTimes(2);
+  it('coalesces pre-mount changes and finds a :has() ancestor without rescanning the document', async () => {
+    const route = detectRoute('https://pan.baidu.com/disk/home', 'live')!;
+    document.body.innerHTML = '<div class="frame-main"><div><div><div><div id="anchor"><i></i></div></div></div></div></div>';
+    const anchor = document.getElementById('anchor')!;
+    const child = anchor.firstElementChild!;
+    const scan = vi.spyOn(document, 'querySelector');
+    const scanAll = vi.spyOn(document, 'querySelectorAll');
+    const matches = vi.spyOn(child, 'matches');
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => frames.push(cb));
+    const mount = vi.fn(() => true);
+    const stop = watchOnce(document, route.mount, mount, { attributeFilter: ['class'] });
+    try {
+      for (let i = 0; i < 100; i++) {
+        child.setAttribute('aria-label', String(i));
+        await Promise.resolve();
+      }
+      expect(frames).toHaveLength(0);
+      for (let i = 0; i < 100; i++) {
+        child.className = 'unrelated-' + i;
+        await Promise.resolve();
+      }
+      expect(frames).toHaveLength(1);
+      frames.shift()!(0);
+      expect(matches).toHaveBeenCalledOnce();
+      expect(mount).not.toHaveBeenCalled();
+      child.className = 'g-dropdown-button g-new-create';
+      await Promise.resolve();
+      frames.shift()!(16);
+      await flush();
+      expect(mount).toHaveBeenCalledWith(anchor, expect.any(AbortSignal));
+      expect(scan).toHaveBeenCalledOnce();
+      expect(scanAll).not.toHaveBeenCalled();
+    } finally { stop(); }
+  });
+
+  it('observes only classroom mount attributes and finds a late mount marker', async () => {
+    fixture('/ui/mockdrive/home');
+    const anchor = document.body.appendChild(document.createElement('div'));
+    const mount = vi.fn(() => vi.fn());
+    const scans = vi.spyOn(document, 'querySelector');
+    const matches = vi.spyOn(anchor, 'matches');
+    const stop = observeRoutes(window, mount);
+    try {
+      for (let i = 0; i < 120; i++) {
+        anchor.className = 'progress-' + i;
+        anchor.id = String(i);
+        anchor.dataset.status = String(i);
+        await Promise.resolve();
+      }
+      await new Promise(requestAnimationFrame);
+      expect(matches).not.toHaveBeenCalled();
+      anchor.dataset.linkswiftMount = '';
+      await vi.waitFor(() => expect(mount).toHaveBeenCalledOnce());
+      expect(scans).toHaveBeenCalledOnce();
+    } finally { stop(); }
   });
 
   it('mounts after a delay, disposes on SPA navigation, and remounts on replacement', async () => {
@@ -115,8 +157,7 @@ describe('drive route and scoped observers', () => {
       const anchor = document.createElement('div');
       anchor.dataset.linkswiftMount = '';
       document.body.append(anchor);
-      await flush();
-      expect(mount).toHaveBeenCalledWith(anchor, expect.objectContaining({ mode: 'home' }));
+      await vi.waitFor(() => expect(mount).toHaveBeenCalledWith(anchor, expect.objectContaining({ mode: 'home' })));
       fixture('/ui/mockdrive/share');
       window.dispatchEvent(new PopStateEvent('popstate'));
       const next = anchor.cloneNode() as HTMLElement;
@@ -205,6 +246,7 @@ describe('read-only projection and Shadow DOM safety', () => {
     const params = { href: location.href, provider: 'uc', classroom: false, selection: true } as const;
     const projection = projectPage(params);
     expect(projection).toEqual({
+      selectionCount: 1, selectionErrors: [],
       files: [{ id: 'file', name: malicious, size: undefined, folder: false, meta: { stoken: 'shareToken', share_fid_token: 'ticket' } }],
       storage: {},
       share: { stoken: 'shareToken', pwd_id: 'projected' },
@@ -297,7 +339,7 @@ describe('read-only projection and Shadow DOM safety', () => {
     expect(view.dialog.querySelectorAll('li')).toHaveLength(1);
     view.click('[data-action=download-all]');
     await flush();
-    expect(send).toHaveBeenCalledWith({ type: 'download', rowIds: ['a'] });
+    expect(send).toHaveBeenCalledWith({ type: 'download', selectionId: expect.any(String), rowIds: ['a'] });
     view.unmount();
   });
 
@@ -391,7 +433,7 @@ describe('read-only projection and Shadow DOM safety', () => {
     expect(send).toHaveBeenCalledExactlyOnceWith({ type: 'resolve', files: [] });
     resolution.resolve({ ok: true, rows: [{ id: 'one', name: 'one.txt' }] });
     await flush();
-    expect(send).toHaveBeenLastCalledWith({ type: 'download', rowIds: ['one'] });
+    expect(send).toHaveBeenLastCalledWith({ type: 'download', selectionId: expect.any(String), rowIds: ['one'] });
     expect(view.status()).toBe('已加入下载队列：one.txt');
     expect(view.dialog.open).toBe(false);
     view.unmount();
@@ -512,7 +554,7 @@ describe('read-only projection and Shadow DOM safety', () => {
     expect(view.button('打开设置', '.feedback')).toBeTruthy();
     view.button('仍尝试浏览器下载').click();
     await flush();
-    expect(send).toHaveBeenLastCalledWith({ type: 'download', rowIds: ['one'], forceBrowserDownload: true });
+    expect(send).toHaveBeenLastCalledWith({ type: 'download', selectionId: expect.any(String), rowIds: ['one'], forceBrowserDownload: true });
     expect(view.status()).toBe('已交给浏览器下载：one.txt');
     view.unmount();
   });
@@ -539,7 +581,7 @@ describe('read-only projection and Shadow DOM safety', () => {
     view.click('.batch-bar input');
     const primary = view.click('[data-action=download-all]');
     expect(primary.disabled).toBe(true);
-    expect(send).toHaveBeenLastCalledWith({ type: 'download', rowIds: ['one', 'two'] });
+    expect(send).toHaveBeenLastCalledWith({ type: 'download', selectionId: expect.any(String), rowIds: ['one', 'two'] });
     pending.resolve({ ok: true, download: {
       plan, failed: [{ id: 'two', error: '引擎暂不可用。' }], links: { copy: 'https://example.test/two', requiresHeaders: false },
     } });
@@ -552,7 +594,7 @@ describe('read-only projection and Shadow DOM safety', () => {
     primary.click();
     await flush();
     expect(send).toHaveBeenCalledTimes(3);
-    expect(send).toHaveBeenLastCalledWith({ type: 'download', rowIds: ['two'] });
+    expect(send).toHaveBeenLastCalledWith({ type: 'download', selectionId: expect.any(String), rowIds: ['two'] });
     expect(primary.disabled).toBe(true);
     view.unmount();
   });
@@ -579,7 +621,7 @@ describe('read-only projection and Shadow DOM safety', () => {
     view.click('[data-row=two] input');
     view.button('批量复制直链').click();
     await flush();
-    expect(send).toHaveBeenLastCalledWith({ type: 'download', rowIds: ['one', 'three'] });
+    expect(send).toHaveBeenLastCalledWith({ type: 'download', selectionId: expect.any(String), rowIds: ['one', 'three'] });
     expect(writeText).toHaveBeenCalledExactlyOnceWith(links.copy);
     expect(document.execCommand).toHaveBeenCalledTimes(method === 'execCommand' ? 1 : 0);
     expect(view.dialog.querySelector('textarea[style]')).toBeNull();
@@ -621,7 +663,7 @@ describe('read-only projection and Shadow DOM safety', () => {
       expect(view.button('清理全部临时转存')).toBeTruthy();
       expect(send).toHaveBeenCalledTimes(2);
     } else {
-      expect(send).toHaveBeenLastCalledWith({ type: 'download', rowIds: ['row'] });
+      expect(send).toHaveBeenLastCalledWith({ type: 'download', selectionId: expect.any(String), rowIds: ['row'] });
       view.button('清理临时转存').click();
       await flush();
       expect(send).toHaveBeenLastCalledWith({ type: 'cleanup_temp_save', rowId: 'row' });
@@ -651,5 +693,272 @@ describe('OAuth callback feedback', () => {
     const notice = document.querySelector('[role=alert]')?.textContent;
     expect(notice).toContain(rejected ? '无法联系扩展' : '授权校验失败');
     expect(notice).not.toContain('private');
+  });
+});
+
+describe('toolbar submission and recovery', () => {
+  const engine = { mode: 'engine', target: 'engine' } as const;
+  const rows = (length: number) => Array.from({ length }, (_, i) => ({ id: 'row' + i, name: i + '.txt' }));
+
+  it('keeps the new loading status when Chromium delivers the old authorization dialog close', async () => {
+    const pending = Promise.withResolvers<ReplyData>();
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: [...rows(1), { id: 'locked', name: 'locked', error: 'AUTH_REQUIRED' }] })
+      .mockResolvedValueOnce({ ok: true })
+      .mockReturnValueOnce(pending.promise);
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    view.button('前往授权').click();
+    await flush();
+    const closed = vi.fn();
+    view.dialog.addEventListener('close', closed);
+    view.button('重新解析').click();
+    expect(view.dialog.open).toBe(false);
+    expect(closed).not.toHaveBeenCalled();
+    await flush();
+    expect(closed).toHaveBeenCalledOnce();
+    expect(view.shadow.querySelector('.feedback:not([hidden]) [role=status][data-loading]')?.textContent)
+      .toBe('正在解析选中文件…');
+    pending.resolve({ ok: true, rows: rows(2) });
+    await flush();
+    expect(view.dialog.open).toBe(true);
+    expect(view.dialog.querySelectorAll('li')).toHaveLength(2);
+    view.unmount();
+  });
+
+  it('reports invalid selections without starting the surviving file automatically', async () => {
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>().mockResolvedValue({
+      ok: true, rows: rows(1), selectionCount: 2, selectionErrors: [{ index: 1, field: 'name' }],
+    });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    expect(send).toHaveBeenCalledOnce();
+    expect(view.status()).toContain('所选 2 项中，1 项解析失败。第 2 项文件名无效');
+    expect(view.dialog.querySelector('.batch-count')?.textContent).toBe('已选 1 / 1');
+    view.unmount();
+  });
+
+  it('preserves row controls and focus through select-all, failures and retries', async () => {
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: rows(125), downloadPlan: engine })
+      .mockResolvedValueOnce({ ok: true, download: { plan: engine, failed: [{ id: 'row3', error: '暂不可用' }] } })
+      .mockResolvedValueOnce({ ok: true, download: { plan: engine, failed: [] } });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    const buttons = () => [...view.dialog.querySelectorAll<HTMLButtonElement>('[data-action=copy-cli]')];
+    const original = buttons();
+    expect(original).toHaveLength(125);
+    original[3].focus();
+    view.click('.batch-bar input');
+    expect(view.shadow.activeElement).toBe(original[3]);
+    expect(view.dialog.querySelectorAll('li input:checked')).toHaveLength(0);
+    view.click('.batch-bar input');
+    expect(buttons().every((btn, i) => btn === original[i])).toBe(true);
+    view.click('[data-action=download-all]');
+    await flush();
+    expect(buttons().every((btn, i) => btn === original[i])).toBe(true);
+    expect(view.dialog.querySelectorAll('[data-row=row3] button')).toHaveLength(2);
+    view.click('[data-action=download-all]');
+    await flush();
+    expect(view.dialog.querySelectorAll('[data-row=row3] button')).toHaveLength(1);
+    expect(buttons().every((btn, i) => btn === original[i])).toBe(true);
+    expect(original[3].disabled).toBe(false);
+    view.unmount();
+  });
+
+  it('continues after row errors across 1,000-row groups and confirms only structured duplicates', async () => {
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: rows(1002), downloadPlan: engine })
+      .mockResolvedValueOnce({ ok: true, download: { plan: engine, duplicateRowIds: ['row4'],
+        failed: [{ id: 'row4', error: 'duplicate' }, { id: 'row5', error: 'offline' }] } })
+      .mockResolvedValueOnce({ ok: true, download: { plan: engine, duplicateRowIds: ['row1001'],
+        failed: [{ id: 'row1001', error: 'duplicate' }] } })
+      .mockResolvedValueOnce({ ok: true, download: { plan: engine, failed: [] } });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    view.click('[data-action=download-all]');
+    await flush();
+    const first = send.mock.calls[1][0];
+    if (first.type !== 'download') throw new Error('Expected first download group');
+    expect(first.rowIds).toHaveLength(1000);
+    expect(first.selectionId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(send).toHaveBeenLastCalledWith({
+      type: 'download', rowIds: ['row1000', 'row1001'], selectionId: first.selectionId,
+    });
+    expect(view.status()).toContain('999 个文件');
+    expect(view.status()).toContain('2 个重复任务');
+    expect(view.status()).toContain('1 个失败。 offline');
+    expect(view.dialog.querySelector('[data-row=row4] .row-result')?.textContent).toContain('重复');
+    view.button('确认重复下载').click();
+    await flush();
+    expect(send).toHaveBeenLastCalledWith({
+      type: 'download', rowIds: ['row4', 'row1001'], selectionId: first.selectionId, allowDuplicate: true,
+    });
+    expect(view.dialog.querySelector('.batch-count')?.textContent).toBe('已选 1 / 1');
+    expect(view.dialog.querySelector('[data-row=row5] .row-result')?.textContent).toBe('offline');
+    view.unmount();
+  });
+
+  it('stops at a global error without losing earlier results or confirming new rows', async () => {
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: rows(2001), downloadPlan: engine })
+      .mockResolvedValueOnce({ ok: true, download: { plan: engine, duplicateRowIds: ['row0'],
+        failed: [{ id: 'row0', error: 'duplicate' }] } })
+      .mockResolvedValueOnce({ ok: false, error: '全局错误' })
+      .mockResolvedValueOnce({ ok: true, download: { plan: engine, failed: [] } });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    view.click('[data-action=download-all]');
+    await flush();
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(view.status()).toContain('999 个文件');
+    expect(view.status()).toContain('全局错误');
+    expect(view.dialog.querySelector('.batch-count')?.textContent).toBe('已选 1002 / 1002');
+    view.button('确认重复下载').click();
+    await flush();
+    expect(send.mock.lastCall![0]).toMatchObject({ type: 'download', rowIds: ['row0'], allowDuplicate: true });
+    view.unmount();
+  });
+
+  it.each(['copy', 'confirm'])('counts only available browser links after partial failure (%s)', async (choice) => {
+    const plan = { mode: 'browser', target: 'browser' } as const;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: rows(2), downloadPlan: plan })
+      .mockResolvedValueOnce({
+        ok: false, needsConfirmation: true, error: '需要请求头。', failed: [{ id: 'row0', error: '链接已失效' }],
+        linkRowIds: ['row1'], links: { sensitive: true, requiresHeaders: true },
+      })
+      .mockResolvedValueOnce(choice === 'copy' ? { ok: true, links: { copy: 'https://example.test/1', requiresHeaders: true } }
+        : { ok: true, download: { plan, failed: [] } });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    view.click('[data-action=download-all]');
+    await flush();
+    expect(view.status()).toContain('可复制 1 个文件，1 个失败');
+    expect(view.dialog.querySelector('[data-row=row0][data-failed=true] .row-result')?.textContent).toBe('链接已失效');
+    if (choice === 'copy') {
+      view.button('复制所选直链').click();
+      await flush();
+      view.button('确认复制直链').click();
+      await flush();
+      expect(send).toHaveBeenLastCalledWith({ type: 'copy_direct', rowIds: ['row1'], confirmed: true });
+      expect(writeText).toHaveBeenCalledExactlyOnceWith('https://example.test/1');
+      expect(view.status()).toContain('已复制下载链接：1 个文件');
+    } else {
+      view.button('仍尝试浏览器下载').click();
+      await flush();
+      expect(send.mock.lastCall![0]).toMatchObject({ type: 'download', rowIds: ['row1'], forceBrowserDownload: true });
+      expect(view.status()).toContain('已交给浏览器下载：1 个文件');
+    }
+    expect(view.status()).toContain('1 个失败。 链接已失效');
+    view.unmount();
+  });
+
+  it('keeps a retryable continuation cursor until the same offset succeeds', async () => {
+    const progress = { id: 'retry', offset: 1, total: 2, delay: 0 };
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: rows(1), progress })
+      .mockResolvedValueOnce({ ok: false, error: '暂时失败。', retryable: true })
+      .mockResolvedValueOnce({ ok: true, rows: rows(2).slice(1) })
+      .mockResolvedValue({ ok: true });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await vi.waitFor(() => expect(view.status()).toContain('暂时失败'));
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(view.dialog.querySelector('.resolution [role=status]')?.textContent).toBe('已暂停 1 / 2');
+    view.button('继续解析').click();
+    await vi.waitFor(() => expect(view.dialog.querySelectorAll('li')).toHaveLength(2));
+    expect(view.shadow.querySelector<HTMLElement>('.feedback')?.hidden).toBe(true);
+    expect(send.mock.calls.slice(1)).toEqual([
+      [{ type: 'resolve.next', id: 'retry', offset: 1 }],
+      [{ type: 'resolve.next', id: 'retry', offset: 1 }],
+      [{ type: 'resolve.stop', id: 'retry' }],
+    ]);
+    view.unmount();
+  });
+});
+
+describe('mounted DOM budgets', () => {
+  it('suspends selector discovery across 100 unrelated attribute changes, then remounts', async () => {
+    fixture('/ui/mockdrive/home');
+    const anchor = document.body.appendChild(document.createElement('div'));
+    anchor.dataset.linkswiftMount = '';
+    const unrelated = document.body.appendChild(document.createElement('span'));
+    const scans = vi.spyOn(document, 'querySelectorAll');
+    const mount = vi.fn((node: Element) => {
+      const host = node.appendChild(document.createElement('linkswift-toolbar'));
+      return () => host.remove();
+    });
+    const stop = observeRoutes(window, mount);
+    try {
+      await flush();
+      expect(mount).toHaveBeenCalledOnce();
+      scans.mockClear();
+      for (let i = 0; i < 100; i++) {
+        unrelated.dataset.status = String(i);
+        await Promise.resolve();
+      }
+      expect(scans).not.toHaveBeenCalled();
+      anchor.firstElementChild!.remove();
+      await flush();
+      expect(mount).toHaveBeenCalledTimes(2);
+    } finally { stop(); }
+  });
+
+  it('appends 1000 rows in 50-row pages without scanning previous controls and frees the dialog on close', async () => {
+    const send = vi.fn(async (message: PageMessage): Promise<ReplyData> => {
+      if (message.type === 'resolve.stop') return { ok: true };
+      const start = message.type === 'resolve.next' ? message.offset : 0;
+      const rows = Array.from({ length: 50 }, (_, i) => ({ id: String(start + i), name: String(start + i) }));
+      const offset = start + rows.length;
+      return { ok: true, rows, progress: offset < 1000 ? { offset, total: 1000, delay: 0, id: 'test' } : undefined };
+    });
+    const view = mountTestToolbar(send);
+    const list = view.dialog.querySelector('ul')!;
+    const scan = vi.spyOn(list, 'querySelectorAll');
+    const visits = () => scan.mock.results.reduce((sum, call) => sum + (call.value as NodeList).length, 0);
+    const trigger = view.click('button.primary');
+    await vi.waitFor(() => expect(list.childElementCount).toBe(1000), { timeout: 4000 });
+    expect(visits()).toBe(0);
+    expect(view.dialog.querySelector('.batch-count')?.textContent).toBe('已选 1000 / 1000');
+    scan.mockClear();
+    const check = list.firstElementChild!.querySelector('input')!;
+    check.focus();
+    check.click();
+    expect(view.shadow.activeElement).toBe(check);
+    expect(view.dialog.querySelector('.batch-count')?.textContent).toBe('已选 999 / 1000');
+    expect(visits()).toBe(0);
+    view.dialog.close();
+    await flush();
+    expect(list.childElementCount).toBe(0);
+    expect(view.shadow.activeElement).toBe(trigger);
+    view.unmount();
+  });
+
+  it('retries the same offset after response loss and applies Select All to incoming pages', async () => {
+    const progress = { offset: 1, total: 2, delay: 0, id: 'batch' };
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: [{ id: 'one', name: 'one' }], progress })
+      .mockRejectedValueOnce(new Error('lost reply'))
+      .mockResolvedValueOnce({ ok: true, rows: [{ id: 'two', name: 'two' }] })
+      .mockResolvedValue({ ok: true });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await vi.waitFor(() => expect(view.button('继续解析')).toBeTruthy());
+    view.click('.batch-bar input');
+    view.button('继续解析').click();
+    await vi.waitFor(() => expect(view.dialog.querySelectorAll('li')).toHaveLength(2));
+    expect(send.mock.calls[1]).toEqual(send.mock.calls[2]);
+    expect(view.dialog.querySelector('.batch-count')?.textContent).toBe('已选 0 / 2');
+    expect(send).toHaveBeenLastCalledWith({ type: 'resolve.stop', id: 'batch' });
+    view.unmount();
   });
 });

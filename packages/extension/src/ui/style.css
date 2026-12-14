@@ -309,6 +309,7 @@ article {
   padding: 12px 13px;
   transition: border-color 140ms ease, opacity 140ms ease;
 }
+article[data-phase="missing"],
 article[data-phase="failed"] { border-color: var(--danger-border); }
 article[data-phase="completed"],
 article[data-phase="canceled"] {
@@ -335,12 +336,14 @@ article[data-phase="canceled"] {
   color: var(--success);
   border-color: var(--success-border);
 }
+.pill[data-phase="canceling"],
 .pill[data-phase="paused"],
 .pill[data-phase="needs_source"] {
   background: var(--warning-bg);
   color: var(--warning);
   border-color: var(--warning-border);
 }
+.pill[data-phase="missing"],
 .pill[data-phase="failed"] {
   background: var(--danger-bg);
   color: var(--danger);
@@ -359,6 +362,7 @@ article[data-phase="canceled"] {
   line-height: 1.5;
 }
 .metrics span { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
+.metrics span:empty { display: none; }
 .metrics .metric-phase { color: var(--text); font-weight: 600; }
 .metrics .metric-error { color: var(--danger); font-weight: 550; }
 .metrics .metric-percent { color: var(--text); font-weight: 600; }

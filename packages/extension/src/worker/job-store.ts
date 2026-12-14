@@ -3,7 +3,10 @@ import type { Snapshot, Spec } from '@linkswift/protocol';
 import type { Selection, TempSaved } from '../adapters';
 import { detectRoute } from '../shared/routes';
 import type { Route } from '../shared/routes';
+import { pageDigest } from '../shared/identity';
+import { writeSession, removeSession } from './session';
 import { object } from './settings';
+import { verifySourceTab } from './refresh';
 
 const legacyKey = 'linkswift.jobs';
 const sessionPrefix = 'linkswift.job.';
@@ -20,12 +23,17 @@ export type StoredJob = {
   fileMeta: Record<string, unknown>;
   tempSaved?: TempSaved;
   created: number;
+  revision?: number;
+  missing?: boolean;
+  requestedPath?: string;
   incognito?: boolean;
   renewed?: boolean;
+  displayName?: string;
+  cancelRequested?: boolean;
 };
 
 export function refreshMetadata(file: Pick<Selection, 'meta'>, durable = false) {
-  const fields = ['driveId', 'drive_id', 'contentID', 'contentSuffix', 'FileId',
+  const fields = ['shareDigest', 'perFileShare', 'accountId', 'userId', 'driveId', 'drive_id', 'contentID', 'contentSuffix', 'FileId',
     'S3KeyFlag', 's3keyFlag', 'Etag', 'etag', 'Type', 'resType', 'kind'];
   if (!durable) fields.push('shareId', 'ShareKey', 'share_fid_token', 'shareFidToken', 'stoken', 'pwd_id');
   return Object.fromEntries(fields.flatMap((key) => {
@@ -37,8 +45,7 @@ export function refreshMetadata(file: Pick<Selection, 'meta'>, durable = false) 
 // A share ID can be in the path, query or fragment. Never store its URL on disk.
 export async function shareScope(route: Route) {
   if (route.mode !== 'share') return;
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(route.page.href));
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return pageDigest(route.page.href);
 }
 
 export async function findSourceTab(job: StoredJob, rebind = true) {
@@ -48,6 +55,7 @@ export async function findSourceTab(job: StoredJob, rebind = true) {
     if (!route || route.provider !== job.spec.provider || route.page.origin !== job.origin || route.mode !== job.mode) return;
     if (route.mode === 'share' && (job.shareScope ? await shareScope(route) !== job.shareScope :
       route.page.pathname !== job.path || id !== job.providerTab)) return;
+    if (!await verifySourceTab(route, id, job).catch(() => false)) return;
     return { route, id };
   }
   if (job.providerTab >= 0) {
@@ -81,37 +89,49 @@ function decode(value: unknown, durable: boolean): StoredJob | undefined {
   const shareScope = typeof row.shareScope === 'string' ? row.shareScope : undefined;
   if (durable && row.mode === 'share' && !shareScope) return;
   return {
+    revision: Number.isSafeInteger(row.revision) ? Number(row.revision) : 0,
+    missing: row.missing === true,
+    requestedPath: typeof row.requestedPath === 'string' ? row.requestedPath : undefined,
     spec, origin: row.origin, mode: row.mode, shareScope,
     path: typeof row.path === 'string' ? row.path : '',
     created: typeof row.created === 'number' ? row.created : 0,
     incognito: !durable && row.incognito === true,
+    displayName: typeof row.displayName === 'string' ? row.displayName : undefined,
     renewed: row.renewed === true,
+    cancelRequested: row.cancelRequested === true,
     tempSaved: row.tempSaved as TempSaved | undefined,
     fileMeta: refreshMetadata({ meta: object(row.fileMeta) }, durable),
     providerTab: !durable && Number.isSafeInteger(row.providerTab) ? Number(row.providerTab) : -1,
-    snapshot: !durable && isSnapshot(row.snapshot) && row.snapshot.jobId === spec.jobId ? row.snapshot : null,
+    snapshot: isSnapshot(row.snapshot) && row.snapshot.jobId === spec.jobId ? row.snapshot : null,
   };
 }
 
+// Progress is session-only. Persist phase changes that affect recovery or deduplication.
+function indexState(job: StoredJob) {
+  return JSON.stringify([!!job.renewed, !!job.cancelRequested, !!job.missing,
+    job.snapshot?.phase === 'failed' ? job.snapshot.seq : null]);
+}
+
+type Mutation = { revision: number; job: StoredJob | null; attempts: number };
+type Group = Map<string, Mutation>;
+const urgent = ({ job }: Mutation) =>
+  !job || !!job.cancelRequested || finished(job) || job.snapshot?.phase === 'failed';
+
 export class JobStore {
-  private dirty = new Map<string, StoredJob | null>();
-  private indexed = new Map<string, boolean>();
+  private dirty: Group = new Map();
+  private indexed = new Map<string, string>();
+  private revision = 0;
+  private queued?: Promise<Set<string>>;
   private timer?: ReturnType<typeof setTimeout>;
-  private tail: Promise<void> = Promise.resolve();
+  private retries = new Map<boolean, ReturnType<typeof setTimeout>>();
+  private tail: Promise<unknown> = Promise.resolve();
 
   async load() {
     const { session, local } = chrome.storage;
     const [live, disk] = await Promise.all([
-      readArea(session, sessionPrefix), local ? readArea(local, resumePrefix) : {},
+      readArea(session, sessionPrefix), local ? readArea(local, resumePrefix) : {} as Record<string, unknown>,
     ]);
     const jobs = new Map<string, StoredJob>();
-    for (const [key, value] of Object.entries(disk)) {
-      if (!key.startsWith(resumePrefix)) continue;
-      const job = decode(value, true);
-      if (!job || key !== resumePrefix + job.spec.jobId) continue;
-      this.indexed.set(job.spec.jobId, !!job.renewed);
-      jobs.set(job.spec.jobId, job);
-    }
     const legacy = live[legacyKey];
     if (Array.isArray(legacy)) {
       for (const value of legacy) {
@@ -119,75 +139,178 @@ export class JobStore {
         if (job) jobs.set(job.spec.jobId, job);
       }
     }
-    for (const [key, value] of Object.entries(live)) {
-      if (!key.startsWith(sessionPrefix)) continue;
-      const job = decode(value, false);
-      if (job && key === sessionPrefix + job.spec.jobId) jobs.set(job.spec.jobId, job);
+    const ids = new Set([
+      ...Object.keys(disk).filter(key => key.startsWith(resumePrefix)).map(key => key.slice(resumePrefix.length)),
+      ...Object.keys(live).filter(key => key.startsWith(sessionPrefix)).map(key => key.slice(sessionPrefix.length)),
+    ]);
+    for (const id of ids) {
+      const persisted = object(disk[resumePrefix + id]);
+      const cached = object(live[sessionPrefix + id]);
+      const diskRev = Number.isSafeInteger(persisted.revision) ? Number(persisted.revision) : 0;
+      const liveRev = Number.isSafeInteger(cached.revision) ? Number(cached.revision) : 0;
+      this.revision = Math.max(this.revision, diskRev, liveRev);
+      if ((diskRev >= liveRev ? persisted : cached).deleted === true) {
+        jobs.delete(id);
+        this.stage(id, null);
+        continue;
+      }
+      const fromDisk = decode(persisted, true);
+      const fromSession = decode(cached, false);
+      const durable = fromDisk?.spec.jobId === id ? fromDisk : undefined;
+      const current = fromSession?.spec.jobId === id ? fromSession : undefined;
+      if (durable && !finished(durable)) this.indexed.set(id, indexState(durable));
+      const newest = durable && (!current || diskRev > liveRev) ? durable : current;
+      if (!newest) continue;
+      const job = { ...newest, renewed: !!(durable?.renewed || current?.renewed) };
+      if (durable && current) {
+        // Keep session-only binding and progress if a newer intent has no snapshot.
+        job.providerTab = current.providerTab;
+        job.path = current.path;
+        if (!job.missing && current.snapshot?.phase !== 'failed') job.snapshot ??= current.snapshot;
+        if (diskRev === liveRev && durable.cancelRequested) job.cancelRequested = true;
+      }
+      if (finished(job)) job.cancelRequested = false;
+      jobs.set(id, job);
+      if ((durable && (finished(job) || indexState(durable) !== indexState(job))) ||
+          (current && (diskRev > liveRev || indexState(current) !== indexState(job))) ||
+          (!current && finished(job)) || (!durable && local && !finished(job) && !job.incognito)) {
+        this.stage(id, job);
+      }
     }
-    // Reconcile a crash between the final session write and removal of the durable index.
-    for (const [id, job] of jobs) {
-      if (finished(job) && this.indexed.has(id)) this.dirty.set(id, job);
+    if (Array.isArray(legacy)) for (const [id, job] of jobs) this.stage(id, job);
+    for (const [id, mutation] of this.dirty) {
+      if (mutation.job) jobs.set(id, mutation.job);
     }
-    if (Array.isArray(legacy)) {
-      this.dirty = new Map(jobs);
-      await this.flush();
-      await session.remove(legacyKey);
-    } else if (this.dirty.size) await this.flush();
+    if (this.dirty.size) await this.flush([...this.dirty.keys()]);
+    if (Array.isArray(legacy)) await removeSession(legacyKey);
     return [...jobs.values()].sort((a, b) => a.created - b.created);
   }
 
   save(job: StoredJob, defer = false) {
-    this.dirty.set(job.spec.jobId, job);
-    if (!defer) return this.flush();
-    this.timer ??= setTimeout(() => {
-      void this.flush().catch(() => console.warn('[LinkSwift] queue storage unavailable'));
-    }, 500);
+    const id = job.spec.jobId;
+    this.stage(id, job);
+    if (!defer) return this.flush([id]);
+    this.timer ??= setTimeout(() => void this.flush([]), 500);
   }
 
   remove(id: string) {
-    this.dirty.set(id, null);
-    return this.flush();
+    this.stage(id, null);
+    return this.flush([id]);
   }
 
-  private flush() {
-    clearTimeout(this.timer);
-    this.timer = undefined;
-    const pending = this.dirty;
-    this.dirty = new Map();
-    this.tail = this.tail.catch(() => undefined).then(async () => {
-      const session: Record<string, StoredJob> = {};
-      const index: Record<string, unknown> = {};
-      const forget: string[] = [];
-      const removed: string[] = [];
-      for (const [id, job] of pending) {
-        if (!job || finished(job)) {
-          if (this.indexed.has(id)) forget.push(id);
-        } else if (!job.incognito && this.indexed.get(id) !== !!job.renewed && (job.mode === 'home' || job.shareScope)) {
-          const { spec, mode, origin, shareScope, created, tempSaved } = job;
-          index[resumePrefix + id] = { spec, mode, origin, shareScope, created, tempSaved, renewed: !!job.renewed,
-            fileMeta: refreshMetadata({ meta: job.fileMeta }, true) };
+  private stage(id: string, job: StoredJob | null) {
+    const previous = this.dirty.get(id)?.job?.snapshot;
+    if (job && !job.missing && previous && (!job.snapshot || BigInt(previous.seq) > BigInt(job.snapshot.seq))) {
+      // Explicit saves can retry an exhausted write but cannot replace newer progress.
+      this.dirty.get(id)!.attempts = 0;
+      return;
+    }
+    const revision = ++this.revision;
+    this.dirty.set(id, { revision, job: job && { ...job, revision }, attempts: 0 });
+  }
+
+  saveMany(jobs: StoredJob[]) {
+    for (const job of jobs) this.stage(job.spec.jobId, job);
+    return this.flush(jobs.map(job => job.spec.jobId));
+  }
+
+  private async flush(ids: string[], retryGroup?: boolean) {
+    if (retryGroup === undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    // Coalesce synchronous callers, then acknowledge only their own group.
+    let pending = this.queued;
+    if (!pending || retryGroup !== undefined) {
+      pending = this.tail.then(() => {
+        if (this.queued === pending) this.queued = undefined;
+        return this.drain(retryGroup);
+      });
+      if (retryGroup === undefined) this.queued = pending;
+      this.tail = pending;
+    }
+    const failed = await pending;
+    if (ids.some(id => failed.has(id))) throw new Error('Queue storage unavailable');
+  }
+
+  private async drain(only?: boolean) {
+    const failed = new Set<string>();
+    const entries = [...this.dirty].filter(([, item]) => only === undefined ?
+      item.attempts === 0 : item.attempts > 0 && item.attempts <= 3);
+    for (const priority of only === undefined ? [true, false] : [only]) {
+      const group = new Map(entries.filter(([, item]) => urgent(item) === priority));
+      if (!group.size) continue;
+      try {
+        await this.write(group);
+        for (const [id, item] of group) if (this.dirty.get(id) === item) this.dirty.delete(id);
+      } catch {
+        let delay = Infinity;
+        for (const [id, item] of group) {
+          failed.add(id);
+          if (this.dirty.get(id) === item && ++item.attempts <= 3) {
+            delay = Math.min(delay, 100 * 2 ** (item.attempts - 1));
+          }
         }
-        if (!job) removed.push(sessionPrefix + id);
-        else {
-          const { spec, snapshot, mode, origin, path, shareScope, providerTab, fileMeta, tempSaved, created, incognito, renewed } = job;
-          session[sessionPrefix + id] = { spec, snapshot, mode, origin, path, shareScope, providerTab,
-            fileMeta: finished(job) ? {} : fileMeta, tempSaved, created, incognito, renewed };
+        if (Number.isFinite(delay) && !this.retries.has(priority)) {
+          this.retries.set(priority, setTimeout(() => {
+            this.retries.delete(priority);
+            void this.flush([], priority);
+          }, delay));
         }
       }
-      const { local, session: area } = chrome.storage;
-      if (local && Object.keys(index).length) {
+    }
+    return failed;
+  }
+
+  private async write(group: Group) {
+    const session: Record<string, unknown> = {};
+    const index: Record<string, unknown> = {};
+    const forget: string[] = [];
+    const removed: string[] = [];
+    const { local } = chrome.storage;
+    for (const [id, { job, revision }] of group) {
+      if (!job) {
+        index[resumePrefix + id] = { revision, deleted: true };
+        forget.push(id);
+        removed.push(sessionPrefix + id);
+        continue;
+      }
+      const { spec, snapshot, mode, origin, path, shareScope, providerTab, fileMeta, tempSaved, created,
+        incognito, renewed, cancelRequested, displayName, missing, requestedPath } = job;
+      const common = { revision, spec, mode, origin, shareScope, created, tempSaved, displayName, requestedPath,
+        renewed, cancelRequested, missing, fileMeta: finished(job) ? {} : refreshMetadata({ meta: fileMeta }, true) };
+      session[sessionPrefix + id] = { ...common, snapshot, path: mode === 'share' ? '' : path, providerTab, incognito };
+      if (incognito || (mode === 'share' && !shareScope)) continue;
+      if (finished(job)) {
+        index[resumePrefix + id] = { ...common, snapshot, terminal: true };
+        forget.push(id);
+      } else if (this.indexed.get(id) !== indexState(job)) {
+        index[resumePrefix + id] = { ...common, snapshot: snapshot?.phase === 'failed' ? snapshot : null };
+      }
+    }
+
+    // Publish a durable marker first. If that write fails, a newer session
+    // revision (including a deletion marker) can still repair the index on wake.
+    let diskFailed = false;
+    if (local && Object.keys(index).length) {
+      try {
         await local.set(index);
-        for (const [key, value] of Object.entries(index)) {
-          this.indexed.set(key.slice(resumePrefix.length), object(value).renewed === true);
+        for (const [id, { job }] of group) {
+          if (job && !finished(job) && resumePrefix + id in index) this.indexed.set(id, indexState(job));
+        }
+      } catch {
+        diskFailed = true;
+        for (const id of forget) {
+          if (!group.get(id)!.job) session[sessionPrefix + id] = index[resumePrefix + id];
         }
       }
-      if (Object.keys(session).length) await area.set(session);
-      if (removed.length) await area.remove(removed);
-      if (forget.length) {
-        await local.remove(forget.map((id) => resumePrefix + id));
-        for (const id of forget) this.indexed.delete(id);
-      }
-    });
-    return this.tail;
+    }
+    if (Object.keys(session).length) await writeSession(session);
+    if (diskFailed) throw new Error('Durable storage unavailable');
+    if (removed.length) await removeSession(removed);
+    if (local && forget.length) {
+      await local.remove(forget.map(id => resumePrefix + id));
+      for (const id of forget) this.indexed.delete(id);
+    }
   }
 }

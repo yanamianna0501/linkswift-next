@@ -1,9 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import root from '../../../../package.json';
+import extension from '../../package.json';
 import classroom from '../../manifest/classroom.json';
 import live from '../../manifest/live.json';
 import { liveApis, livePages } from '../../src/shared/routes';
 
 describe('MV3 permission profiles', () => {
+  it('keeps the extension and both manifests on the root release version', () => {
+    expect(root.version).toBeTruthy();
+    for (const profile of [extension, classroom, live]) expect(profile.version).toBe(root.version);
+  });
+
   it('requires only loopback origins for the classroom build', () => {
     expect(classroom.manifest_version).toBe(3);
     expect(classroom.host_permissions).toEqual(['http://127.0.0.1/*']);

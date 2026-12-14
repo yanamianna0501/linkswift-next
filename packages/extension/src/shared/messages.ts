@@ -2,6 +2,8 @@ import type { Provider, Snapshot, Chunk } from '@linkswift/protocol';
 import type { AdapterCode, RequiredHeader, Selection, TempSaved } from '../adapters';
 import type { DirectoryTarget, DownloadMode, RpcExporter, RpcProfile, SecretUpdate, Settings, SettingsPatch } from '../worker/settings';
 
+export type SelectionError = { index: number; field: 'id' | 'name' };
+
 export type PublicRow = {
   id: string;
   name: string;
@@ -15,13 +17,16 @@ export type PublicJob = {
   id: string;
   provider: Provider;
   name: string;
+  allocatedName?: string;
+  missing?: boolean;
+  cancelRequested?: boolean;
   snapshot: Snapshot | null;
   saveDir?: string;
   relativePath?: string;
   problem?: 'offline' | 'source' | 'engine' | 'storage';
 };
 
-export type QueueUpdate = { reset?: true; jobs: PublicJob[]; removed: string[] };
+export type QueueUpdate = { restoreError?: string; reset?: true; jobs: PublicJob[]; removed: string[] };
 
 type PickDirectory = { type: 'pick_directory'; initialDir?: string };
 export type DownloadPlan = {
@@ -31,6 +36,7 @@ export type DownloadPlan = {
 };
 export type DownloadOutcome = {
   plan: DownloadPlan;
+  duplicateRowIds?: string[];
   failed: { id: string; error: string }[];
   links?: DirectLinks;
 };
@@ -61,7 +67,7 @@ export type PageMessage =
   | { type: 'resolve'; files: Selection[] }
   | { type: 'resolve.next'; id: string; offset: number }
   | { type: 'resolve.stop'; id: string }
-  | { type: 'download'; rowIds: string[]; planVersion?: string; forceBrowserDownload?: boolean }
+  | { type: 'download'; rowIds: string[]; planVersion?: string; forceBrowserDownload?: boolean; allowDuplicate?: boolean; selectionId?: string }
   | { type: 'copy_direct'; rowIds: string[]; confirmed?: true }
   | { type: 'copy_cli'; rowId: string; confirmed?: true }
   | { type: 'saveShareToDrive' | 'cleanup_temp_save'; rowId: string }
@@ -70,7 +76,7 @@ export type PageMessage =
 export type UIMessage =
   | { type: 'queue' | 'settings' }
   | EngineProbe
-  | { type: 'control'; action: 'pause' | 'resume' | 'cancel'; jobId: string }
+  | { type: 'control'; action: 'pause' | 'resume' | 'cancel' | 'resubmit' | 'remove'; jobId: string }
   | { type: 'chunks'; jobId: string; from: number }
   | (PickDirectory & { persistTarget?: DirectoryTarget })
   | { type: 'rpc.test'; target: RpcExporter; draft?: Pick<RpcProfile, 'endpoint' | 'username'> & { secret?: string } }
@@ -80,12 +86,18 @@ export type ReplyData = ({
   ok: false;
   error: string;
   downloadPlan?: DownloadPlan;
+  restoreError?: string;
+  retryable?: boolean;
+  failed?: DownloadOutcome['failed'];
+  linkRowIds?: string[];
   needsConfirmation?: true;
   reason?: 'custom_credentials';
   affectedProviders?: readonly Provider[];
   links?: DirectLinks;
 }) | ({
   ok: true;
+  selectionCount?: number;
+  selectionErrors?: SelectionError[];
   rows?: PublicRow[];
   progress?: BatchProgress;
   jobs?: PublicJob[];

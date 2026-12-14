@@ -79,9 +79,10 @@ describe('Baidu', () => {
         '{"fs_id":11,"dlink":"https://d.pcs.baidu.com/eleven?x=1"},' +
         '{"fs_id":"22","dlink":"https://d.pcs.baidu.com/zero"}]}')
     })
-    const results = await adapters.baidu.resolve([file('11'), { ...file('dir', { path: '/a space' }), folder: true }], {
+    const results = await adapters.baidu.resolve([file('11'), { ...file('dir', { path: '/a space', userId: 42, drive_id: 'disk' }), folder: true }], {
       page: new URL('https://pan.baidu.com/disk/main'), request, storage: { baidu_access_token: 'test' },
     })
+    expect(results.slice(1).map(row => row.file.meta)).toEqual(Array(2).fill({ accountId: '42', driveId: 'disk' }))
     expect(results.map(path)).toEqual(['/eleven', '/zero', '/large'])
     expect(results.map(row => row.file.relativePath)).toEqual([undefined, file('dir').name, file('dir').name + '/sub'])
     expect(results[1]?.file).toMatchObject({ name: '零字节', size: '0' })
@@ -134,6 +135,18 @@ describe('Baidu', () => {
 })
 
 describe('Aliyun', () => {
+  it('pins a directly selected drive before staging and keeps it across navigation', async () => {
+    const adapter = createAliyunAdapter()
+    const request = network(async () => reply({ url: 'https://cdn.example/file' }))
+    const ctx = { page: new URL('https://alipan.com/drive'), request, storage: storageToken, share: { driveId: 'A' } }
+    const [staged] = await adapter.expand!([file('child')], ctx)
+    if ('source' in staged) throw new Error('expected a staged file')
+    expect(staged.meta?.driveId).toBe('A')
+    const [resolved] = await adapter.resolve([staged], { ...ctx, share: { driveId: 'B' }, refresh: true })
+    expect(body(request.mock.calls[0][1]).drive_id).toBe('A')
+    expect(resolved.file.meta?.driveId).toBe('A')
+  })
+
   it('isolates reordered batch successes, failures, drive IDs, and expiration', async () => {
     let now = clock
     const request = network(async (url, init) => {
@@ -240,11 +253,12 @@ describe('Aliyun', () => {
       return reply({ url: 'https://cdn.example/' + data.file_id })
     })
     const results = await createAliyunAdapter().resolve([
-      { id: 'root', name: 'Selected/../Folder?', size: null, folder: true, meta: { driveId: 'disk' } },
+      { id: 'root', name: 'Selected/../Folder?', size: null, folder: true, meta: { accountId: 'acct', driveId: 'disk' } },
     ], {
       page: new URL('https://alipan.com' + (mode === 'home' ? '/drive' : '/s/shared')), mode, request,
       storage: storageToken, share: { shareToken: 'ticket' },
     })
+    for (const row of results) expect(row.file.meta).toMatchObject({ accountId: 'acct', driveId: 'disk' })
     expect(results.map(path)).toEqual(['/outer', '/nested'])
     expect(results.map(({ file }) => file.relativePath)).toEqual(['Selected_.._Folder_', 'Selected_.._Folder_/_CON'])
     expect(request.mock.calls.filter(([url]) => url.pathname.includes('/list'))).toHaveLength(3)

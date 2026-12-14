@@ -2,14 +2,18 @@ import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Event as ProgressEvent, Reply, Request, Snapshot } from '@linkswift/protocol';
 import type { Resolution } from '../../src/adapters';
+import { projectPage } from '../../src/bridge/project';
 import { detectRoute } from '../../src/shared/routes';
-import { requestDestination, scopedCookies } from '../../src/worker/cookies';
+import { cookieDiscovery, requestDestination, scopedCookies } from '../../src/worker/cookies';
 import { browserFetch } from '../../src/worker/http';
 import { createLogger } from '../../src/worker/logger';
 import { contentSender, oauthSender, uiSender } from '../../src/worker/sender';
 import { exportHeaders } from '../../src/worker/export-headers';
 import { migrateSettings, probeProfile, SettingsStore } from '../../src/worker/settings';
-import { DebugTransport, NativeTransport, probeEngine } from '../../src/worker/transport';
+import { DebugTransport, NativeTransport, pickDirectory, probeEngine } from '../../src/worker/transport';
+import { JobStore } from '../../src/worker/job-store';
+import type { StoredJob } from '../../src/worker/job-store';
+import { resolveProvider, selections } from '../../src/worker/provider';
 import { JobQueue } from '../../src/worker/jobs';
 import { handleReplay } from '../../../../mock-drive/src/providers.mjs';
 import type { PageMessage, ReplyData, UIMessage } from '../../src/shared/messages';
@@ -475,7 +479,7 @@ describe('native IPC and the queue', () => {
     const submit = () => queue.submit(route, 1, jobId, { id: 'file', name: 'f', size: '1' },
       { url: route.page.href, headers: [], cookies: [] });
     expect(await submit()).toBe('submitted');
-    expect(await submit()).toBe('submitted');
+    expect(await submit()).toBe('duplicate');
     expect(send.mock.calls.map(([request]) => request.op)).toEqual(['submit', 'get', 'subscribe']);
     expect(send.mock.lastCall![0]).toMatchObject({ afterSeq: '7' });
   });
@@ -512,7 +516,9 @@ describe('native IPC and the queue', () => {
   ] as const)('resumes a failed %s job with its original metadata and subscribes again', async (provider, meta) => {
     const session = area();
     const route = detectRoute('http://127.0.0.1:1234/ui/' + provider + '/share')!;
-    vi.stubGlobal('chrome', { storage: { session }, tabs: { get: async () => ({ url: route.page.href }) } });
+    vi.stubGlobal('chrome', { storage: { session }, tabs: { get: async () => ({ url: route.page.href }) },
+      scripting: { executeScript: async () => [{ result: { files: [], storage: {}, share: { pwd_id: 'key' } } }] },
+    });
     const send = vi.fn(async (request: Request): Promise<Reply> => ({
       v: 1, id: request.id, ok: true, snapshot: request.op === 'submit' ? snapshot('1', 'failed') : snapshot('2'),
     }));
@@ -521,7 +527,8 @@ describe('native IPC and the queue', () => {
     const create = () => new JobQueue(async () => ({ send, close: vi.fn() }), refresh);
     await create().submit(route, 1, jobId, { id: 'file', name: 'f', size: '1', meta }, source);
     expect(await create().control(jobId, 'resume')).toBe(true);
-    expect(refresh).toHaveBeenCalledWith(expect.anything(), 1, expect.objectContaining({ meta }));
+    const safe = provider === '123pan' ? meta : { shareDigest: expect.stringMatching(/^[a-f0-9]{64}$/) };
+    expect(refresh).toHaveBeenCalledWith(expect.anything(), 1, expect.objectContaining({ meta: safe }));
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ op: 'subscribe', afterSeq: '2' }));
   });
 
@@ -531,7 +538,9 @@ describe('native IPC and the queue', () => {
     const source = { url: origin + '/file?ticket=private', headers: [], cookies: [] };
     const storage = { session: area(), local: area() };
     const query = vi.fn().mockResolvedValue([{ id: 17, url: origin + '/ui/quark/share?shareId=other' }]);
-    vi.stubGlobal('chrome', { storage, tabs: { query } });
+    vi.stubGlobal('chrome', { storage, tabs: { query },
+      scripting: { executeScript: async () => [{ result: { files: [], storage: {}, share: { pwd_id: 'private' } } }] },
+    });
     const send = vi.fn(async (request: Request): Promise<Reply> => ({
       v: 1, id: request.id, ok: true, snapshot: request.op === 'resume' ? snapshot('3') : snapshot('2', 'paused'),
     }));
@@ -549,7 +558,7 @@ describe('native IPC and the queue', () => {
     expect(refresh).not.toHaveBeenCalled();
     query.mockResolvedValue([{ id: 18, url: route.page.href }]);
     expect(await cold.control(jobId, 'resume')).toBe(true);
-    expect(refresh).toHaveBeenCalledWith(expect.anything(), 18, expect.objectContaining({ meta: {} }));
+    expect(refresh).toHaveBeenCalledWith(expect.anything(), 18, expect.objectContaining({ meta: { shareDigest: expect.any(String) } }));
     expect(send.mock.calls.filter(([request]) => request.op === 'submit')).toHaveLength(1);
     await cold.event({ v: 1, event: 'progress', snapshot: snapshot('4', 'completed') });
     expect(storage.local.state).toEqual({});
@@ -644,12 +653,12 @@ describe('native IPC and the queue', () => {
     }));
     const queue = new JobQueue(async () => ({ send, close: vi.fn() }), async () => null);
     const submit = () => queue.submit(route, 1, jobId, { id: 'file', name: 'sample', size: '1' }, source);
-    storage.session.set.mockRejectedValueOnce(new Error('quota'));
+    storage.session.set.mockRejectedValueOnce(new Error('quota')).mockRejectedValueOnce(new Error('quota'));
     expect(await submit()).toBe('storage');
     expect(send).not.toHaveBeenCalled();
     expect(storage.local.state).toEqual({});
     expect(await queue.list()).toEqual([]);
-    storage.session.set.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('quota'));
+    storage.session.set.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('quota')).mockRejectedValueOnce(new Error('quota'));
     expect(await submit()).toBe('submitted');
     expect(await queue.list()).toMatchObject([{ id: jobId, problem: 'storage' }]);
     expect(send).toHaveBeenCalledOnce();
@@ -852,6 +861,11 @@ describe('optional loopback debugger', () => {
     expect(next.sent).toEqual([{ type: 'auth', token }, { ...subscribe, afterSeq: '5' }]);
     next.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(incoming) }));
     await expect(retry).resolves.toEqual(incoming);
+    const mismatch = transport.send(subscribe);
+    next.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ ...incoming, snapshot: { ...snapshot('5'), jobId: id } }) }));
+    await expect(mismatch).rejects.toThrow();
+    fetcher.mockResolvedValueOnce(Response.json({ v: 1, id, ok: true, chunks: [], next: null }));
+    await expect(transport.send({ v: 1, id, op: 'get', jobId })).rejects.toThrow('Invalid debug reply');
     transport.close();
     expect(disconnected).toHaveBeenCalledTimes(2);
 
@@ -1106,5 +1120,688 @@ describe('directory settings, secret persistence, header policy and RPC push', (
     expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({
       op: 'submit', spec: expect.objectContaining({ saveDir: '/tmp/picked', relativePath: 'Course/Week1' }),
     }));
+  });
+});
+
+describe('concurrent recovery and native liveness', () => {
+  const route = detectRoute('http://127.0.0.1:1234/ui/mockdrive/home')!;
+  const source = { url: route.page.origin + '/file', headers: [], cookies: [] };
+  const spec = { jobId, provider: 'mockdrive', fileId: 'file', fileName: 'f', expectedBytes: '1', expectedSha256: null };
+  const missing = { v: 1, id, ok: false, error: 'NOT_FOUND' } as const;
+  const ack = (value: Snapshot): Reply => ({ v: 1, id, ok: true, snapshot: value });
+  function recover(send: (request: Request) => Promise<Reply>, refresh = async () => source, value: Snapshot | null = null) {
+    const session = area({ ['linkswift.job.' + jobId]: { spec, providerTab: 1, mode: 'home', snapshot: value,
+      origin: route.page.origin, path: route.page.pathname, fileMeta: {} } });
+    vi.stubGlobal('chrome', { storage: { session, local: area() }, tabs: { get: async () => ({ url: route.page.href }) } });
+    return new JobQueue(async () => ({ send, close: vi.fn() }), refresh);
+  }
+
+  it('retries failed initialization after backoff and reports recovery', async () => {
+    vi.useFakeTimers();
+    try {
+      const local = area();
+      local.get.mockRejectedValueOnce(new Error('unavailable'));
+      vi.stubGlobal('chrome', { storage: { local, session: area() } });
+      const queue = new JobQueue(async () => ({ send: vi.fn(), close: vi.fn() }), async () => null);
+      await expect(queue.list()).rejects.toThrow('unavailable');
+      expect(queue.restoreError).toBeTruthy();
+      const retry = queue.list();
+      expect(local.get).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await retry).toEqual([]);
+      expect(queue.restoreError).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('stops polling missing jobs and permits removal, same-row and newly resolved submissions', async () => {
+    vi.useFakeTimers();
+    try {
+      let submits = 0;
+      const send = vi.fn(async (request: Request) => {
+        if (request.op !== 'submit') return missing;
+        if (++submits === 1) throw new Error('lost');
+        return ack({ ...snapshot('2', 'completed'), jobId: request.spec.jobId });
+      });
+      vi.stubGlobal('chrome', { storage: { local: area(), session: area() } });
+      const queue = new JobQueue(async () => ({ send, close: vi.fn() }), async () => null);
+      const input = { id: 'file', name: 'f', size: '1' };
+      expect(await queue.submit(route, 1, jobId, input, source)).toBe('rejected');
+      expect(await queue.list()).toMatchObject([{ missing: true }]);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(await queue.submit(route, 1, jobId, input, source)).toBe('submitted');
+      expect(await queue.submit(route, 1, crypto.randomUUID(), input, source)).toBe('submitted');
+      expect(await queue.control(jobId, 'remove')).toBe(true);
+      expect(await queue.list()).toHaveLength(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('releases a missing subscription and supports explicit resubmit with immediate completion', async () => {
+    vi.useFakeTimers();
+    try {
+      const send = vi.fn(async (request: Request) => request.op === 'submit' ? ack(snapshot('3', 'completed')) : missing);
+      const queue = recover(send, undefined, snapshot('1'));
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(send).toHaveBeenCalledOnce();
+      expect(await queue.list()).toMatchObject([{ missing: true }]);
+      expect(await queue.control(jobId, 'resubmit')).toBe(true);
+      expect(await chrome.storage.local.get(null)).toEqual({});
+      expect(await new JobStore().load()).toMatchObject([{ snapshot: { phase: 'completed' } }]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('preserves cancellation when the submit ack arrives after the terminal cancel', async () => {
+    const entered = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<Reply>();
+    const send = vi.fn(async (request: Request) => {
+      if (request.op === 'submit') {
+        entered.resolve();
+        return response.promise;
+      }
+      return ack(snapshot('2', 'canceled'));
+    });
+    vi.stubGlobal('chrome', { storage: { local: area(), session: area() } });
+    const queue = new JobQueue(async () => ({ send, close: vi.fn() }), async () => null);
+    const submit = queue.submit(route, 1, jobId, { id: 'file', name: 'f', size: null }, source);
+    await entered.promise;
+    expect(await queue.control(jobId, 'cancel')).toBe(true);
+    response.resolve(ack(snapshot('1')));
+    expect(await submit).toBe('rejected');
+    expect(await queue.list()).toMatchObject([{ snapshot: { phase: 'canceled' } }]);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits for durable cancellation and surfaces a failed write before retry', async () => {
+    const send = vi.fn(async () => ack(snapshot('2', 'canceled')));
+    const queue = recover(send, undefined, snapshot('1'));
+    await queue.event({ v: 1, event: 'progress', snapshot: snapshot('1') });
+    const write = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    vi.mocked(chrome.storage.local.set).mockImplementationOnce(() => {
+      entered.resolve();
+      return write.promise;
+    });
+    const cancel = queue.control(jobId, 'cancel');
+    await entered.promise;
+    expect(send).not.toHaveBeenCalled();
+    write.reject(new Error('unavailable'));
+    expect(await cancel).toBe(false);
+    expect(await queue.list()).toMatchObject([{ problem: 'storage' }]);
+    expect(send).not.toHaveBeenCalled();
+    expect(await queue.control(jobId, 'cancel')).toBe(true);
+  });
+
+  it('allows resume after a transitional cancel ends in failed IO', async () => {
+    const send = vi.fn(async (request: Request) => ack(snapshot(request.op === 'resume' ? '4' : '2')));
+    const queue = recover(send, undefined, snapshot('1'));
+    expect(await queue.control(jobId, 'cancel')).toBe(true);
+    await queue.event({ v: 1, event: 'progress', snapshot: { ...snapshot('3', 'failed'), error: 'IO' } });
+    expect(await queue.list()).toMatchObject([{ problem: 'engine' }]);
+    expect(await new JobStore().load()).toMatchObject([{ cancelRequested: false }]);
+    expect(await queue.control(jobId, 'resume')).toBe(true);
+  });
+
+  it('checks failed jobs exactly once on cold start', async () => {
+    vi.useFakeTimers();
+    try {
+      const send = vi.fn(async () => ack(snapshot('2', 'completed')));
+      const queue = recover(send, undefined, snapshot('1', 'failed'));
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ op: 'get' }));
+      expect(await queue.list()).toMatchObject([{ snapshot: { phase: 'completed' } }]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('bounds all background calls while allowing interactive controls through', async () => {
+    const gate = Promise.withResolvers<void>();
+    const saturated = Promise.withResolvers<void>();
+    let pending = 0;
+    let peak = 0;
+    vi.stubGlobal('chrome', { storage: { local: area(), session: area() } });
+    const queue = new JobQueue(async () => ({
+      close: vi.fn(),
+      send: async request => {
+        const jobId = request.op === 'submit' ? request.spec.jobId : 'jobId' in request ? request.jobId : '';
+        if (request.op !== 'pause') {
+          peak = Math.max(peak, ++pending);
+          if (request.op === 'subscribe') {
+            if (pending === 8) saturated.resolve();
+            await gate.promise;
+          }
+          pending--;
+        }
+        return ack({ ...snapshot(request.op === 'pause' ? '2' : '1'), jobId });
+      },
+    }), async () => null);
+    const inputs = Array.from({ length: 30 }, (_, i) => ({
+      id: crypto.randomUUID(), source, file: { id: String(i), name: String(i), size: null },
+    }));
+    const submit = queue.submitMany(route, 1, inputs);
+    await saturated.promise;
+    await submit;
+    expect(await queue.control(inputs[0].id, 'pause')).toBe(true);
+    gate.resolve();
+    expect(peak).toBe(8);
+  });
+
+  it('rejects mismatched RPC operations and job IDs and releases idle ports only after completion', async () => {
+    vi.useFakeTimers();
+    try {
+      const disconnect = vi.fn();
+      let receive!: (value: unknown) => void;
+      const client = new NativeTransport(() => ({
+        onMessage: { addListener: (fn: typeof receive) => { receive = fn; } },
+        onDisconnect: { addListener: vi.fn() }, postMessage: vi.fn(), disconnect,
+      } as unknown as chrome.runtime.Port), vi.fn());
+      const get = { v: 1, id, op: 'get', jobId } satisfies Request;
+      for (const reply of [{ v: 1, id, ok: true, path: null, cancelled: true }, ack({ ...snapshot('1'), jobId: crypto.randomUUID() })]) {
+        const sent = client.send(get);
+        receive(reply);
+        await expect(sent).rejects.toThrow();
+      }
+      disconnect.mockClear();
+      const probe = client.send(get);
+      receive(missing);
+      await probe;
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(disconnect).toHaveBeenCalledOnce();
+      const subscribed = client.send({ ...get, op: 'subscribe', afterSeq: '0' });
+      receive(ack(snapshot('1')));
+      await subscribed;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(disconnect).toHaveBeenCalledOnce();
+      receive({ v: 1, event: 'progress', snapshot: snapshot('2', 'completed') });
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(disconnect).toHaveBeenCalledTimes(2);
+      const late = client.send({ ...get, op: 'subscribe', afterSeq: '0' });
+      receive({ v: 1, event: 'progress', snapshot: snapshot('2', 'completed') });
+      receive(ack(snapshot('1')));
+      await late;
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(disconnect).toHaveBeenCalledTimes(3);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['refresh', 'second lookup', 'submit', 'resume'])('invalidates manual recovery at %s', async (boundary) => {
+    const reached = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let gets = 0;
+    let cancels = 0;
+    const send = vi.fn(async (request: Request): Promise<Reply> => {
+      if (request.op === 'get') {
+        if (++gets === 2 && boundary === 'second lookup') {
+          reached.resolve();
+          await release.promise;
+        }
+        return missing;
+      }
+      if (request.op === 'cancel') {
+        if (++cancels === 1 && boundary === 'submit') return missing;
+        return ack(snapshot('4', 'canceled'));
+      }
+      if (request.op === 'submit' || request.op === 'resume') {
+        reached.resolve();
+        await release.promise;
+      }
+      return ack(snapshot('3'));
+    });
+    const queue = recover(send, async () => {
+      if (boundary === 'refresh') {
+        reached.resolve();
+        await release.promise;
+      }
+      return source;
+    }, boundary === 'resume' ? snapshot('1', 'paused') : null);
+    const resume = queue.control(jobId, 'resume');
+    await reached.promise;
+    const cancel = queue.control(jobId, 'cancel');
+    if (boundary !== 'second lookup') expect(await cancel).toBe(true);
+    release.resolve();
+    expect(await cancel).toBe(true);
+    expect(await resume).toBe(false);
+    const ops = send.mock.calls.map(([request]) => request.op);
+    if (boundary === 'submit') expect(ops).toEqual(['get', 'get', 'submit', 'cancel', 'cancel']);
+    else expect(ops).not.toContain('submit');
+    expect(ops).not.toContain('subscribe');
+    expect((await queue.list()).every((job) => job.snapshot?.phase === 'canceled')).toBe(true);
+  });
+
+  it('never dispatches a recovered submit when cancel races the pre-submit write', async () => {
+    const send = vi.fn(async (): Promise<Reply> => missing);
+    const queue = recover(send);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    vi.mocked(chrome.storage.session.set).mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    const resume = queue.control(jobId, 'resume');
+    await entered.promise;
+    const cancel = queue.control(jobId, 'cancel');
+    release.resolve();
+    expect(await cancel).toBe(true);
+    expect(await resume).toBe(false);
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ op: 'submit' }));
+  });
+
+  it.each(['pause', 'cancel'] as const)('waits for the subscribed terminal state after a slow %s ack', async (op) => {
+    const send = vi.fn(async () => ack(snapshot('2')));
+    const queue = recover(send, undefined, snapshot('1'));
+    expect(await queue.control(jobId, op)).toBe(true);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ op: 'subscribe', afterSeq: '2' }));
+    const final = snapshot('3', op === 'pause' ? 'paused' : 'canceled');
+    await queue.event({ v: 1, event: 'progress', snapshot: final });
+    expect(await queue.list()).toMatchObject([{ snapshot: final }]);
+  });
+
+  it('keeps cancel intent after restart when the engine has only acknowledged a transitional snapshot', async () => {
+    vi.useFakeTimers();
+    try {
+      const queue = recover(async () => ack(snapshot('2')), undefined, snapshot('1'));
+      expect(await queue.control(jobId, 'cancel')).toBe(true);
+      const refresh = vi.fn(async () => source);
+      const send = vi.fn(async () => ack(snapshot('4', 'canceled')));
+      const restored = new JobQueue(async () => ({ send, close: vi.fn() }), refresh);
+      expect(await restored.control(jobId, 'resume')).toBe(false);
+      await restored.event({ v: 1, event: 'progress', snapshot: { ...snapshot('3', 'needs_source'), error: 'AUTH_EXPIRED' } });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(refresh).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ op: 'cancel' }));
+      expect(await restored.list()).toMatchObject([{ snapshot: { phase: 'canceled' } }]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('reconciles a cancel conflict after completion while disconnected', async () => {
+    vi.useFakeTimers();
+    try {
+      const completed = snapshot('3', 'completed');
+      const send = vi.fn(async (request: Request): Promise<Reply> =>
+        request.op === 'get' ? ack(completed) : { v: 1, id, ok: false, error: 'CONFLICT' });
+      send.mockRejectedValueOnce(new Error('offline'));
+      const queue = recover(send, undefined, snapshot('1'));
+      expect(await queue.control(jobId, 'cancel')).toBe(false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await new JobStore().load()).toMatchObject([{ cancelRequested: true }]);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(await queue.list()).toMatchObject([{ snapshot: completed, problem: undefined }]);
+      expect(await chrome.storage.local.get(null)).toEqual({});
+      expect(await new JobStore().load()).toMatchObject([{ snapshot: completed, cancelRequested: false }]);
+      const restored = new JobQueue(async () => ({ send, close: vi.fn() }), async () => null);
+      expect(await restored.list()).toMatchObject([{ snapshot: completed }]);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(send.mock.calls.map(([request]) => request.op)).toEqual(['cancel', 'cancel', 'get']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('reconnects without a watcher', async () => {
+    vi.useFakeTimers();
+    try {
+      const send = vi.fn(async () => ack(snapshot('2')));
+      const queue = recover(send, undefined, snapshot('1'));
+      await queue.event({ v: 1, event: 'progress', snapshot: snapshot('2') });
+      queue.disconnected();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ op: 'subscribe', afterSeq: '2' }));
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['silent', 'picker', 'late traffic'])('shares health checks and protects valid traffic on a %s port', async (mode) => {
+    vi.useFakeTimers();
+    try {
+      const postMessage = vi.fn();
+      const disconnect = vi.fn();
+      const notify = vi.fn();
+      let receive!: (value: unknown) => void;
+      const connect = vi.fn(() => ({
+        onMessage: { addListener: (fn: typeof receive) => { receive = fn; } },
+        onDisconnect: { addListener: vi.fn() }, postMessage, disconnect,
+      } as unknown as chrome.runtime.Port));
+      const transport = new NativeTransport(connect, vi.fn(), notify);
+      const picker = mode === 'picker' ? pickDirectory(transport, '').catch(() => null) : undefined;
+      const requests = Promise.allSettled(Array.from({ length: 3 }, () =>
+        transport.send({ v: 1, id: crypto.randomUUID(), op: 'get', jobId })));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect((await requests).every((result) => result.status === 'rejected')).toBe(true);
+      expect(postMessage).toHaveBeenCalledTimes(4);
+      if (mode === 'late traffic') receive({ v: 1, event: 'progress', snapshot: snapshot('4') });
+      await vi.advanceTimersByTimeAsync(2000);
+      if (mode !== 'picker') {
+        expect(disconnect).toHaveBeenCalledOnce();
+        expect(notify).toHaveBeenCalledOnce();
+        expect((await probeEngine(transport, extensionId)).connected).toBe(false);
+        expect(connect).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(500);
+        const retry = probeEngine(transport, extensionId);
+        expect(connect).toHaveBeenCalledTimes(2);
+        receive({ ...missing, id: postMessage.mock.lastCall![0].id });
+        expect((await retry).connected).toBe(true);
+      } else expect(disconnect).not.toHaveBeenCalled();
+      transport.close();
+      await picker;
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+describe('queue persistence and identity', () => {
+  const route = detectRoute('http://127.0.0.1:1234/ui/mockdrive/home')!;
+  const source = { url: route.page.origin + '/file', headers: [], cookies: [] };
+  const job: StoredJob = {
+    spec: { jobId, provider: 'mockdrive', fileId: 'file', fileName: 'file', expectedBytes: '1', expectedSha256: null },
+    snapshot: snapshot('1'), providerTab: 1, mode: 'home', origin: route.page.origin, path: route.page.pathname,
+    fileMeta: {}, created: 1,
+  };
+  const quota = new DOMException('quota', 'QuotaExceededError');
+
+  it.each(['completed', 'canceled', 'cancel', 'renewed', 'delete'] as const)(
+    'survives a crash before retries following a partial %s write', async transition => {
+      vi.useFakeTimers();
+      try {
+        for (const failed of ['local', 'session']) {
+          const local = area();
+          const session = area();
+          vi.stubGlobal('chrome', { storage: { local, session } });
+          const store = new JobStore();
+          await store.save(job);
+          const deleting = transition === 'delete';
+          const next = transition === 'cancel' ? { ...job, cancelRequested: true } :
+            transition === 'renewed' ? { ...job, renewed: true } :
+              { ...job, snapshot: snapshot('2', transition === 'completed' ? 'completed' : 'canceled') };
+          if (failed === 'local') local.set.mockRejectedValueOnce(quota);
+          else if (deleting) session.remove.mockRejectedValueOnce(quota);
+          else session.set.mockRejectedValueOnce(quota).mockRejectedValueOnce(quota);
+          await expect(deleting ? store.remove(jobId) : store.save(next)).rejects.toThrow();
+          // Simulate the worker dying without running even the first retry.
+          vi.clearAllTimers();
+          const recovered = await new JobStore().load();
+          if (deleting) expect(recovered).toEqual([]);
+          else if (transition === 'cancel') expect(recovered).toMatchObject([{ cancelRequested: true }]);
+          else if (transition === 'renewed') expect(recovered).toMatchObject([{ renewed: true }]);
+          else expect(recovered).toMatchObject([{ snapshot: next.snapshot }]);
+          expect(await new JobStore().load()).toEqual(recovered);
+          if (deleting || transition === 'completed' || transition === 'canceled') expect(local.state).toEqual({});
+        }
+      } finally { vi.useRealTimers(); }
+    });
+
+  it('persists renewal even if a newer session record has lost the flag', async () => {
+    const local = area({ ['linkswift.resume.' + jobId]: { ...job, revision: 2, renewed: true } });
+    const session = area({ ['linkswift.job.' + jobId]: { ...job, revision: 3, renewed: false } });
+    vi.stubGlobal('chrome', { storage: { local, session } });
+    expect(await new JobStore().load()).toMatchObject([{ renewed: true }]);
+    expect(session.state['linkswift.job.' + jobId]).toMatchObject({ renewed: true });
+  });
+
+  it('acknowledges normal saves independently of a failed terminal group', async () => {
+    vi.useFakeTimers();
+    try {
+      const session = area();
+      vi.stubGlobal('chrome', { storage: { local: area(), session } });
+      const store = new JobStore();
+      session.set.mockRejectedValueOnce(new Error('unavailable'));
+      const terminal = store.save({ ...job, snapshot: snapshot('2', 'completed') });
+      const other = crypto.randomUUID();
+      const ok = store.save({ ...job, spec: { ...job.spec, jobId: other }, snapshot: null });
+      expect((await Promise.allSettled([terminal, ok])).map(row => row.status)).toEqual(['rejected', 'fulfilled']);
+      expect(session.state['linkswift.job.' + other]).toBeDefined();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['local.set', 'session.set', 'local.remove', 'session.remove'])('recovers a failed %s on restart', async (op) => {
+    vi.useFakeTimers();
+    try {
+      const local = area();
+      const session = area();
+      vi.stubGlobal('chrome', { storage: { local, session } });
+      const store = new JobStore();
+      if (op === 'local.set') local.set.mockRejectedValueOnce(quota);
+      await store.save(job)?.catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await new JobStore().load()).toMatchObject([{ snapshot: job.snapshot }]);
+      expect(local.state['linkswift.resume.' + jobId]).toBeTruthy();
+      if (op === 'session.remove') {
+        session.remove.mockRejectedValueOnce(quota);
+        await expect(store.remove(jobId)).rejects.toThrow();
+      } else {
+        if (op === 'local.remove') local.remove.mockRejectedValueOnce(quota);
+        if (op === 'session.set') session.set.mockRejectedValueOnce(quota).mockRejectedValueOnce(quota);
+        await store.save({ ...job, snapshot: snapshot('2', 'completed') })?.catch(() => undefined);
+        if (op === 'session.set') expect(local.state['linkswift.resume.' + jobId]).toMatchObject({ terminal: true });
+      }
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(local.state).toEqual({});
+      expect((await new JobStore().load()).map((row) => row.snapshot)).toEqual(
+        op === 'session.remove' ? [] : [snapshot('2', 'completed')]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('reclaims stale pages and rows and never replays an older failed write over a terminal event', async () => {
+    vi.useFakeTimers();
+    try {
+      const session = area({
+        'linkswift.row.1.old': { discardAfter: 1 },
+        'linkswift.row.1.batch.expired': { discardAfter: 1 },
+        'linkswift.row.1.batch.expired.100': [],
+        'linkswift.oauth': { persisted: true },
+      });
+      vi.stubGlobal('chrome', { storage: { local: area(), session } });
+      const store = new JobStore();
+      await store.save(job);
+      const waiting = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      session.set.mockImplementationOnce(() => {
+        started.resolve();
+        return waiting.promise;
+      }).mockRejectedValueOnce(quota);
+      const old = store.save({ ...job, snapshot: snapshot('2') })?.catch(() => undefined);
+      await started.promise;
+      const terminal = store.save({ ...job, snapshot: snapshot('3', 'failed') });
+      waiting.reject(quota);
+      await Promise.all([old, terminal]);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(Object.keys(session.state).sort()).toEqual(['linkswift.job.' + jobId, 'linkswift.oauth']);
+      expect(await new JobStore().load()).toMatchObject([{ snapshot: snapshot('3', 'failed') }]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('coalesces 100 failed removals into a single bounded retry stream', async () => {
+    vi.useFakeTimers();
+    try {
+      const session = area();
+      vi.stubGlobal('chrome', { storage: { local: area(), session } });
+      const store = new JobStore();
+      session.remove.mockRejectedValue(quota);
+      await Promise.allSettled(Array.from({ length: 100 }, () => store.remove(crypto.randomUUID())));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(session.remove).toHaveBeenCalledTimes(4);
+      expect(session.remove.mock.lastCall![0]).toHaveLength(100);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('rechecks expiration before reclamation and protects durable cleanup bindings', async () => {
+    const key = 'linkswift.row.1.batch.' + jobId;
+    const cleanup = 'linkswift.row.1.' + jobId;
+    const expired = { [key]: { discardAfter: 1 }, [key + '.10']: ['pending'],
+      [cleanup]: { discardAfter: 1, result: { file: { tempSaved: {} } } } };
+    const session = area(expired);
+    session.state[key] = { discardAfter: Date.now() + 60_000, offset: 10 };
+    session.get.mockResolvedValueOnce(expired);
+    session.set.mockRejectedValueOnce(quota);
+    vi.stubGlobal('chrome', { storage: { local: area(), session } });
+    await new JobStore().save(job);
+    expect(session.remove).not.toHaveBeenCalled();
+    expect(session.state[key + '.10']).toEqual(['pending']);
+    expect(session.state[cleanup]).toBeDefined();
+  });
+
+  it('protects submitted metadata and live selections under terminal quota pressure', async () => {
+    const live = 'linkswift.row.1.' + crypto.randomUUID();
+    const submitted = 'linkswift.row.1.' + jobId;
+    const row = { discardAfter: Date.now() + 60_000 };
+    const session = area({ [live]: row, [submitted]: row });
+    vi.stubGlobal('chrome', { storage: { local: area(), session } });
+    const store = new JobStore();
+    await store.save(job);
+    session.set.mockRejectedValueOnce(quota);
+    await store.save({ ...job, snapshot: snapshot('2', 'completed') });
+    expect(session.state[live]).toEqual(row);
+    expect(session.state[submitted]).toEqual(row);
+    expect(await new JobStore().load()).toMatchObject([{ snapshot: snapshot('2', 'completed') }]);
+  });
+
+  it('bounds retry attempts under persistent quota pressure and flushes remaining dirty records on a new save', async () => {
+    vi.useFakeTimers();
+    try {
+      const session = area();
+      vi.stubGlobal('chrome', { storage: { local: area(), session } });
+      const store = new JobStore();
+      session.set.mockRejectedValue(quota);
+      await expect(store.save({ ...job, snapshot: snapshot('3', 'canceled') })).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(session.set.mock.calls.length).toBeLessThanOrEqual(8);
+      session.set.mockImplementation(async (values) => { Object.assign(session.state, structuredClone(values)); });
+      await store.save({ ...job, snapshot: snapshot('2') });
+      expect(await new JobStore().load()).toMatchObject([{ snapshot: snapshot('3', 'canceled') }]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['accountId', 'userId'])('scopes submissions by %s from the live page projection', async (key) => {
+    const page = detectRoute('https://cloud.189.cn/web/main', 'live')!;
+    const selected = { fileId: 'same', fileName: 'same.txt', size: 1, accessToken: 'private', [key]: 'first' };
+    vi.stubGlobal('location', page.page);
+    vi.stubGlobal('window', {});
+    vi.stubGlobal('document', { querySelector: (selector: string) =>
+      selector === '.c-file-list' ? { __vue__: { selectedList: [selected] } } : null });
+    vi.stubGlobal('localStorage', { getItem: () => null });
+    vi.stubGlobal('chrome', { storage: { session: area(), local: area() } });
+    const send = vi.fn(async (request: Request): Promise<Reply> => ({
+      v: 1, id: request.id, ok: true, snapshot: { ...snapshot('1'), jobId: request.op === 'submit' ?
+        request.spec.jobId : 'jobId' in request ? request.jobId : jobId },
+    }));
+    const queue = new JobQueue(async () => ({ send, close: vi.fn() }), async () => null);
+    const project = (value: string | number) => {
+      selected[key] = value;
+      const listing = projectPage({ provider: page.provider, href: page.page.href, selection: true, classroom: false })!;
+      return selections(listing.files)[0];
+    };
+    expect(project('bad\nvalue').meta).toEqual({});
+    expect(project(Number.MAX_SAFE_INTEGER + 1).meta).toEqual({});
+    expect(await queue.submit(page, 1, crypto.randomUUID(), project('first'), source)).toBe('submitted');
+    expect(await queue.submit(page, 1, crypto.randomUUID(), project(42), source)).toBe('submitted');
+    expect(await queue.submit(page, 1, crypto.randomUUID(), project('42'), source)).toBe('duplicate');
+    expect(send.mock.calls.filter(([request]) => request.op === 'submit')).toHaveLength(2);
+  });
+
+  it('uses fresh IDs for changed destinations and terminal retries, also after losing session storage', async () => {
+    const storage = { local: area(), session: area() };
+    vi.stubGlobal('chrome', { storage });
+    const phases: Snapshot['phase'][] = ['queued', 'completed', 'canceled', 'failed', 'completed'];
+    const ids: string[] = [];
+    const create = () => new JobQueue(async () => ({
+      close: vi.fn(), send: async request => {
+        const submit = request.op === 'submit';
+        const id = submit ? request.spec.jobId : 'jobId' in request ? request.jobId : jobId;
+        if (submit) ids.push(id);
+        return { v: 1, id: request.id, ok: true, snapshot: {
+          ...snapshot('1', submit ? phases.shift()! : 'queued'), jobId: id,
+        } };
+      },
+    }), async () => source);
+    const queue = create();
+    const file = { id: 'f', name: 'same', size: null };
+    expect(await queue.submit(route, 1, jobId, file, source, '/first')).toBe('submitted');
+    for (const expected of ['submitted', 'rejected', 'submitted']) {
+      expect(await queue.submit(route, 1, jobId, file, source, '/second')).toBe(expected);
+    }
+    storage.session = area();
+    const cold = create();
+    expect(await cold.submit(route, 1, jobId, file, source, '/first')).toBe('duplicate');
+    expect(await cold.submit(route, 1, jobId, file, source, '/second')).toBe('submitted');
+    expect(new Set(ids).size).toBe(5);
+  });
+
+  it('skips a more active recovery tab on the wrong account or drive', async () => {
+    const bound = { ...job, fileMeta: { accountId: 'me', driveId: 'disk' }, snapshot: snapshot('1', 'paused') };
+    const tabs = [1, 2, 3].map(id => ({ id, url: route.page.href, active: id === 1 }));
+    vi.stubGlobal('chrome', {
+      storage: { local: area(), session: area({ ['linkswift.job.' + jobId]: bound }) },
+      tabs: { get: async () => tabs[0], query: async () => tabs },
+      scripting: { executeScript: async ({ target }: { target: { tabId: number } }) => [{ result: {
+        files: [{ id: 'file', name: 'file', meta: {
+          accountId: target.tabId === 1 ? 'other' : 'me', driveId: target.tabId === 2 ? 'other' : 'disk',
+        } }], storage: {}, share: {},
+      } }] },
+    });
+    const refresh = vi.fn(async () => source);
+    const queue = new JobQueue(async () => ({
+      close: vi.fn(), send: async request => ({ v: 1, id: request.id, ok: true, snapshot: snapshot('2') }),
+    }), refresh);
+    expect(await queue.control(jobId, 'resume')).toBe(true);
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(expect.anything(), 3, expect.anything());
+  });
+
+  it('reserves active destinations across overlapping clicks, drives, subfolders, overrides and restart', async () => {
+    const storage = { local: area(), session: area() };
+    vi.stubGlobal('chrome', { storage });
+    const send = vi.fn(async (request: Request): Promise<Reply> => ({
+      v: 1, id: request.id, ok: true, snapshot: { ...snapshot('1'), jobId: request.op === 'submit' ?
+        request.spec.jobId : 'jobId' in request ? request.jobId : jobId },
+    }));
+    const create = () => new JobQueue(async () => ({ send, close: vi.fn() }), async () => null);
+    const queue = create();
+    const row = (driveId = 'A', relativePath = 'dir/sub', accountId = 'first') => ({
+      id: crypto.randomUUID(), source, file: { id: 'same', name: 'same', relativePath, size: '1', meta: { driveId, accountId } },
+    });
+    const first = row();
+    const [batch, repeated] = await Promise.all([
+      queue.submitMany(route, 1, [first, row('A', 'dir\\sub'), row('B'), row('A', 'dir/other'), row('A', 'dir/sub', 'second')]),
+      queue.submitMany(route, 1, [row()]),
+    ]);
+    expect(batch).toEqual(['submitted', 'duplicate', 'submitted', 'submitted', 'submitted']);
+    expect(repeated).toEqual(['duplicate']);
+    storage.session = area();
+    expect(await create().submitMany(route, 1, [row()])).toEqual(['duplicate']);
+    expect(await queue.submitMany(route, 1, [first], undefined, false, true)).toEqual(['submitted']);
+    const submits = send.mock.calls.map(([request]) => request).filter((request) => request.op === 'submit');
+    expect(new Set(submits.map((request) => request.spec.jobId)).size).toBe(5);
+  });
+
+  it.each([true, false])('bounds 100 identical UC scopes including partitioned get fallback (partial %s)', async partial => {
+    const page = detectRoute('https://drive.uc.cn/list', 'live')!;
+    const partitionKey = { topLevelSite: 'https://uc.cn', hasCrossSiteAncestor: false };
+    let active = 0;
+    let peak = 0;
+    const get = vi.fn(async () => {
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      return null;
+    });
+    const getAll = vi.fn(async () => partial ? [{ name: '__pus', value: 'fixture', path: '/', domain: '.uc.cn' }] : []);
+    const api = { get, getAll, getAllCookieStores: async () => [{ id: 'store', tabIds: [1] }],
+      getPartitionKey: async () => ({ partitionKey }) } as unknown as typeof chrome.cookies;
+    const discovery = cookieDiscovery(api, 1);
+    const rows = await Promise.all(Array.from({ length: 100 }, (_, i) =>
+      scopedCookies(api, page, new URL('https://drive.uc.cn/file?i=' + i), 1, false, undefined, discovery)));
+    expect(rows.every(row => row.length === Number(partial))).toBe(true);
+    expect(getAll).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenCalledTimes(partial ? 10 : 12);
+    expect(peak).toBeLessThanOrEqual(6);
+    expect(peak).toBeGreaterThan(1);
+  });
+
+  it('discovers store and partition once while filtering 101 URLs for 100 files', async () => {
+    const files = Array.from({ length: 100 }, (_, i) => ({ id: String(i), name: String(i), size: '1' }));
+    const cookies = {
+      getAllCookieStores: vi.fn(async () => [{ id: 'store', tabIds: [1] }]),
+      getPartitionKey: vi.fn(async () => ({})),
+      getAll: vi.fn(async () => [{ name: 'mock_session', domain: '127.0.0.1', path: '/files/7', value: 'scoped' }]),
+    };
+    vi.stubGlobal('chrome', { storage: { session: area() }, cookies });
+    const results = await resolveProvider(route, 1, { files, share: {}, storage: {} }, files, async () =>
+      Response.json({ items: files.map(({ id }) => ({ id, url: route.page.origin + '/files/' + id })) }));
+    expect(results.filter((row) => row.source?.cookies.length).map((row) => row.file.id)).toEqual(['7']);
+    expect(cookies.getAllCookieStores).toHaveBeenCalledOnce();
+    expect(cookies.getPartitionKey).toHaveBeenCalledOnce();
+    expect(cookies.getAll).toHaveBeenCalledTimes(101);
   });
 });

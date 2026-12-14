@@ -319,7 +319,7 @@ describe('export preflight and CLI commands', () => {
     }
     try {
       const stub = 'curl() { printf "%s\\0" "$@" > output.bin; }\n'
-      await run('/bin/bash', ['-c', stub + buildCliCommand(input, 'curl', 'bash')], { cwd, env: { ...process.env, CDPATH: '/' } })
+      await run('/bin/bash', ['-c', stub + 'before=$PWD\n' + buildCliCommand(input, 'curl', 'bash') + '\n[[ "$before" == "$PWD" ]]'], { cwd, env: { ...process.env, CDPATH: '/' } })
       const recorded = await readFile(join(cwd, 'Course', "Week '1", input.name), 'utf8')
       expect(recorded.split('\0').slice(0, -1)).toEqual(buildCliArgv(input, 'curl').slice(1))
       await writeFile(join(cwd, 'blocked'), '')
@@ -328,6 +328,12 @@ describe('export preflight and CLI commands', () => {
       await expect(readFile(join(cwd, input.name))).rejects.toMatchObject({ code: 'ENOENT' })
     } finally {
       await rm(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects protocol-invalid field values on exporter-specific names', () => {
+    for (const value of ['a\x01', '\x1f', '\x7f', '\ud800']) {
+      expect(() => buildCliArgv({ ...file, headers: { 'X-Custom': value } }, 'curl')).toThrow()
     }
   })
 
@@ -344,15 +350,16 @@ describe('export preflight and CLI commands', () => {
 
     const nested: ExportFile = { ...file, saveDir: '/作业', relativePath: '数学/第一讲' }
     expect(buildCliCommand(nested, 'aria2c', 'bash')).toContain(`-d '/作业/数学/第一讲'`)
-    expect(buildCliCommand(nested, 'curl', 'bash')).toMatch(/^mkdir -p -- '\/作业\/数学\/第一讲' && cd -- '\/作业\/数学\/第一讲' && curl /)
+    expect(buildCliCommand(nested, 'curl', 'bash')).toMatch(/^mkdir -p -- '\/作业\/数学\/第一讲' && \(cd -- '\/作业\/数学\/第一讲' && curl /)
     const powershell = buildCliCommand({ ...nested, saveDir: 'D:\\Downloads [1]\\' }, 'curl', 'powershell')
+    expect(powershell).toContain('} finally { Pop-Location }')
     expect(powershell).toContain(
-      String.raw`::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('D:\Downloads [1]\数学\第一讲')); if ($?) { Set-Location -LiteralPath 'D:\Downloads [1]\数学\第一讲' -ErrorAction Stop; $LASTEXITCODE`,
+      String.raw`::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('D:\Downloads [1]\数学\第一讲')); if ($?) { Push-Location -LiteralPath 'D:\Downloads [1]\数学\第一讲' -ErrorAction Stop; try { $LASTEXITCODE`,
     )
     for (const saveDir of ['', undefined]) {
       const relative = { ...nested, saveDir }
       expect(buildCliArgv(relative, 'aria2c').slice(0, 3)).toEqual(['aria2c', '-d', '数学/第一讲'])
-      expect(buildCliCommand(relative, 'curl', 'powershell')).toContain("Set-Location -LiteralPath './数学/第一讲'")
+      expect(buildCliCommand(relative, 'curl', 'powershell')).toContain("Push-Location -LiteralPath './数学/第一讲'")
     }
   })
 

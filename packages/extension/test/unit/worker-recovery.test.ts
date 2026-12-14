@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Reply, Request, Snapshot } from '@linkswift/protocol';
 import type { Resolution, Selection } from '../../src/adapters';
+import type { ProjectionOptions, projectPage } from '../../src/bridge/project';
 import type { PageMessage, ReplyData, UIMessage } from '../../src/shared/messages';
 import { loadProjection, resolveProvider } from '../../src/worker/provider';
 import { sendAria2 } from '../../src/exports';
@@ -20,20 +22,21 @@ const result = (file: Selection, ticket = 'fresh'): Resolution => ({
 
 async function worker(path = '/ui/mockdrive/home') {
   const data: Record<string, unknown> = {};
-  const area = {
+  const disk: Record<string, unknown> = {};
+  const area = (data: Record<string, unknown>) => ({
     get: async (key: string | string[] | null) => structuredClone(key === null ? data :
       Object.fromEntries((Array.isArray(key) ? key : [key]).map((name) => [name, data[name]]))),
     set: async (updates: Record<string, unknown>) => Object.assign(data, structuredClone(updates)),
     remove: async (keys: string | string[]) => {
       for (const key of Array.isArray(keys) ? keys : [keys]) delete data[key];
     },
-  };
+  });
   const page = { id, frameId: 0, tab: { id: 1 }, documentId: 'doc', url: origin + path } as chrome.runtime.MessageSender;
   const popup = { id, url: 'chrome-extension://' + id + '/popup.html' };
   let listener!: (message: unknown, sender: chrome.runtime.MessageSender, respond: (reply: ReplyData) => void) => void;
   vi.stubGlobal('chrome', {
     runtime: { id, onMessage: { addListener: (fn: typeof listener) => { listener = fn; } } },
-    storage: { local: area, session: area }, tabs: { onRemoved: { addListener: vi.fn() } },
+    storage: { local: area(disk), session: area(data) }, tabs: { onRemoved: { addListener: vi.fn() } },
   });
   vi.mocked(loadProjection).mockResolvedValue({ files: [file('one')], share: {}, storage: {} });
   const restart = async () => {
@@ -51,7 +54,7 @@ async function worker(path = '/ui/mockdrive/home') {
     if (!reply.ok || !reply.rows || !reply.downloadPlan?.version) throw new Error('Missing rows or plan');
     return { rowIds: reply.rows.map(({ id }) => id), planVersion: reply.downloadPlan.version };
   }
-  return { page, popup, data, send, resolve, restart };
+  return { page, popup, data, disk, send, resolve, restart };
 }
 
 afterEach(() => {
@@ -60,6 +63,68 @@ afterEach(() => {
 });
 
 describe('worker row recovery', () => {
+  it('resumes a paused job after browser restart when the reopened listing mounts without a selection', async () => {
+    const { page, popup, data, disk, send, restart } = await worker('/ui/mockdrive/home?case=slow');
+    await send({ type: 'settings.update', patch: { downloadMode: 'engine' } }, popup);
+    const large = { ...file('large'), size: '25165824', meta: { driveId: 'classroom' } };
+    const listing = { files: [large], selection: [large], share: {} };
+    vi.stubGlobal('location', new URL(page.url!));
+    vi.stubGlobal('localStorage', { getItem: () => null });
+    const querySelector = vi.fn<() => { __vue__: typeof listing } | null>(() => ({ __vue__: listing }));
+    vi.stubGlobal('document', { querySelector });
+    const query = vi.fn().mockResolvedValue([]);
+    Object.assign(chrome.tabs, { query });
+    Object.assign(chrome, { scripting: {
+      executeScript: async ({ func, args }: { func: typeof projectPage; args: [ProjectionOptions] }) =>
+        [{ result: func(...args) }],
+    } });
+    const actual = await vi.importActual<typeof import('../../src/worker/provider')>('../../src/worker/provider');
+    vi.mocked(loadProjection).mockImplementation(actual.loadProjection);
+    vi.mocked(resolveProvider).mockImplementation(async (_route, tab, _projection, files) =>
+      files.map(item => result(item, 'tab-' + tab)));
+    const parsed = await send({ type: 'resolve', files: [] });
+    if (!parsed.ok || !parsed.rows?.length) throw new Error('Missing selection');
+    const jobId = parsed.rows[0].id;
+    let phase: Snapshot['phase'] = 'downloading';
+    let seq = 0;
+    const engine = vi.fn(async (request: Request): Promise<Reply> => {
+      if (request.op === 'pause') phase = 'paused';
+      if (request.op === 'resume') phase = 'completed';
+      return { v: 1, id: request.id, ok: true, snapshot: {
+        jobId, seq: String(++seq), phase, mode: 'range', totalBytes: large.size,
+        committedBytes: phase === 'completed' ? large.size : '12582912', bytesPerSecond: 0, etaSeconds: null,
+        chunkCounts: phase === 'completed' ? { inFlight: 0, pending: 0, committed: 7 } :
+          { inFlight: 0, pending: 4, committed: 3 }, sha256: null, error: null,
+      } };
+    });
+    const connect = async () => vi.spyOn((await import('../../src/worker/transport')).NativeTransport.prototype, 'send')
+      .mockImplementation(engine);
+    await connect();
+    expect(await send({ type: 'download', rowIds: [jobId] })).toMatchObject({ download: { failed: [] } });
+    expect(await send({ type: 'control', jobId, action: 'pause' }, popup)).toEqual({ ok: true });
+    expect(disk['linkswift.resume.' + jobId]).toMatchObject({ snapshot: null, fileMeta: { driveId: 'classroom' } });
+
+    for (const key of Object.keys(data)) delete data[key];
+    await restart();
+    await connect();
+    await send({ type: 'queue' }, popup);
+    await vi.waitFor(() => expect(data['linkswift.job.' + jobId]).toMatchObject({
+      providerTab: -1, snapshot: { phase: 'paused', committedBytes: '12582912' },
+    }));
+    const resume = { type: 'control', jobId, action: 'resume' } as const;
+    expect(await send(resume, popup)).toMatchObject({ ok: false, error: expect.stringContaining('请打开原网盘') });
+    query.mockResolvedValue([{ id: 9, url: page.url, active: false }]);
+    listing.selection = [];
+    querySelector.mockReturnValueOnce(null);
+    expect(await send(resume, popup)).toEqual({ ok: true });
+    expect(engine.mock.calls.filter(([request]) => request.op === 'submit')).toHaveLength(1);
+    expect(engine).toHaveBeenCalledWith(expect.objectContaining({
+      op: 'resume', jobId, source: result(large, 'tab-9').source,
+    }));
+    expect(data['linkswift.job.' + jobId]).toMatchObject({ providerTab: 9, snapshot: { phase: 'completed' } });
+    expect(disk['linkswift.resume.' + jobId]).toBeUndefined();
+  });
+
   it('recreates bound rows from file metadata without storing signed URLs or download headers', async () => {
     const { resolve, data, send, page, restart } = await worker();
     const input = { ...file('one'), relativePath: 'folder', meta: { downloadUrl: 'private', driveId: 'drive' } };
@@ -70,6 +135,7 @@ describe('worker row recovery', () => {
     await restart();
     const message = { type: 'copy_cli', rowId: rowIds[0] } as const;
     expect(await send(message, { ...page, documentId: 'other' })).toMatchObject({ ok: false });
+    vi.mocked(loadProjection).mockResolvedValueOnce({ files: [input], share: {}, storage: {} });
     vi.mocked(resolveProvider).mockResolvedValueOnce([result(input)]);
     expect(await send(message)).toMatchObject({ ok: true, copy: expect.stringContaining('ticket=fresh') });
     expect(vi.mocked(resolveProvider).mock.lastCall![3]).toMatchObject([
@@ -106,18 +172,20 @@ describe('worker row recovery', () => {
   });
 
   it.each(['uc', 'quark'])('uses fresh %s tokens by ID after the original selection disappears', async (provider) => {
-    const { resolve, restart, send } = await worker('/ui/' + provider + '/share');
-    const original = { ...file('one'), meta: { stoken: 'old', share_fid_token: 'old-ticket', pwd_id: 'share' } };
-    const { rowIds } = await resolve(result(original), result(file('two')));
+    const { resolve, restart, send, data } = await worker('/ui/' + provider + '/share');
+    const original = { ...file('one'), meta: { stoken: 'old', share_fid_token: 'old-ticket', pwd_id: 'private-share' } };
+    const second = { ...file('two'), meta: { pwd_id: 'private-share' } };
+    const { rowIds } = await resolve(result(original), result(second));
+    expect(JSON.stringify(data)).not.toContain('private-share');
     await restart();
     vi.mocked(loadProjection).mockResolvedValueOnce({
-      files: [{ ...file('one'), meta: { shareFidToken: 'fresh-ticket' } }], share: { stoken: 'fresh' }, storage: {},
+      files: [{ ...file('one'), meta: { shareFidToken: 'fresh-ticket' } }], share: { pwd_id: 'private-share', stoken: 'fresh' }, storage: {},
     });
-    vi.mocked(resolveProvider).mockResolvedValueOnce([result(file('one')), result(file('two'))]);
+    vi.mocked(resolveProvider).mockResolvedValueOnce([result(original), result(second)]);
     expect(await send({ type: 'copy_direct', rowIds })).toMatchObject({ ok: true });
     expect(vi.mocked(loadProjection).mock.lastCall![4]).toEqual(['one', 'two']);
     const args = vi.mocked(resolveProvider).mock.lastCall!;
-    expect(args[2].share.pwd_id).toBe('share');
+    expect(args[2].share.pwd_id).toBe('private-share');
     expect(args[3][0].meta).toMatchObject({ stoken: 'fresh', share_fid_token: 'fresh-ticket' });
   });
 
@@ -160,11 +228,46 @@ describe('worker row recovery', () => {
     expect(await send(next, { ...page, documentId: 'another' })).toMatchObject({ ok: false });
     const second = await send(next);
     expect(second).toMatchObject({ ok: true, progress: { offset: 200, total: 205 } });
-    expect(await send(next)).toMatchObject({ ok: false });
+    await restart();
+    expect(await send(next)).toEqual(second);
     await send({ type: 'resolve.stop', id: next.id });
     expect(await send({ ...next, offset: 200 })).toMatchObject({ ok: false });
     expect(Object.keys(data).some((key) => key.includes('.batch'))).toBe(false);
     expect(await send({ type: 'copy_direct', rowIds: [first.rows[0].id] })).toMatchObject({ ok: true });
+  });
+
+  it('rehydrates per-file Tianyi share IDs on later pages without storing them in replay', async () => {
+    const { restart, data, send } = await worker('/ui/tcloud/share');
+    const files = Array.from({ length: 14 }, (_, i) => ({
+      ...file(String(i)), meta: { shareId: 'private-share-' + i, stoken: 'private-token' },
+    }));
+    const projection = { files, share: {}, storage: { accessToken: 'private-access' } };
+    vi.mocked(loadProjection).mockResolvedValueOnce(projection);
+    const actual = await vi.importActual<typeof import('../../src/worker/provider')>('../../src/worker/provider');
+    const requests = new Map<string, string | null>();
+    vi.mocked(resolveProvider).mockImplementation((route, tab, listing, group, _fetch, options) =>
+      actual.resolveProvider(route, tab, listing, group, async (input) => {
+        const params = new URL(String(input)).searchParams;
+        const id = params.get('fileId')!;
+        requests.set(id, params.get('shareId'));
+        return Response.json({ res_code: 0, fileDownloadUrl: origin + '/files/' + id });
+      }, options));
+    const first = await send({ type: 'resolve', files: [] });
+    if (!first.ok || !first.progress) throw new Error('Missing Tianyi batch');
+    expect(first.progress.offset).toBe(12);
+    expect(requests.size).toBe(12);
+    expect(JSON.stringify(data)).not.toContain('private');
+    await restart();
+    vi.mocked(loadProjection).mockResolvedValueOnce({ ...projection, files: files.slice(12).reverse() });
+    const next = { type: 'resolve.next', id: first.progress.id, offset: 12 } as const;
+    const second = await send(next);
+    expect(second).toMatchObject({ ok: true, rows: [{ name: '12.txt' }, { name: '13.txt' }] });
+    expect(vi.mocked(loadProjection).mock.lastCall?.slice(3)).toEqual([true, ['12', '13']]);
+    expect(requests.get('12')).toBe('private-share-12');
+    expect(requests.get('13')).toBe('private-share-13');
+    expect(JSON.stringify(data)).not.toContain('private');
+    expect(await send(next)).toEqual(second);
+    expect(resolveProvider).toHaveBeenCalledTimes(2);
   });
 
   it('reports overflow instead of falling back to a partial DOM selection', async () => {
@@ -172,5 +275,160 @@ describe('worker row recovery', () => {
     vi.mocked(loadProjection).mockResolvedValueOnce({ files: [], storage: {}, share: {}, selectionOverflow: true });
     expect(await send({ type: 'resolve', files: [file('partial')] })).toMatchObject({ ok: false, error: expect.stringContaining('256') });
     expect(resolveProvider).not.toHaveBeenCalled();
+  });
+});
+
+describe('continuation acknowledgement', () => {
+  async function start() {
+    const context = await worker('/ui/mockdrive/home?token=private');
+    const files = Array.from({ length: 205 }, (_, index) => ({
+      ...file(String(index)), meta: { downloadUrl: 'private' },
+    }));
+    vi.mocked(loadProjection).mockResolvedValueOnce({ files, storage: {}, share: {} });
+    vi.mocked(resolveProvider).mockImplementation(async (_route, _tab, _projection, group) =>
+      group.map((item) => ({
+        ...result(item), source: { url: origin + '/files/' + item.id + '?token=private',
+          cookies: [{ name: 'mock_session', value: 'private' }], headers: [['authorization', 'private']] },
+      })));
+    const first = await context.send({ type: 'resolve', files: [] });
+    if (!first.ok || !first.progress) throw new Error('missing cursor');
+    const next = { type: 'resolve.next', id: first.progress.id, offset: 100 } as const;
+    return { ...context, next };
+  }
+
+  it('replays lost intermediate and final responses with stable IDs after restart, then expires', async () => {
+    const { send, next, data, restart } = await start();
+    const [a, b] = await Promise.all([send(next), send(next)]);
+    expect(a).toEqual(b);
+    expect(a).toMatchObject({ progress: { offset: 200 } });
+    await restart();
+    expect(await send(next)).toEqual(a);
+    const last = { ...next, offset: 200 };
+    const final = await send(last);
+    if (!final.ok || !final.rows) throw new Error('missing last page');
+    expect(final.rows).toHaveLength(5);
+    expect(final.progress).toBeUndefined();
+    await restart();
+    expect(await send(next)).toMatchObject({ ok: false });
+    expect(await send(last)).toEqual(final);
+    expect(resolveProvider).toHaveBeenCalledTimes(3);
+    expect(JSON.stringify(data)).not.toContain('private');
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
+    expect(await send(last)).toMatchObject({ ok: false });
+    expect(Object.keys(data).some((key) => key.includes('.batch.'))).toBe(false);
+  });
+
+  it('serializes stop behind an advancing page without erasing delivered rows or leaving a cursor', async () => {
+    const { send, next, data } = await start();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    vi.mocked(resolveProvider).mockImplementationOnce(async (_route, _tab, _projection, group) => {
+      entered.resolve();
+      await release.promise;
+      return group.map((item) => result(item));
+    });
+    const advancing = send(next);
+    await entered.promise;
+    const stop = send({ type: 'resolve.stop', id: next.id });
+    release.resolve();
+    const page = await advancing;
+    expect(await stop).toEqual({ ok: true });
+    if (!page.ok || !page.rows) throw new Error('missing delivered rows');
+    expect(await send(next)).toMatchObject({ ok: false });
+    expect(await send({ type: 'copy_direct', rowIds: [page.rows[0].id] })).toMatchObject({ ok: true });
+    expect(Object.keys(data).some((key) => key.includes('.batch.'))).toBe(false);
+  });
+});
+
+describe('parse and dispatch boundaries', () => {
+  it('leaves newer document rows intact when an older parse finishes last', async () => {
+    const { page, send } = await worker();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<Resolution[]>();
+    vi.mocked(resolveProvider).mockImplementationOnce(() => {
+      entered.resolve();
+      return release.promise;
+    }).mockResolvedValueOnce([result(file('new'))]);
+    const old = send({ type: 'resolve', files: [] });
+    await entered.promise;
+    const current = { ...page, documentId: 'new' };
+    const newer = await send({ type: 'resolve', files: [] }, current);
+    if (!newer.ok || !newer.rows) throw new Error('New parse failed');
+    release.resolve([result(file('old'))]);
+    expect(await old).toMatchObject({ ok: false });
+    expect(await send({ type: 'copy_direct', rowIds: [newer.rows[0].id] }, current))
+      .toMatchObject({ links: { copy: expect.stringContaining('/new?') } });
+  });
+
+  it('retains a failed item alongside the valid row to prevent automatic dispatch', async () => {
+    const { send } = await worker();
+    vi.mocked(loadProjection).mockResolvedValueOnce({ files: [file('one'), file('')], share: {}, storage: {} });
+    vi.mocked(resolveProvider).mockResolvedValueOnce([result(file('one'))]);
+    expect(await send({ type: 'resolve', files: [] })).toMatchObject({
+      selectionCount: 2, selectionErrors: [{ index: 1, field: 'id' }],
+      rows: [{ name: 'one.txt' }, { error: 'INVALID_SELECTION' }],
+    });
+  });
+
+  it('loses session bindings across browser restart, while retaining local preferences', async () => {
+    const { data, disk, resolve, restart, send } = await worker();
+    const { rowIds } = await resolve(result(file('one')));
+    for (const key of Object.keys(data)) delete data[key];
+    await restart();
+    expect(await send({ type: 'copy_direct', rowIds })).toMatchObject({ ok: false });
+    expect(disk['linkswift.settings']).toMatchObject({ externalDownloader: 'aria2' });
+  });
+
+  it('preserves a retryable cursor through session quota failure and expires unfinished pages', async () => {
+    const { send, data, restart } = await worker();
+    const files = Array.from({ length: 201 }, (_, index) => file(String(index)));
+    vi.mocked(loadProjection).mockResolvedValueOnce({ files, share: {}, storage: {} });
+    vi.mocked(resolveProvider).mockImplementation(async (_route, _tab, _projection, group) => group.map(item => result(item)));
+    const first = await send({ type: 'resolve', files: [] });
+    if (!first.ok || !first.progress) throw new Error('Missing cursor');
+    const next = { type: 'resolve.next', id: first.progress.id, offset: 100 } as const;
+    const error = new Error('session quota exceeded');
+    vi.spyOn(chrome.storage.session, 'set').mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+    expect(await send(next)).toMatchObject({ ok: false, retryable: true });
+    await restart();
+    expect(await send(next)).toMatchObject({ ok: true, progress: { offset: 200 } });
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_600_001);
+    expect(await send({ ...next, offset: 200 })).toMatchObject({ ok: false });
+    expect(Object.keys(data).filter(key => key.includes('.batch.'))).toEqual([]);
+  });
+
+  it.each(['accountId', 'driveId', 'shareId'])('rejects same-file refresh with a different %s', async field => {
+    const { send, resolve, restart } = await worker();
+    const original = { ...file('one'), meta: { [field]: 'original' } };
+    const other = { ...original, meta: { [field]: 'other' } };
+    const { rowIds } = await resolve(result(original));
+    await restart();
+    vi.mocked(loadProjection).mockResolvedValueOnce({ files: [other], storage: {}, share: {} });
+    expect(await send({ type: 'copy_direct', rowIds })).toMatchObject({ ok: false });
+    expect(resolveProvider).toHaveBeenCalledOnce();
+    vi.mocked(loadProjection).mockResolvedValueOnce({ files: [original], storage: {}, share: {} });
+    vi.mocked(resolveProvider).mockResolvedValueOnce([result(other)]);
+    expect(await send({ type: 'copy_direct', rowIds })).toMatchObject({ ok: false });
+  });
+
+  it('isolates a thrown refresh and rechecks a previously valid link before its turn', async () => {
+    const { send, resolve } = await worker();
+    const now = Date.now();
+    const request = await resolve(...['bad', 'good', 'later'].map((name, i) =>
+      ({ ...result(file(name), 'old'), expiresAt: now + (i === 2 ? 60_000 : -1) })));
+    vi.mocked(resolveProvider).mockImplementation(async (_route, _tab, _projection, group) => {
+      if (group.some(item => item.id === 'bad')) throw new Error('provider failure');
+      return group.map(item => result(item));
+    });
+    vi.mocked(sendAria2).mockImplementation(async () => {
+      vi.spyOn(Date, 'now').mockReturnValue(now + 70_000);
+      return { ok: true, value: '0123456789abcdef' };
+    });
+    expect(await send({ type: 'download', ...request })).toMatchObject({
+      download: { failed: [{ id: request.rowIds[0] }] },
+    });
+    expect(vi.mocked(sendAria2).mock.calls.map(([, item]) => item.url)).toEqual([
+      origin + '/files/good?ticket=fresh', origin + '/files/later?ticket=fresh',
+    ]);
   });
 });

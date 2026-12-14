@@ -1,3 +1,4 @@
+import type { SelectionError } from '../shared/messages';
 import { isSha256, isSource, isUInt } from '@linkswift/protocol';
 import type { Provider } from '@linkswift/protocol';
 import { adapters } from '../adapters';
@@ -6,7 +7,7 @@ import { projectPage } from '../bridge/project';
 import type { Route } from '../shared/routes';
 import { profile, safeUrl } from '../shared/routes';
 import type { AdapterContext, Resolution, ResolveOptions, Selection, TempSaved } from '../adapters';
-import { requestDestination, scopedCookies } from './cookies';
+import { cookieDiscovery, requestDestination, scopedCookies } from './cookies';
 import { object } from './settings';
 
 const liveDownloads: Record<Exclude<Provider, 'mockdrive'>, string[]> = {
@@ -22,16 +23,22 @@ const liveDownloads: Record<Exclude<Provider, 'mockdrive'>, string[]> = {
 };
 
 const metadata = [
-  'path', 'drive_id', 'driveId', 'contentID', 'contentSuffix', 'downloadUrl', 'shareId', 'kind',
+  'path', 'accountId', 'userId', 'drive_id', 'driveId', 'contentID', 'contentSuffix', 'downloadUrl', 'shareId', 'kind',
   'resType', 'FileId', 'share_fid_token', 'shareFidToken', 'stoken', 'S3KeyFlag', 's3keyFlag', 'Etag', 'etag',
   'Type', 'ShareKey',
 ];
-export function selections(value: unknown): Selection[] {
+export function selections(value: unknown, errors: SelectionError[] = []): Selection[] {
   if (!Array.isArray(value) || value.length > 256) return [];
-  return value.flatMap((raw): Selection[] => {
+  return value.flatMap((raw, index): Selection[] => {
     const row = object(raw);
-    if (typeof row.id !== 'string' || !row.id || row.id.length > 256 || /[\r\n\0]/.test(row.id) ||
-      typeof row.name !== 'string' || !row.name || row.name.length > 1024 || row.name.includes('\0')) return [];
+    if (typeof row.id !== 'string' || !row.id || row.id.length > 256 || /[\r\n\0]/.test(row.id) || !row.id.isWellFormed()) {
+      errors.push({ index, field: 'id' });
+      return [];
+    }
+    if (typeof row.name !== 'string' || !row.name || row.name.length > 1024 || row.name.includes('\0') || !row.name.isWellFormed()) {
+      errors.push({ index, field: 'name' });
+      return [];
+    }
     const meta = object(row.meta);
     const allowed = Object.fromEntries(metadata.flatMap((key) => {
       const field = meta[key];
@@ -57,21 +64,26 @@ export function oauthKey(provider: Provider, origin: string) {
 }
 
 export async function loadProjection(route: Route, tabId: number, documentId: string | undefined, selection: boolean, fileIds?: string[]) {
-  const args = [{ href: route.page.href, provider: route.provider, classroom: profile === 'classroom', selection, ...(fileIds ? { fileIds } : {}) }] as const;
-  const [{ result } = {}] = await chrome.scripting.executeScript({
-    target: documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [0] },
-    world: 'MAIN',
-    func: projectPage,
-    args: [...args],
-  });
-  if (!result) throw new Error('The provider page changed');
-  return result;
+  const args = [{ href: route.page.href, exactPage: route.mode === 'share', provider: route.provider, classroom: profile === 'classroom', selection, ...(fileIds ? { fileIds } : {}) }] as const;
+  for (const delay of [0, 50, 100, 200, 400, 800]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    const [{ result } = {}] = await chrome.scripting.executeScript({
+      target: documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [0] },
+      world: 'MAIN',
+      func: projectPage,
+      args: [...args],
+    });
+    if (!result) throw new Error('The provider page changed');
+    if (!result.listingPending) return result;
+  }
+  throw new Error('The provider listing did not load');
 }
 
 async function providerContext(
   route: Route, tabId: number, listing: Projection, fetcher: typeof fetch, options: ResolveOptions,
 ): Promise<AdapterContext> {
   const classroom = profile === 'classroom';
+  const discovery = cookieDiscovery(chrome.cookies, tabId);
   const cookie = async (url: URL) => {
     const target = classroom && url.origin !== route.page.origin && url.protocol === 'https:'
       ? requestDestination(route, url, classroom) : url;
@@ -81,7 +93,7 @@ async function providerContext(
         !await chrome.permissions.contains({ origins: [route.page.origin + '/*'] })) return [];
       lookupOrigin = route.page.origin;
     }
-    return scopedCookies(chrome.cookies, route, target, tabId, classroom, lookupOrigin);
+    return scopedCookies(chrome.cookies, route, target, tabId, classroom, lookupOrigin, discovery);
   };
   const key = oauthKey(route.provider, route.page.origin);
   const session = object((await chrome.storage.session.get(key))[key]);
@@ -113,7 +125,7 @@ async function providerContext(
 // Expand once so folder budgets and relative paths span the entire selection.
 export async function expandSelection(route: Route, tab: number, projection: Projection, files: Selection[], fetcher: typeof fetch) {
   const expand = adapters[route.provider].expand;
-  if (!expand || !files.some((file) => file.folder)) return files;
+  if (!expand || (route.provider !== 'aliyun' && !files.some((file) => file.folder))) return files;
   return expand(files, await providerContext(route, tab, projection, fetcher, {}));
 }
 
