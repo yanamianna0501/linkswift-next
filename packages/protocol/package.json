@@ -6,6 +6,7 @@
   "license": "AGPL-3.0-or-later",
   "exports": {
     ".": "./src/index.ts",
+    "./schema/validate": "./schema/validate.ts",
     "./schema/v1.json": "./schema/v1.json"
   }
 }

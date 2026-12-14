@@ -96,8 +96,9 @@ const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 const uintPattern = /^(0|[1-9][0-9]*)$/
 const sha256Pattern = /^[0-9a-f]{64}$/
 // eslint-disable-next-line no-control-regex -- A source URL cannot contain literal ASCII controls.
-const hostUrlPattern = /^https?:\/\/[^/?#@\\\u0000-\u0020\u007f]+(?:[/?#][^\\\u0000-\u0020\u007f]*)?$/i
-const invalidHeaderValue = /[\r\n\0]/
+const hostUrlPattern = /^https?:\/\/(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?(?:[/?#][^\\\u0000-\u0020\u007f]*)?$/i
+// eslint-disable-next-line no-control-regex -- RFC 9110 permits HTAB but no other ASCII controls.
+const invalidHeaderValue = /[\u0000-\u0008\u000a-\u001f\u007f]/
 const cookieNamePattern = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
 const cookieValuePattern = /^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*$/
 
@@ -122,7 +123,7 @@ function optional(value: RecordValue, key: string, check: (field: unknown) => bo
 }
 
 function pickerText(value: unknown): boolean {
-  return typeof value === 'string' && !value.includes('\0')
+  return typeof value === 'string' && value.isWellFormed() && !value.includes('\0')
 }
 
 const pathSeparator = /[/\\]/
@@ -131,7 +132,7 @@ const windowsAbsolute = /^(?:[A-Za-z]:[/\\]|(?:\/\/|\\\\)[^/\\?:]+[/\\][^/\\?:]+
 const reservedDevice = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/i
 
 export function isSaveDir(value: unknown): value is string {
-  if (typeof value !== 'string' || value.length > 8192 || invalidHeaderValue.test(value)
+  if (typeof value !== 'string' || value.length > 8192 || !value.isWellFormed() || /[\r\n\0]/.test(value)
     || (value.length > 4096 && Array.from(value).length > 4096)) return false
   const posix = posixAbsolute.test(value)
   return (posix || windowsAbsolute.test(value)) && value.split(pathSeparator).every(segment => {
@@ -141,20 +142,21 @@ export function isSaveDir(value: unknown): value is string {
 }
 
 function isPortableComponent(segment: string): boolean {
-  // eslint-disable-next-line no-control-regex -- Portable path components exclude Unicode controls.
-  return segment.length > 0 && segment.isWellFormed() && !/[<>:"|?*\u0000-\u001f\u007f-\u009f]/.test(segment)
+  return segment.length > 0 && segment.length <= 255 && segment.isWellFormed() && utf8Length(segment) <= 255
+    // eslint-disable-next-line no-control-regex -- Portable path components exclude Unicode controls.
+    && !/[<>:"|?*\u0000-\u001f\u007f-\u009f]/.test(segment)
     && !segment.endsWith('.') && !segment.endsWith(' ')
     && !reservedDevice.test(segment.split('.', 1)[0]!.replace(/ +$/, ''))
 }
 
 // Mirrors the engine's ValidBasename, including its UTF-8 byte limit.
 export function isPortableBasename(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= 255 && !pathSeparator.test(value) && isPortableComponent(value)
-    && new TextEncoder().encode(value).length <= 255
+  return typeof value === 'string' && !pathSeparator.test(value) && isPortableComponent(value)
 }
 
 export function isRelativePath(value: unknown): value is string {
-  return typeof value === 'string' && value.split(pathSeparator).every(isPortableComponent)
+  return typeof value === 'string' && !/^\.linkswift-parts(?:[/\\]|$)/iu.test(value)
+    && value.split(pathSeparator).every(isPortableComponent)
 }
 
 function isOneOf<T>(value: unknown, choices: readonly T[]): value is T {
@@ -199,8 +201,7 @@ function isNonNegativeNumber(value: unknown): value is number {
 function isSourceUrl(value: unknown): value is string {
   if (typeof value !== 'string' || !hostUrlPattern.test(value) || /%(?![\da-f]{2})/i.test(value)) return false
   try {
-    new URL(value)
-    return true
+    return value.isWellFormed() && new URL(value).port !== '0'
   } catch {
     return false
   }
@@ -211,6 +212,7 @@ function isHeader(value: unknown): value is Header {
     && value.length === 2
     && isOneOf(value[0], headerNames)
     && typeof value[1] === 'string'
+    && value[1].isWellFormed()
     && !invalidHeaderValue.test(value[1])
 }
 
@@ -229,7 +231,9 @@ export function isSource(value: unknown): value is Source {
     && isSourceUrl(value.url)
     && isList(value.headers, isHeader)
     && new Set(value.headers.map(([name]) => name)).size === value.headers.length
-    && isList(value.cookies, isCookie)
+    && Array.isArray(value.cookies) && value.cookies.length <= 256 && isList(value.cookies, isCookie)
+    // Cookie fields are ASCII. Count "=" in each pair and "; " between pairs.
+    && value.cookies.reduce((n, c, i) => n + c.name.length + 1 + c.value.length + (i ? 2 : 0), 0) <= 32 * 1024
 }
 
 export function isSpec(value: unknown): value is Spec {
@@ -238,8 +242,8 @@ export function isSpec(value: unknown): value is Spec {
       ['saveDir', 'relativePath'])
     && isUUID(value.jobId)
     && isProvider(value.provider)
-    && typeof value.fileId === 'string'
-    && typeof value.fileName === 'string'
+    && typeof value.fileId === 'string' && value.fileId.isWellFormed()
+    && typeof value.fileName === 'string' && value.fileName.isWellFormed()
     && (value.expectedBytes === null || isUInt(value.expectedBytes))
     && (value.expectedSha256 === null || isSha256(value.expectedSha256))
     && optional(value, 'saveDir', isSaveDir)
@@ -279,7 +283,7 @@ function isChunk(value: unknown): value is Chunk {
     && hasFields(value, 'index', 'start', 'end', 'attempts', 'state')
     && isSafeCount(value.index)
     && isUInt(value.start)
-    && isUInt(value.end)
+    && isUInt(value.end) && BigInt(value.start) <= BigInt(value.end)
     && isSafeCount(value.attempts)
     && isOneOf(value.state, chunkStates)
 }
@@ -311,19 +315,30 @@ export function isSnapshot(value: unknown): value is Snapshot {
     && optional(value, 'relativePath', isRelativePath)
 }
 
-export function isReply(value: unknown): value is Reply {
+export function isChunkPage(chunks: unknown, next: unknown, from = 0, limit = 256): boolean {
+  return isSafeCount(from) && isSafeCount(limit) && limit >= 1 && limit <= 256
+    && Array.isArray(chunks) && chunks.length <= limit && isList(chunks, isChunk)
+    && chunks.every((chunk, i) => i === 0 ? chunk.index >= from : chunk.index > chunks[i - 1].index)
+    && (next === null || (isSafeCount(next) && chunks.length > 0 && next > chunks.at(-1)!.index))
+}
+
+export function isReply(value: unknown, request?: Extract<Request, { op: 'chunks' }>): value is Reply {
+  if (request && (!isRecord(value) || value.id !== request.id)) return false
   if (!isRecord(value) || value.v !== 1 || !isUUID(value.id)) return false
   if (value.ok === false) {
     return optionalFields(value, ['v', 'id', 'ok', 'error'], ['message']) && isOneOf(value.error, errorCodes)
-      && optional(value, 'message', field => typeof field === 'string' && field.length > 0)
+      && optional(value, 'message', field => typeof field === 'string' && field.length > 0 && field.isWellFormed())
   }
   if (value.ok !== true) return false
+  if (request) {
+    return hasFields(value, 'v', 'id', 'ok', 'chunks', 'next')
+      && isChunkPage(value.chunks, value.next, request.from, request.limit)
+  }
   return (hasFields(value, 'v', 'id', 'ok', 'snapshot') && isSnapshot(value.snapshot))
-    || (hasFields(value, 'v', 'id', 'ok', 'chunks', 'next') && isList(value.chunks, isChunk)
-      && (value.next === null || isSafeCount(value.next)))
+    || (hasFields(value, 'v', 'id', 'ok', 'chunks', 'next') && isChunkPage(value.chunks, value.next))
     || (hasFields(value, 'v', 'id', 'ok', 'path', 'cancelled')
       && ((value.cancelled === true && value.path === null)
-        || (value.cancelled === false && typeof value.path === 'string' && value.path.length > 0)))
+        || (value.cancelled === false && isSaveDir(value.path))))
 }
 
 export function isEvent(value: unknown): value is Event {
@@ -374,16 +389,21 @@ export function parseProtocolJson(text: string): unknown {
     else if (text[i] === '}') scopes.pop()
     else if (text[i] === '"') {
       const start = i
+      let escaped = false
       while (text[++i] !== '"') {
-        if (text[i] === '\\') i++
+        if (text[i] === '\\') {
+          escaped = true
+          i++
+        }
       }
       const end = i + 1
       while (/\s/.test(text[i + 1])) i++
+      const token: string = escaped ? JSON.parse(text.slice(start, end)) : text.slice(start + 1, end - 1)
+      if (!token.isWellFormed()) throw new SyntaxError('Unpaired surrogate')
       if (text[i + 1] !== ':') continue
-      const key: string = JSON.parse(text.slice(start, end))
       const keys = scopes.at(-1)!
-      if (keys.has(key)) throw new SyntaxError('Duplicate JSON key')
-      keys.add(key)
+      if (keys.has(token)) throw new SyntaxError('Duplicate JSON key')
+      keys.add(token)
     }
   }
   return value
