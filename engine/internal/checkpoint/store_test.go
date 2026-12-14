@@ -1,6 +1,7 @@
 package checkpoint
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -133,6 +134,7 @@ func TestCorruptRecordsAndStaleTemps(t *testing.T) {
 		t.Fatal(err)
 	}
 	mutations := []func(*Record){
+		func(r *Record) { r.Phase, r.Mode = "downloading", "unknown" },
 		func(r *Record) { r.Mode = "bogus" }, func(r *Record) { r.Phase = "bogus" },
 		func(r *Record) { r.Digest = "bad" }, func(r *Record) { r.Phase = "failed"; r.Error = "bad" },
 		func(r *Record) { r.Published = true }, func(r *Record) { r.MovePending = true },
@@ -143,7 +145,14 @@ func TestCorruptRecordsAndStaleTemps(t *testing.T) {
 		bad := r
 		bad.Spec.JobID = fmt.Sprintf("%08x-b095-4afd-a46f-2d284f69c6bc", i)
 		mutate(&bad)
-		if err := s.Save(&bad, nil); err != nil {
+		if err := s.Save(&bad, nil); err == nil {
+			t.Fatal("saved invalid record", bad)
+		}
+		data, err := json.Marshal(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, bad.Spec.JobID+".json"), data, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}

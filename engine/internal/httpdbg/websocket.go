@@ -145,18 +145,10 @@ func (s *Server) subscribe(ctx context.Context, ws *socket) {
 	}
 	ticker := time.NewTicker(ws.idle / 3)
 	defer ticker.Stop()
-	outgoing := make(chan ipc.Envelope, 64)
-	overflow := make(chan struct{}, 1)
-	session := s.newSession(func(envelope ipc.Envelope) {
-		select {
-		case outgoing <- envelope:
-		default:
-			select {
-			case overflow <- struct{}{}:
-			default:
-			}
-		}
-	})
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	outgoing := ipc.NewOutbox(64)
+	session := s.newSession(outgoing.Enqueue)
 	defer session.Close()
 	readerDone := make(chan struct{})
 	go func() {
@@ -172,10 +164,14 @@ func (s *Server) subscribe(ctx context.Context, ws *socket) {
 				ws.closeForError(closeCode(1008), 1008)
 				return
 			}
+			if !outgoing.WaitRoom(ctx) {
+				return
+			}
 			session.Handle(ctx, request)
 		}
 	}()
 	defer func() {
+		cancel()
 		_ = ws.conn.Close()
 		<-readerDone
 	}()
@@ -184,16 +180,20 @@ func (s *Server) subscribe(ctx context.Context, ws *socket) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-outgoing.Failed():
+			ws.closeForError(closeCode(1011), 1011)
+			return
 		case <-ticker.C:
 			if ws.writeFrame(wsPing, nil) != nil {
 				return
 			}
 		case <-readerDone:
 			return
-		case <-overflow:
-			ws.closeForError(closeCode(1013), 1013)
-			return
-		case envelope := <-outgoing:
+		case <-outgoing.Ready():
+			envelope, ok := outgoing.Pop()
+			if !ok {
+				return
+			}
 			payload, err := ipc.EncodeEnvelope(envelope)
 			if err != nil {
 				ws.closeForError(closeCode(1011), 1011)

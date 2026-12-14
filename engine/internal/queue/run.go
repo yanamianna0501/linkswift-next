@@ -5,11 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/linkswift/linkswift-next/engine/internal/checkpoint"
@@ -34,20 +37,30 @@ func (e *Engine) start(j *job, source ipc.Source) {
 		j.mu.Lock()
 		defer j.mu.Unlock()
 		var err error
+		if j.discardPart {
+			if err = e.invalidatePart(j); err == nil {
+				j.discardPart = false
+			} else {
+				err = errors.Join(err, j.disk(func() error { return e.removePart(&j.record) }))
+			}
+		}
+		stopping := j.stop
 		switch {
-		case j.stop != "":
-			err = e.stopJob(j, j.stop)
+		case err != nil:
+		case stopping != "":
+			err = e.stopJob(j, stopping)
 		case e.ctx.Err() != nil || failure == nil:
 		case failure.Code == "AUTH_EXPIRED":
 			err = e.phase(j, "needs_source", failure.Code)
 		case failure.Code == "HASH_MISMATCH":
-			e.clear(j)
-			err = e.phase(j, "failed", failure.Code)
-			if err == nil {
-				err = e.removePart(&j.record)
-			}
+			err = e.discard(j, "failed", failure.Code)
 		default:
 			err = e.phase(j, "failed", failure.Code)
+		}
+		// A cancel can supersede pause while the pause checkpoint syncs.
+		for err == nil && j.stop != stopping {
+			stopping = j.stop
+			err = e.stopJob(j, stopping)
 		}
 		if err != nil {
 			run.code = "IO"
@@ -71,57 +84,188 @@ func (e *Engine) run(ctx context.Context, j *job, source ipc.Source) *fetch.Fail
 			j.mu.Unlock()
 			return nil
 		}
-		phaseErr := e.phase(j, "probing", "")
+		var phaseErr error
+		if j.record.Phase != "probing" {
+			phaseErr = e.phase(j, "probing", "")
+		}
 		j.mu.Unlock()
 		if phaseErr != nil {
 			return fetch.Fault("IO")
 		}
 
-		var result probe.Result
-		failure := e.retry(ctx, j.record.Spec.JobID, origin, func() *fetch.Failure {
-			var failure *fetch.Failure
-			result, failure = probe.Get(ctx, e.client, source, j.record.Spec.ExpectedBytes)
-			return failure
-		})
-		if failure != nil || ctx.Err() != nil {
+		failure := e.probeAndTransfer(ctx, j, source, origin)
+		if failure == nil || failure.Code != "SOURCE_CHANGED" {
 			return failure
 		}
-
-		failure = e.transfer(ctx, j, source, origin, result)
-		if ctx.Err() != nil || failure == nil || failure.Code != "SOURCE_CHANGED" {
-			return failure
-		}
-
 		j.mu.Lock()
-		j.record.Generation++
-		e.clear(j)
-		j.record.Mode = "unknown"
-		j.record.Size = -1
-		err := e.save(&j.record, nil)
+		err := e.invalidatePart(j)
 		j.mu.Unlock()
-		if err != nil || !e.remove(j) {
+		if err != nil {
 			return fetch.Fault("IO")
 		}
 	}
 	return fetch.Fault("SOURCE_CHANGED")
 }
 
-func (e *Engine) retry(ctx context.Context, id, origin string, run func() *fetch.Failure) *fetch.Failure {
-	var failure *fetch.Failure
-	for attempt := 1; attempt <= fetch.Attempts; attempt++ {
-		e.slots.do(ctx, id, origin, func() { failure = run() })
-		if failure == nil || !failure.Retry || ctx.Err() != nil || attempt == fetch.Attempts {
-			return failure
+func (e *Engine) probeAndTransfer(ctx context.Context, j *job, source ipc.Source, origin string) *fetch.Failure {
+	for attempt := 1; ; attempt++ {
+		release := e.slots.acquire(ctx, j.record.Spec.JobID, origin, e.files)
+		if release == nil {
+			return nil
 		}
-		timer := time.NewTimer(fetch.Backoff(attempt, failure.After))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return failure
-		case <-timer.C:
+		result, f := probe.Get(ctx, e.client, source, j.record.Spec.ExpectedBytes)
+		until := e.slots.retryAt(origin, f, attempt)
+		if result.Body == nil {
+			release()
+		} else {
+			// Keep the HTTP lease until the original body closes, including
+			// cancellation and failures before the streaming loop starts.
+			body := result.Body
+			closeBody := sync.OnceFunc(func() {
+				body.Close()
+				release()
+			})
+			defer closeBody()
+			result.Body = leasedBody{result.Body, closeBody}
+		}
+		if f == nil {
+			return e.transferReserved(ctx, j, source, origin, result)
+		}
+		e.slots.releaseFile(e.files, origin)
+		if !f.Retry || attempt == fetch.Attempts || !sleepUntil(ctx, until) {
+			return f
 		}
 	}
-	return failure
+}
+
+type leasedBody struct {
+	io.Reader
+	release func()
+}
+
+func (b leasedBody) Close() error {
+	b.release()
+	return nil
+}
+
+func sleepUntil(ctx context.Context, until time.Time) bool {
+	timer := time.NewTimer(time.Until(until))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (e *Engine) retryStream(ctx context.Context, id, origin string, part *partLease, live bool, run func() *fetch.Failure) *fetch.Failure {
+	for attempt := 1; ; attempt++ {
+		var f *fetch.Failure
+		var until time.Time
+		try := func() {
+			f = run()
+			until = e.slots.retryAt(origin, f, attempt)
+		}
+		if live && attempt == 1 {
+			try()
+		} else {
+			e.slots.do(ctx, id, origin, try)
+		}
+		if f == nil || !f.Retry || ctx.Err() != nil || attempt == fetch.Attempts {
+			return f
+		}
+		if err := e.backoff(ctx, part, until); err != nil {
+			return fetch.Fault("IO")
+		}
+	}
+}
+
+const longBackoff = 500 * time.Millisecond
+
+type partLease struct {
+	file       *os.File
+	dir, path  string
+	id, origin string
+	pipeline   *verify.Pipeline
+	held       bool
+	changed    bool
+}
+
+// Only the coordinator calls backoff, after every writer has drained.
+// A long wait also joins the reader before giving up file capacity.
+func (e *Engine) backoff(ctx context.Context, p *partLease, until time.Time) error {
+	if p == nil || p.path == "" || time.Until(until) < longBackoff {
+		sleepUntil(ctx, until)
+		return ctx.Err()
+	}
+	if p.pipeline != nil {
+		p.pipeline.Close()
+		p.pipeline = nil
+	}
+	info, err := p.file.Stat()
+	if err != nil {
+		return err
+	}
+	if err := p.file.Close(); err != nil {
+		return err
+	}
+	p.file = nil
+	p.held = false
+	e.slots.releaseFile(e.files, p.origin)
+	if !sleepUntil(ctx, until) {
+		return ctx.Err()
+	}
+	// Rejoin probe admission so an extended cooldown or a full origin
+	// cannot tie up global file slots. Reopen without holding an HTTP slot.
+	release := e.slots.acquire(ctx, p.id, p.origin, e.files)
+	if release == nil {
+		return ctx.Err()
+	}
+	release()
+	p.held = true
+	file, err := openPart(p.dir, p.path, true)
+	if err != nil {
+		p.changed = true
+		return err
+	}
+	p.file = file
+	err = checkPrivateFile(info, file)
+	p.changed = err != nil
+	return err
+}
+
+func checkPrivateFile(before os.FileInfo, file *os.File) error {
+	after, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !unchangedSource(before, after) {
+		return errors.New("staging file metadata changed")
+	}
+	links, err := linkCount(file, after)
+	if err != nil {
+		return err
+	}
+	if links != 1 {
+		return errSharedPart
+	}
+	return compareIdentity(before, after)
+}
+
+func matchIdentity(before os.FileInfo, stat func() (os.FileInfo, error)) error {
+	after, err := stat()
+	if err != nil {
+		return err
+	}
+	return compareIdentity(before, after)
+}
+
+func compareIdentity(before, after os.FileInfo) error {
+	if !after.Mode().IsRegular() || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return errors.New("staging file changed")
+	}
+	return nil
 }
 
 // Keep object selectors (including query-based IDs), stripping only known
@@ -150,6 +294,25 @@ func resourceKey(spec ipc.Spec, raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Caller holds j.mu. Invalidate durable bits before truncating or replacing staging.
+func (e *Engine) invalidatePart(j *job) error {
+	r := j.record
+	r.Generation++
+	clearRecord(&r)
+	r.Mode, r.Size, r.Phase, r.Error = "unknown", -1, "probing", ""
+	// The old inode must not be reused if removal is interrupted.
+	if err := e.persist(j, &r, nil); err != nil {
+		return err
+	}
+	err := j.disk(func() error { return e.removePart(&r) })
+	j.record = r
+	j.resetProgress()
+	if err != nil {
+		return err
+	}
+	return e.emit(j, true)
+}
+
 func (e *Engine) prepare(ctx context.Context, j *job, file *os.File, result probe.Result, key string) *fetch.Failure {
 	info, err := file.Stat()
 	if err != nil {
@@ -160,125 +323,177 @@ func (e *Engine) prepare(ctx context.Context, j *job, file *os.File, result prob
 	if ctx.Err() != nil {
 		return fetch.Fault("IO")
 	}
-	j.resetAttempts()
 	sameResource := j.record.Spec.ExpectedSHA256 != nil || (key != "" && key == j.record.ResourceKey)
 	sameDate := j.record.LastModified == "" || result.LastModified == "" || j.record.LastModified == result.LastModified
-	resume := sameResource && sameDate && j.record.Mode == "range" && result.Mode == "range" &&
+	resume := !j.discardPart && sameResource && sameDate && j.record.Mode == "range" && result.Mode == "range" &&
 		fetch.EntityTag(result.ETag) && result.ETag == j.record.ETag &&
 		result.Size == j.record.Size && info.Size() == result.Size
+	r := j.record
+	var tombstone *checkpoint.Record
+	// Keep the previous snapshot visible throughout preparation. If a
+	// truncate or the final save fails, install only the durable reset.
+	preparationFailed := func() *fetch.Failure {
+		if tombstone != nil {
+			j.record = *tombstone
+			j.resetProgress()
+		}
+		return fetch.Fault("IO")
+	}
 	if !resume {
-		if len(j.record.Bitmap) != 0 && j.record.ETag != "" {
-			j.record.Generation++
+		// Commit a tombstone first if an older bitmap could otherwise be
+		// replayed against a truncated inode after a crash.
+		if len(r.Bitmap) != 0 {
+			r.Generation++
+			clearRecord(&r)
+			r.Mode, r.Size, r.Phase, r.Error = "unknown", -1, "probing", ""
+			if err := e.persist(j, &r, nil); err != nil {
+				return fetch.Fault("IO")
+			}
+			reset := r
+			tombstone = &reset
+		} else {
+			clearRecord(&r)
 		}
-		e.clear(j)
-		// Invalidate the old durable bitmap before modifying its staging data.
-		if err := e.save(&j.record, nil); err != nil {
-			return fetch.Fault("IO")
-		}
-		length := int64(0)
+		var length int64
 		if result.Mode == "range" {
 			length = result.Size
 		}
-		if err := file.Truncate(length); err != nil {
-			return fetch.Fault("IO")
+		if err := j.disk(func() error { return file.Truncate(length) }); err != nil {
+			return preparationFailed()
 		}
 	}
-	j.record.Mode, j.record.Size = result.Mode, result.Size
+	r.Mode, r.Size, r.Phase, r.Error = result.Mode, result.Size, "downloading", ""
 	if fetch.EntityTag(result.ETag) {
-		j.record.ETag = result.ETag
+		r.ETag = result.ETag
 	}
-	j.record.ResourceKey = key
+	r.ResourceKey = key
 	if result.LastModified != "" {
-		j.record.LastModified = result.LastModified
+		r.LastModified = result.LastModified
+	}
+	if err := e.persist(j, &r, nil); err != nil {
+		return preparationFailed()
+	}
+	j.record = r
+	if !resume {
+		j.discardPart = false
+		j.resetProgress()
+	} else {
+		j.resetAttempts()
 	}
 	j.baseline, j.began = j.bytes, time.Now()
-	if e.phase(j, "downloading", "") != nil {
+	if err := e.emit(j, true); err != nil {
 		return fetch.Fault("IO")
 	}
 	return nil
 }
 
-func (e *Engine) transfer(ctx context.Context, j *job, source ipc.Source, origin string, result probe.Result) *fetch.Failure {
-	// File ownership spans retries, independently of the attempt scheduler.
-	select {
-	case e.files <- struct{}{}:
-	case <-ctx.Done():
+func (e *Engine) transferReserved(ctx context.Context, j *job, source ipc.Source, origin string, result probe.Result) *fetch.Failure {
+	lease := &partLease{id: j.record.Spec.JobID, origin: origin, dir: j.record.SaveDir, held: true}
+	defer func() {
+		if lease.changed {
+			j.mu.Lock()
+			j.discardPart = true
+			j.mu.Unlock()
+		}
+		if lease.pipeline != nil {
+			lease.pipeline.Close()
+		}
+		if lease.file != nil {
+			lease.file.Close()
+		}
+		if lease.held {
+			e.slots.releaseFile(e.files, origin)
+		}
+	}()
+	if ctx.Err() != nil {
 		return nil
 	}
-	defer func() { <-e.files }()
 	part, err := e.partPath(&j.record, true)
 	if err != nil {
 		return fetch.Fault("IO")
 	}
-	file, err := openPart(j.record.SaveDir, part)
+	file, err := openPart(j.record.SaveDir, part, len(j.record.Bitmap) > 0)
+	if errors.Is(err, errSharedPart) || errors.Is(err, fs.ErrNotExist) {
+		j.mu.Lock()
+		err = e.invalidatePart(j)
+		j.mu.Unlock()
+		if err == nil {
+			file, err = openPart(j.record.SaveDir, part, false)
+		}
+	}
 	if err != nil {
 		return fetch.Fault("IO")
 	}
-	defer func() {
-		if file != nil {
-			file.Close()
+	lease.file, lease.path = file, part
+	if len(j.record.Bitmap) == 0 {
+		if err := checkpoint.SyncDir(filepath.Dir(part)); err != nil {
+			return fetch.Fault("IO")
 		}
-	}()
-	if err := checkpoint.SyncDir(filepath.Dir(part)); err != nil {
-		return fetch.Fault("IO")
 	}
-	if failure := e.prepare(ctx, j, file, result, resourceKey(j.record.Spec, source.URL)); failure != nil {
+	finalURL := result.FinalURL
+	if finalURL == "" {
+		finalURL = source.URL
+	}
+	if failure := e.prepare(ctx, j, file, result, resourceKey(j.record.Spec, finalURL)); failure != nil {
 		return failure
 	}
 
 	var failure *fetch.Failure
-	var pipeline *verify.Pipeline
 	size := result.Size
 	if result.Mode == "range" {
-		pipeline = verify.Start(ctx, file)
-		failure = e.ranges(ctx, j, source, origin, file, result, pipeline)
+		// A resumed probe may omit a previously observed validator.
+		result.LastModified = j.record.LastModified
+		lease.pipeline = verify.Start(ctx, file)
+		failure = e.ranges(ctx, j, source, origin, lease, result, rangeWindow{limit: jobLimit})
 	} else {
-		size, pipeline, failure = e.stream(ctx, j, source, origin, file, size)
-	}
-	if pipeline != nil {
-		defer pipeline.Close()
+		size, lease.pipeline, failure = e.stream(ctx, j, source, origin, lease, size, result.Body)
 	}
 	if failure != nil || ctx.Err() != nil {
 		return failure
 	}
-	if err := file.Sync(); err != nil {
+	file = lease.file
+	// Nonempty ranges have already synced every write before marking it.
+	if result.Mode != "range" || size == 0 {
+		if err := file.Sync(); err != nil {
+			return fetch.Fault("IO")
+		}
+	}
+	before, err := file.Stat()
+	if err != nil || before.Size() != size {
 		return fetch.Fault("IO")
 	}
-
 	j.mu.Lock()
-	j.record.Size = size
-	phaseErr := e.phase(j, "verifying", "")
+	r := j.record
+	r.Size, r.Phase = size, "verifying"
+	phaseErr := e.transition(j, r, false)
 	j.mu.Unlock()
 	if phaseErr != nil {
 		return fetch.Fault("IO")
 	}
 	// The file slot bounds the lifetime of the reader independently of HTTP
 	// scheduling. Only the remaining contiguous tail needs hashing here.
-	digest, err := pipeline.Finish(size)
+	digest, err := lease.pipeline.Finish(size)
 	if ctx.Err() != nil {
 		return nil
 	}
 	if err != nil {
 		return fetch.Fault("IO")
 	}
-	if info, err := file.Stat(); err != nil || info.Size() != size {
+	if checkPrivateFile(before, file) != nil {
+		lease.changed = true
 		return fetch.Fault("IO")
 	}
 	if expected := j.record.Spec.ExpectedSHA256; expected != nil && digest != *expected {
 		return fetch.Fault("HASH_MISMATCH")
 	}
-	err = file.Close()
-	file = nil
-	if err != nil {
-		return fetch.Fault("IO")
-	}
-	return e.publish(ctx, j, digest)
+	return e.publishVerified(ctx, j, digest, file, before)
 }
 
-func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin string, file *os.File, size int64) (int64, *verify.Pipeline, *fetch.Failure) {
+func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin string, part *partLease, size int64, body io.ReadCloser) (int64, *verify.Pipeline, *fetch.Failure) {
 	var received int64
 	var pipeline *verify.Pipeline
-	failure := e.retry(ctx, j.record.Spec.JobID, origin, func() *fetch.Failure {
+	failure := e.retryStream(ctx, j.record.Spec.JobID, origin, part, body != nil, func() *fetch.Failure {
+		file := part.file
 		now := time.Now()
 		j.mu.Lock()
 		j.bytes, j.baseline, j.began = 0, 0, now
@@ -290,7 +505,7 @@ func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin s
 		var emitErr error
 		pipeline = verify.Start(ctx, file)
 		var prefix int64
-		received, failure = fetch.Stream(attempt, e.client, source, file, size, func(bytes int64) {
+		progress := func(bytes int64) {
 			if bytes-prefix >= fetch.ChunkSize {
 				pipeline.Advance(bytes)
 				prefix = bytes
@@ -306,7 +521,14 @@ func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin s
 				cancel()
 			}
 			j.mu.Unlock()
-		})
+		}
+		if body != nil {
+			received, failure = fetch.StreamBody(attempt, file, body, size, progress)
+			body.Close()
+			body = nil
+		} else {
+			received, failure = fetch.Stream(attempt, e.client, source, file, size, progress)
+		}
 		if failure != nil || emitErr != nil {
 			// The next attempt truncates the file and starts at byte zero.
 			pipeline.Close()
@@ -325,9 +547,7 @@ func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin s
 	return received, pipeline, failure
 }
 
-func (e *Engine) publish(ctx context.Context, j *job, digest string) *fetch.Failure {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+func (e *Engine) publishVerified(ctx context.Context, j *job, digest string, file *os.File, verified os.FileInfo) *fetch.Failure {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -339,33 +559,77 @@ func (e *Engine) publish(ctx context.Context, j *job, digest string) *fetch.Fail
 	if err != nil {
 		return fetch.Fault("IO")
 	}
-	for collision := 0; collision < 10_000; collision++ {
-		if ctx.Err() != nil {
+	pins, err := pinPublication(j.record.SaveDir, part, dir, verified)
+	if err != nil {
+		return fetch.Fault("IO")
+	}
+	defer pins.close()
+	pins.file = file
+	if err := matchIdentity(verified, file.Stat); err != nil {
+		return fetch.Fault("IO")
+	}
+	// Windows opens the same identity with DELETE access for the rename.
+	if runtime.GOOS == "windows" && file.Close() != nil {
+		return fetch.Fault("IO")
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for collision := 0; collision < 10000; {
+		intent := j.record
+		err := j.disk(func() error {
+			for collision < 10000 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				name := verify.Candidate(intent.Spec.FileName, collision)
+				collision++
+				if _, err := pins.root.Lstat(filepath.Join(pins.to, name)); err == nil {
+					continue
+				} else if !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+				intent.Digest, intent.PublishName, intent.MovePending = digest, name, false
+				return nil
+			}
+			return fs.ErrExist
+		})
+		if ctx.Err() != nil || j.stop != "" {
 			return nil
 		}
-		name := verify.Candidate(j.record.Spec.FileName, collision)
-		dst := filepath.Join(dir, name)
-		// Skip occupied names cheaply. The actual link/move is exclusive.
-		if _, err := os.Lstat(dst); err == nil {
-			continue
-		} else if !errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrExist) {
+			return fetch.Fault("CONFLICT")
+		}
+		if err != nil || e.persist(j, &intent, nil) != nil {
 			return fetch.Fault("IO")
 		}
-		intent := j.record
-		intent.Digest, intent.PublishName, intent.MovePending = digest, name, false
-		if err := e.persist(j, &intent, nil); err != nil {
-			return fetch.Fault("IO")
+		if ctx.Err() != nil || j.stop != "" {
+			// The intent is durable but no link has been attempted. Retain
+			// its sequence reservation when the control commits its next state.
+			j.record.SequenceEnd = intent.SequenceEnd
+			return nil
 		}
 		j.record = intent
-		err := e.publishCandidate(&j.record, part, dst)
+		dst := filepath.Join(dir, intent.PublishName)
+		err = j.disk(func() error {
+			if err := pins.commit(ctx, e, &intent, dst); err != nil {
+				return err
+			}
+			if err := e.syncPublication(part, dir, intent.MovePending); err != nil {
+				return err
+			}
+			return pins.checkTarget(intent.PublishName)
+		})
+		j.record = intent
 		if errors.Is(err, fs.ErrExist) {
-			j.record.Digest, j.record.PublishName, j.record.MovePending = "", "", false
+			cleared := intent
+			cleared.Digest, cleared.PublishName, cleared.MovePending = "", "", false
+			if e.persist(j, &cleared, nil) != nil {
+				return fetch.Fault("IO")
+			}
+			j.record = cleared
 			continue
 		}
-		if err != nil || e.syncPublication(part, dir, j.record.MovePending) != nil {
-			return fetch.Fault("IO")
-		}
-		if err := e.complete(j); err != nil {
+		if err != nil || e.complete(j) != nil {
 			return fetch.Fault("IO")
 		}
 		return nil
@@ -383,11 +647,12 @@ func (e *Engine) complete(j *job) error {
 	if err := e.persist(j, &r, nil); err != nil {
 		return err
 	}
+	// Published makes interrupted cleanup idempotent on startup.
+	_ = j.disk(func() error { return e.removePart(&r) })
 	j.record = r
 	j.bytes = r.Size
 	if r.Mode == "range" {
 		j.committed = fetch.Count(r.Size)
 	}
-	e.remove(j) // Published makes interrupted cleanup idempotent on startup.
 	return e.emit(j, true)
 }

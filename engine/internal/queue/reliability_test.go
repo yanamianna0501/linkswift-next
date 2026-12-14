@@ -115,12 +115,13 @@ func TestSequenceAndRecoveryIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		j := e.jobs[testID]
-		if j == nil || j.seq != seq+1 || j.record.SequenceEnd <= j.seq {
+		var reply ipc.Reply
+		session := e.NewSession(func(v ipc.Envelope) { reply = v.(ipc.Reply) })
+		session.Handle(ipc.Request{Op: "get", JobID: testID})
+		if !reply.OK || reply.Snapshot.Seq != seq+1 || j.record.SequenceEnd <= j.seq {
 			t.Fatal("reused reservation", j)
 		}
 		seq = j.record.SequenceEnd
-		var reply ipc.Reply
-		session := e.NewSession(func(v ipc.Envelope) { reply = v.(ipc.Reply) })
 		for _, id := range []string{otherID, corrupt} {
 			session.Handle(ipc.Request{Op: "get", JobID: id})
 			if reply.Error != "IO" {
@@ -138,9 +139,11 @@ func TestReservationFailure(t *testing.T) {
 	e := testEngine(t)
 	r := paused(testID, e.output)
 	j := newJob(r, r.SequenceEnd)
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	injected := errors.New("checkpoint failed")
 	e.save = func(*checkpoint.Record, *os.File) error { return injected }
-	if err := e.emit(j, true); !errors.Is(err, injected) {
+	if err := e.emit(j, true); !errors.Is(err, injected) || !j.unreserved {
 		t.Fatal(err)
 	}
 	if err := e.phase(j, "queued", ""); !errors.Is(err, injected) {
@@ -234,7 +237,7 @@ func TestIndependentJobsAndFileLimit(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if failure := e.transfer(ctx, other, ipc.Source{}, "", probe.Result{}); failure != nil {
+	if failure := e.probeAndTransfer(ctx, other, ipc.Source{}, ""); failure != nil {
 		t.Fatal(failure)
 	}
 	part, err := e.partPath(&other.record, false)
@@ -265,6 +268,74 @@ func TestPruneOnlyTerminalHistory(t *testing.T) {
 	r, err := e.store.Load()
 	if err != nil || len(r) != 1 || r[0].Spec.JobID != otherID || e.jobs[testID] != nil {
 		t.Fatal(err, r)
+	}
+}
+
+func TestResumeReplacesHardLinkedPart(t *testing.T) {
+	for _, original := range []string{"user data", "X"} {
+		t.Run(original, func(t *testing.T) {
+			e := testEngine(t)
+			source := ipc.Source{URL: "https://example.org/object"}
+			r := paused(testID, e.output)
+			r.ResourceKey = resourceKey(r.Spec, source.URL)
+			r.Mark(0)
+			part, err := e.partPath(&r, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(part, []byte("!"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.store.Save(&r, nil); err != nil {
+				t.Fatal(err)
+			}
+			user := filepath.Join(e.output, "user.txt")
+			if err := os.WriteFile(user, []byte(original), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(part); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(user, part); err != nil {
+				t.Fatal(err)
+			}
+			invalidated := false
+			e.save = func(record *checkpoint.Record, f *os.File) error {
+				if !invalidated && len(record.Bitmap) == 0 {
+					staged, err := os.Stat(part)
+					other, userErr := os.Stat(user)
+					if err != nil || userErr != nil || !os.SameFile(staged, other) {
+						t.Error("staging replaced before bitmap invalidation")
+					}
+					invalidated = true
+				}
+				return e.store.Save(record, f)
+			}
+			e.client.Transport = testTransport(func(*http.Request) (*http.Response, error) {
+				res := partialResponse(0, 0, 1, io.NopCloser(strings.NewReader("!")))
+				res.Header.Set("ETag", r.ETag)
+				return res, nil
+			})
+			j := newJob(r, 1)
+			j.recount()
+			j.mu.Lock()
+			code := e.resume(j, source)
+			run := j.result
+			j.mu.Unlock()
+			if code != "" {
+				t.Fatal(code)
+			}
+			receive(t, run.done)
+			if data, err := os.ReadFile(user); err != nil || string(data) != original {
+				t.Fatal("user file changed", string(data), err)
+			}
+			if !invalidated || run.snapshot.Phase != "completed" {
+				t.Fatal("did not restart safely", run.snapshot)
+			}
+			if data, err := os.ReadFile(filepath.Join(e.output, r.Spec.FileName)); err != nil || string(data) != "!" {
+				t.Fatal("incorrect download", string(data), err)
+			}
+		})
 	}
 }
 
@@ -342,5 +413,321 @@ func TestSignedResumeThroughPublication(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(output, r.Spec.FileName))
 	if err != nil || int64(len(data)) != r.Size || string(data[:5]) != "first" || data[len(data)-1] != '!' {
 		t.Fatal("published data mismatch", err)
+	}
+}
+
+func TestTerminalHistoryLazyReservation(t *testing.T) {
+	state, output := t.TempDir(), t.TempDir()
+	store, err := checkpoint.Open(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{testID, otherID}
+	for _, id := range ids {
+		r := paused(id, output)
+		r.Phase = "canceled"
+		if id == testID {
+			r.Phase, r.Published, r.Digest, r.PublishName, r.Size = "completed", true, testDigest, "file.bin", 0
+		}
+		if err := store.Save(&r, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	last := make(map[string]ipc.UInt)
+	for round := range 5 {
+		files := map[string]os.FileInfo{}
+		for _, id := range ids {
+			files[id], err = os.Stat(filepath.Join(state, id+".json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		e, err := Open(state, output)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reply ipc.Reply
+		s := e.NewSession(func(v ipc.Envelope) { reply = v.(ipc.Reply) })
+		for _, id := range ids {
+			info, err := os.Stat(filepath.Join(state, id+".json"))
+			if err != nil || !os.SameFile(files[id], info) {
+				t.Fatal("checkpoint replaced at startup", id, err)
+			}
+			// No RPC before the next restart.
+			if round == 1 {
+				continue
+			}
+			s.Handle(ipc.Request{Op: "subscribe", JobID: id})
+			if !reply.OK || reply.Snapshot.Seq <= last[id] {
+				t.Fatal("sequence reused", reply)
+			}
+			last[id] = reply.Snapshot.Seq
+			s.Handle(ipc.Request{Op: "get", JobID: id})
+			if reply.Snapshot.Seq != last[id] {
+				t.Fatal("read consumed another reservation")
+			}
+		}
+		s.Close()
+		if err := e.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSourceChangedRestart(t *testing.T) {
+	state, dir := t.TempDir(), t.TempDir()
+	e, err := Open(state, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := paused(testID, e.output)
+	r.Phase = "downloading"
+	r.Mark(0)
+	j := newJob(r, 1)
+	j.recount()
+	j.mu.Lock()
+	err = e.invalidatePart(j)
+	j.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := e.store.Load()
+	if err != nil || len(records) != 1 || records[0].Mode != "unknown" || records[0].Phase != "probing" || records[0].Generation != 1 || records[0].Has(0) {
+		t.Fatal(records, err)
+	}
+	if err = e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e, err = Open(state, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	got := e.jobs[testID]
+	if got == nil || got.record.Phase != "needs_source" || got.bytes != 0 {
+		t.Fatal(got)
+	}
+}
+
+func TestFailedRecordTransactionsAndReservationRecovery(t *testing.T) {
+	e := testEngine(t)
+	r := paused(testID, e.output)
+	r.Mark(0)
+	if err := e.store.Save(&r, nil); err != nil {
+		t.Fatal(err)
+	}
+	j := newJob(r, r.SequenceEnd)
+	j.recount()
+	e.jobs[testID] = j
+	e.save = func(*checkpoint.Record, *os.File) error { return errors.New("disk unavailable") }
+	j.mu.Lock()
+	if e.invalidatePart(j) == nil || e.stopJob(j, "canceled") == nil || j.bytes != 1 || j.committed != 1 || !j.record.Has(0) || j.record.Generation != 0 || j.seq != r.SequenceEnd || !j.unreserved {
+		t.Fatal(j.record)
+	}
+	j.mu.Unlock()
+	var reply ipc.Reply
+	s := e.NewSession(func(v ipc.Envelope) { reply = v.(ipc.Reply) })
+	defer s.Close()
+	req := ipc.Request{Op: "get", JobID: testID}
+	s.Handle(req)
+	if reply.Error != "IO" {
+		t.Fatal(reply)
+	}
+	e.save = e.store.Save
+	s.Handle(req)
+	if !reply.OK || j.unreserved || reply.Snapshot.Seq != r.SequenceEnd+1 || j.record.SequenceEnd <= j.seq {
+		t.Fatal(reply)
+	}
+}
+
+func TestProbe200HandsOffOneShotBody(t *testing.T) {
+	e := testEngine(t)
+	j := newJob(paused(testID, e.output), 1)
+	calls, closes := 0, 0
+	e.client.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.Header.Get("Range") != "bytes=0-0" {
+			t.Error("unnecessary GET")
+		}
+		return &http.Response{StatusCode: 200, ContentLength: 3, Body: trackedBody{strings.NewReader("abc"), func() { closes++ }}}, nil
+	})
+	if f := e.run(t.Context(), j, ipc.Source{URL: "https://example.org/"}); f != nil {
+		t.Fatal(f)
+	}
+	data, err := os.ReadFile(filepath.Join(e.output, j.record.Spec.FileName))
+	if err != nil || string(data) != "abc" || calls != 1 || closes != 1 || e.slots.active != 0 || len(e.files) != 0 {
+		t.Fatal(calls, closes, string(data), err)
+	}
+}
+
+func TestBackoffReleasesAndRevalidatesFile(t *testing.T) {
+	e := testEngine(t)
+	r := paused(testID, e.output)
+	path, err := e.partPath(&r, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := openPart(e.output, path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &partLease{file: f, dir: e.output, path: path}
+	e.files = make(chan struct{}, 1)
+	e.files <- struct{}{}
+	done := make(chan error, 1)
+	go func() { done <- e.backoff(t.Context(), p, time.Now().Add(700*time.Millisecond)) }()
+	select {
+	case e.files <- struct{}{}:
+	case <-time.After(2 * time.Second):
+		t.Fatal("backoff held file capacity")
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.slots.releaseFile(e.files, "")
+	if err := receive(t, done); err == nil {
+		t.Fatal("replacement accepted")
+	}
+	if p.file != nil {
+		p.file.Close()
+		e.slots.releaseFile(e.files, "")
+	}
+}
+
+func TestRangeBackoffResumesVerificationAndReleasesSlots(t *testing.T) {
+	for _, cancelDuringWait := range []bool{false, true} {
+		name := "resume"
+		if cancelDuringWait {
+			name = "cancel"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := testEngine(t)
+			e.files = make(chan struct{}, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			j := newJob(paused(testID, e.output), 1)
+			source := ipc.Source{URL: "https://example.org/file"}
+			limited := make(chan struct{})
+			calls := 0
+			e.client.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 2 {
+					close(limited)
+					return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"2"}}, Body: http.NoBody}, nil
+				}
+				res := partialResponse(0, 0, 1, io.NopCloser(strings.NewReader("x")))
+				res.Header.Set("ETag", `"v"`)
+				return res, nil
+			})
+			done := make(chan *fetch.Failure, 1)
+			go func() { done <- e.run(ctx, j, source) }()
+			receive(t, limited)
+			select {
+			case e.files <- struct{}{}:
+			case <-ctx.Done():
+				t.Fatal("origin held the only file slot throughout backoff")
+			}
+			if cancelDuringWait {
+				cancel()
+			}
+			e.slots.releaseFile(e.files, "")
+			failure := receive(t, done)
+			if !cancelDuringWait && (failure != nil || !j.record.Published || calls != 3) {
+				t.Fatal("retry did not publish", failure, j.record.Phase, calls)
+			}
+			e.slots.mu.Lock()
+			defer e.slots.mu.Unlock()
+			if e.slots.active != 0 || len(e.files) != 0 || len(e.slots.fileUsers) != 0 || len(e.slots.pending) != 0 {
+				t.Fatal("leaked scheduler capacity", e.slots.active, len(e.files), e.slots.fileUsers)
+			}
+		})
+	}
+}
+
+func TestFailedHistoryDeleteRetainsJob(t *testing.T) {
+	state := t.TempDir()
+	e, err := Open(state, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	r := paused(testID, e.output)
+	r.Phase = "canceled"
+	j := newJob(r, 1)
+	e.jobs[testID] = j
+	e.remember(j)
+	// A nonempty directory fails removal even for a privileged test process.
+	path := filepath.Join(state, testID+".json")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(path, "child")
+	if err := os.WriteFile(child, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.PruneHistory(0); err == nil {
+		t.Fatal("expected delete error")
+	}
+	var reply ipc.Reply
+	s := e.NewSession(func(v ipc.Envelope) { reply = v.(ipc.Reply) })
+	defer s.Close()
+	req := ipc.Request{Op: "get", JobID: testID}
+	s.Handle(req)
+	if !reply.OK || reply.Snapshot.Phase != "canceled" || len(e.history) != 1 {
+		t.Fatal("lost history during failed delete", reply)
+	}
+	if err := os.Remove(child); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.PruneHistory(0); err != nil {
+		t.Fatal(err)
+	}
+	s.Handle(req)
+	if reply.Error != "NOT_FOUND" || len(e.history) != 0 {
+		t.Fatal("deleted history still visible", reply)
+	}
+}
+
+func TestPrepareKeepsResetPrivateUntilSave(t *testing.T) {
+	e := testEngine(t)
+	r := paused(testID, e.output)
+	r.Phase = "probing"
+	r.Mark(0)
+	j := newJob(r, 1)
+	j.recount()
+	file, err := os.CreateTemp(e.output, "part")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := file.Truncate(1); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	e.save = func(next *checkpoint.Record, f *os.File) error {
+		calls++
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		if !j.record.Has(0) || j.committed != 1 || j.bytes != 1 || j.seq != 1 {
+			t.Error("exposed incomplete preparation")
+		}
+		if next.Phase == "downloading" {
+			return errors.New("disk full")
+		}
+		return e.store.Save(next, f)
+	}
+	f := e.prepare(t.Context(), j, file, probe.Result{Mode: "range", Size: 2, ETag: `"new"`}, "")
+	if f == nil || f.Code != "IO" || calls != 2 || j.record.Mode != "unknown" || j.committed != 0 || j.bytes != 0 {
+		t.Fatal("did not fall back to durable reset", f, calls, j.snapshot())
+	}
+	records, err := e.store.Load()
+	if err != nil || len(records) != 1 || records[0].Generation != j.record.Generation || records[0].Has(0) {
+		t.Fatal("invalid reset checkpoint", err, records)
 	}
 }

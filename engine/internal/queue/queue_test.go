@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/linkswift/linkswift-next/engine/internal/checkpoint"
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
@@ -154,7 +155,7 @@ func TestSubmitRejectsInvalidDestinations(t *testing.T) {
 		{e.output + "/../outside", "", "INVALID"},
 		{"", "Course/../outside", "INVALID"},
 		{"", "Course\\NUL.txt", "INVALID"},
-		{"", ".linkswift-parts/overlap", "IO"},
+		{"", ".linkswift-parts/overlap", "INVALID"},
 		{file, "", "IO"},
 	} {
 		spec := ipc.Spec{JobID: testID, FileName: "file.bin", SaveDir: tc.root, RelativePath: tc.relative}
@@ -244,8 +245,13 @@ func TestPausedJobsResumeToTheirOriginalDirectories(t *testing.T) {
 	for _, spec := range specs {
 		request(s, ipc.Request{Op: "submit", Spec: &spec, Source: &src})
 		request(s, ipc.Request{Op: "pause", JobID: spec.JobID})
-		if reply.Snapshot.Phase != "paused" {
-			t.Fatalf("pause returned phase %q", reply.Snapshot.Phase)
+		deadline := time.Now().Add(5 * time.Second)
+		for reply.Snapshot.Phase != "paused" {
+			if time.Now().After(deadline) {
+				t.Fatalf("pause stalled in %q", reply.Snapshot.Phase)
+			}
+			time.Sleep(time.Millisecond)
+			request(s, ipc.Request{Op: "get", JobID: spec.JobID})
 		}
 	}
 	s.Close()

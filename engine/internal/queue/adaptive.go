@@ -63,11 +63,11 @@ func (w *rangeWindow) observe(bytes int64, elapsed, latency time.Duration) {
 
 // Target roughly one second per request, retaining enough work for two
 // parallel waves. Probe at 4 MiB and return to small requests under pressure.
-func (w *rangeWindow) width(count int64) int64 {
+func (w *rangeWindow) width(unclaimed int64) int64 {
 	if w.limit < jobLimit || w.good < jobLimit {
 		return 1
 	}
-	capacity := min(maxRangeChunks, count/(2*jobLimit))
+	capacity := min(maxRangeChunks, unclaimed/(2*jobLimit))
 	width := int64(1)
 	for width*2 <= capacity && float64(width*2*fetch.ChunkSize) <= w.rate {
 		width *= 2

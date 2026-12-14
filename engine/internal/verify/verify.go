@@ -91,7 +91,7 @@ func Linked(part, destination string) (bool, error) {
 	return os.SameFile(staged, target), nil
 }
 
-// MatchesFile confirms a moved publication after a crash interrupted its checkpoint.
+// MatchesFile confirms a linked or moved publication after a crash interrupted its checkpoint.
 func MatchesFile(ctx context.Context, path string, size int64, digest string) (bool, error) {
 	entry, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -119,5 +119,14 @@ func MatchesFile(ctx context.Context, path string, size int64, digest string) (b
 		return false, nil
 	}
 	actual, err := SHA256(ctx, file, size)
-	return actual == digest, err
+	if err != nil || actual != digest {
+		return false, err
+	}
+	// A rename or truncation during hashing also invalidates recovery.
+	after, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil && os.SameFile(opened, after) && after.Size() == size &&
+		after.ModTime().Equal(opened.ModTime()), err
 }

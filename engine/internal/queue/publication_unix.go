@@ -4,6 +4,8 @@ package queue
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"syscall"
 	"unsafe"
 )
@@ -13,7 +15,17 @@ func unsupportedLink(err error) bool {
 		errors.Is(err, syscall.EXDEV) || errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EPERM)
 }
 
-func renameAtExclusive(trap uintptr, atCwd int, flag uintptr, src, dst string) error {
+func safeDir(info os.FileInfo) bool { return info.IsDir() && info.Mode()&os.ModeSymlink == 0 }
+
+func (p *publication) link(name string) error {
+	return p.linkAt(filepath.Base(p.part), name)
+}
+
+func (p *publication) move(name string) error {
+	return moveAt(p.src.Fd(), p.dst.Fd(), filepath.Base(p.part), name)
+}
+
+func relativeOp(trap, srcDir, dstDir, flag uintptr, src, dst string) error {
 	from, err := syscall.BytePtrFromString(src)
 	if err != nil {
 		return err
@@ -22,8 +34,8 @@ func renameAtExclusive(trap uintptr, atCwd int, flag uintptr, src, dst string) e
 	if err != nil {
 		return err
 	}
-	_, _, errno := syscall.Syscall6(trap, uintptr(atCwd), uintptr(unsafe.Pointer(from)),
-		uintptr(atCwd), uintptr(unsafe.Pointer(to)), flag, 0)
+	_, _, errno := syscall.Syscall6(trap, srcDir, uintptr(unsafe.Pointer(from)),
+		dstDir, uintptr(unsafe.Pointer(to)), flag, 0)
 	if errno != 0 {
 		return errno
 	}

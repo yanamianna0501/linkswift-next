@@ -4,7 +4,9 @@ import (
 	"container/list"
 	"context"
 	"sync"
+	"time"
 
+	"github.com/linkswift/linkswift-next/engine/internal/fetch"
 	"github.com/linkswift/linkswift-next/engine/internal/policy"
 )
 
@@ -14,121 +16,269 @@ const (
 )
 
 type attempt struct {
-	ctx    context.Context
-	origin string
-	run    func()
-	done   chan struct{}
+	origin  string
+	files   chan struct{}
+	granted chan struct{}
 }
 
 type readyJob struct {
 	id       string
 	attempts []*attempt
+	queue    *list.List
 }
 
-// scheduler grants a slot for one attempt and releases it before waking the
-// caller. A retry can therefore wait outside all three concurrency limits.
+// Only runnable jobs rotate through ready. Each blocked group is linked
+// once and promoted when the corresponding resource becomes available.
 type scheduler struct {
-	mu      sync.Mutex
-	ready   list.List
-	pending map[string]*list.Element
-	jobs    map[string]int
-	origins map[string]int
-	active  int
+	mu                               sync.Mutex
+	ready, waitingFiles, waitingJobs list.List
+	blocked, waitingOriginFiles      map[string]*list.List
+	fileUsers                        map[string]int
+	cooldown                         map[string]time.Time
+	pending                          map[string]*list.Element
+	jobs, origins                    map[string]int
+	active                           int
 }
 
 func newScheduler() *scheduler {
 	return &scheduler{
-		pending: make(map[string]*list.Element),
-		jobs:    make(map[string]int),
-		origins: make(map[string]int),
+		pending:            make(map[string]*list.Element),
+		jobs:               make(map[string]int),
+		origins:            make(map[string]int),
+		blocked:            make(map[string]*list.List),
+		waitingOriginFiles: make(map[string]*list.List),
+		fileUsers:          make(map[string]int),
+		cooldown:           make(map[string]time.Time),
 	}
 }
 
 func (s *scheduler) do(ctx context.Context, job, origin string, run func()) {
-	task := &attempt{ctx: ctx, origin: origin, run: run, done: make(chan struct{})}
-	s.mu.Lock()
-	entry := s.pending[job]
-	if entry == nil {
-		entry = s.ready.PushBack(&readyJob{id: job})
-		s.pending[job] = entry
-	}
-	group := entry.Value.(*readyJob)
-	group.attempts = append(group.attempts, task)
-	s.dispatch()
-	s.mu.Unlock()
-
-	select {
-	case <-task.done:
-		return
-	case <-ctx.Done():
-	}
-	s.mu.Lock()
-	if entry = s.pending[job]; entry != nil {
-		group = entry.Value.(*readyJob)
-		for index, pending := range group.attempts {
-			if pending == task {
-				s.remove(entry, index)
-				close(task.done)
-				break
-			}
+	if release := s.acquire(ctx, job, origin, nil); release != nil {
+		defer release()
+		if ctx.Err() == nil {
+			run()
 		}
 	}
-	s.dispatch()
-	s.mu.Unlock()
-	<-task.done // A caller may close or truncate a file only once its attempt drains.
 }
 
-func (s *scheduler) remove(entry *list.Element, index int) {
-	job := entry.Value.(*readyJob)
-	copy(job.attempts[index:], job.attempts[index+1:])
-	job.attempts[len(job.attempts)-1] = nil
-	job.attempts = job.attempts[:len(job.attempts)-1]
-	if len(job.attempts) == 0 {
-		delete(s.pending, job.id)
-		s.ready.Remove(entry)
+// A probe reserves file capacity atomically with HTTP admission so a live
+// 200 response never waits behind jobs that still need the HTTP slots.
+func (s *scheduler) acquire(ctx context.Context, job, origin string, files chan struct{}) func() {
+	if ctx.Err() != nil {
+		return nil
 	}
+	task := &attempt{origin: origin, files: files, granted: make(chan struct{})}
+	s.mu.Lock()
+	var g *readyJob
+	if entry := s.pending[job]; entry != nil {
+		g = entry.Value.(*readyJob)
+	} else {
+		g = &readyJob{id: job}
+	}
+	g.attempts = append(g.attempts, task)
+	if len(g.attempts) == 1 {
+		s.queue(g)
+	}
+	s.dispatch()
+	s.mu.Unlock()
+	select {
+	case <-task.granted:
+	case <-ctx.Done():
+		s.mu.Lock()
+		for i, t := range g.attempts {
+			if t == task {
+				if i == 0 {
+					s.unlink(g)
+				}
+				g.attempts = append(g.attempts[:i], g.attempts[i+1:]...)
+				if i == 0 {
+					s.queue(g)
+					// This group may already have been promoted, without
+					// consuming the capacity that woke it.
+					s.wakeOrigin(origin)
+					s.wakeOriginFile(origin)
+				}
+				s.dispatch()
+				s.mu.Unlock()
+				return nil
+			}
+		}
+		s.mu.Unlock()
+	}
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		decrement(s.jobs, job)
+		decrement(s.origins, origin)
+		s.active--
+		if entry := s.pending[job]; entry != nil {
+			group := entry.Value.(*readyJob)
+			if group.queue == &s.waitingJobs {
+				s.unlink(group)
+				s.queue(group)
+			}
+		}
+		s.wakeOrigin(origin)
+		s.dispatch()
+	}
+}
+
+func (s *scheduler) unlink(g *readyJob) {
+	g.queue.Remove(s.pending[g.id])
+	delete(s.pending, g.id)
+	origin := g.attempts[0].origin
+	if g.queue.Len() == 0 && g.queue == s.waitingOriginFiles[origin] {
+		delete(s.waitingOriginFiles, origin)
+	}
+	if g.queue.Len() == 0 && g.queue == s.blocked[origin] {
+		delete(s.blocked, origin)
+	}
+}
+
+func (s *scheduler) saturated(origin string) bool {
+	return origin != "" && (s.origins[origin] >= policy.PerOrigin || time.Now().Before(s.cooldown[origin]))
+}
+
+func (s *scheduler) queue(g *readyJob) {
+	if len(g.attempts) == 0 {
+		return
+	}
+	t := g.attempts[0]
+	switch {
+	case s.jobs[g.id] >= jobLimit:
+		g.queue = &s.waitingJobs
+	case t.files != nil && s.fileUsers[t.origin] >= policy.PerOrigin:
+		// One saturated origin must leave room for other origins even
+		// when all its range workers are waiting for the same cooldown.
+		if s.waitingOriginFiles[t.origin] == nil {
+			s.waitingOriginFiles[t.origin] = new(list.List)
+		}
+		g.queue = s.waitingOriginFiles[t.origin]
+	case s.saturated(t.origin):
+		if s.blocked[t.origin] == nil {
+			s.blocked[t.origin] = new(list.List)
+		}
+		g.queue = s.blocked[t.origin]
+	case t.files != nil && len(t.files) == cap(t.files):
+		g.queue = &s.waitingFiles
+	default:
+		g.queue = &s.ready
+	}
+	s.pending[g.id] = g.queue.PushBack(g)
+}
+
+func (s *scheduler) wakeOrigin(origin string) {
+	if s.saturated(origin) {
+		return
+	}
+	q := s.blocked[origin]
+	for n := policy.PerOrigin - s.origins[origin]; n > 0 && q != nil && q.Len() > 0; {
+		g := q.Front().Value.(*readyJob)
+		s.unlink(g)
+		s.queue(g)
+		if g.queue == &s.ready {
+			n--
+		}
+	}
+}
+
+func (s *scheduler) wakeOriginFile(origin string) {
+	if q := s.waitingOriginFiles[origin]; q != nil && s.fileUsers[origin] < policy.PerOrigin {
+		g := q.Front().Value.(*readyJob)
+		s.unlink(g)
+		s.queue(g)
+	}
+}
+
+func (s *scheduler) releaseFile(files chan struct{}, origin string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	<-files
+	if origin != "" {
+		decrement(s.fileUsers, origin)
+	}
+	// Give existing global file waiters priority over a fresh probe
+	// from the origin that just released a slot.
+	s.dispatch()
+	s.wakeOriginFile(origin)
+	s.dispatch()
 }
 
 func (s *scheduler) dispatch() {
-	for skipped := 0; s.active < globalLimit && skipped < s.ready.Len(); {
-		entry := s.ready.Front()
-		group := entry.Value.(*readyJob)
-		task := group.attempts[0]
-		switch {
-		case task.ctx.Err() != nil:
-			s.remove(entry, 0)
-			close(task.done)
-			skipped = 0
-		case s.jobs[group.id] >= jobLimit || task.origin != "" && s.origins[task.origin] >= policy.PerOrigin:
-			s.ready.MoveToBack(entry)
-			skipped++
-		default:
-			s.ready.MoveToBack(entry)
-			s.remove(entry, 0)
-			s.jobs[group.id]++
-			s.origins[task.origin]++
-			s.active++
-			skipped = 0
-			go s.run(group.id, task)
+	for s.active < globalLimit {
+		// Check file waiters at dispatch time. A promoted probe might have
+		// been canceled or become rate limited before it could take a slot.
+		if front := s.waitingFiles.Front(); front != nil {
+			g := front.Value.(*readyJob)
+			files := g.attempts[0].files
+			if len(files) < cap(files) {
+				s.unlink(g)
+				s.queue(g)
+				if g.queue != &s.ready {
+					continue
+				}
+			}
 		}
+		if s.ready.Len() == 0 {
+			return
+		}
+		g := s.ready.Front().Value.(*readyJob)
+		t := g.attempts[0]
+		s.unlink(g)
+		if s.saturated(t.origin) || s.jobs[g.id] >= jobLimit || t.files != nil && s.fileUsers[t.origin] >= policy.PerOrigin {
+			s.queue(g)
+			continue
+		}
+		if t.files != nil {
+			select {
+			case t.files <- struct{}{}:
+				if t.origin != "" {
+					s.fileUsers[t.origin]++
+				}
+			default:
+				s.queue(g)
+				continue
+			}
+		}
+		s.jobs[g.id]++
+		s.origins[t.origin]++
+		s.active++
+		g.attempts = g.attempts[1:]
+		s.queue(g)
+		close(t.granted)
 	}
+}
+
+// Compute jitter once per failure. Publish a 429 deadline before giving
+// up the HTTP slot, even if this job has exhausted its retry budget.
+func (s *scheduler) retryAt(origin string, f *fetch.Failure, attempt int) time.Time {
+	if f == nil || !f.Retry && !f.RateLimited {
+		return time.Time{}
+	}
+	until := time.Now().Add(fetch.Backoff(attempt, f.After))
+	if !f.RateLimited {
+		return until
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !until.After(s.cooldown[origin]) {
+		return s.cooldown[origin]
+	}
+	s.cooldown[origin] = until
+	time.AfterFunc(time.Until(until), func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.cooldown[origin] == until {
+			delete(s.cooldown, origin)
+			s.wakeOrigin(origin)
+			s.dispatch()
+		}
+	})
+	return until
 }
 
 func decrement(counts map[string]int, key string) {
 	if counts[key]--; counts[key] == 0 {
 		delete(counts, key)
 	}
-}
-
-func (s *scheduler) run(job string, task *attempt) {
-	if task.ctx.Err() == nil {
-		task.run()
-	}
-	s.mu.Lock()
-	decrement(s.jobs, job)
-	decrement(s.origins, task.origin)
-	s.active--
-	s.dispatch()
-	close(task.done)
-	s.mu.Unlock()
 }

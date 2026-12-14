@@ -151,3 +151,88 @@ func TestCopyCancellationAndWriteFailure(t *testing.T) {
 		t.Fatal(n, failure)
 	}
 }
+
+type writeLog struct {
+	data  []byte
+	sizes []int
+}
+
+func (w *writeLog) WriteAt(p []byte, off int64) (int, error) {
+	if int64(len(w.data)) != off {
+		return 0, io.ErrShortWrite
+	}
+	w.data = append(w.data, p...)
+	w.sizes = append(w.sizes, len(p))
+	return len(p), nil
+}
+
+type smallReads struct{ io.Reader }
+
+func (s smallReads) Read(p []byte) (int, error) { return s.Reader.Read(p[:min(len(p), 123)]) }
+
+func TestAggregateWritesAndFlushCancellation(t *testing.T) {
+	data := strings.Repeat("abcd", writeSize*2/4+13)
+	for range 2 {
+		w := new(writeLog)
+		n, failure := copyAt(t.Context(), w, smallReads{strings.NewReader(data)}, 0, int64(len(data)), nil)
+		if failure != nil || n != int64(len(data)) || string(w.data) != data || len(w.sizes) != 3 ||
+			w.sizes[0] != writeSize || w.sizes[1] != writeSize || w.sizes[2] != 52 {
+			t.Fatal(n, failure, w.sizes)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	w := new(writeLog)
+	n, failure := copyAt(ctx, w, cancelReader{cancel}, 0, -1, nil)
+	if failure == nil || n != 3 || string(w.data) != "abc" {
+		t.Fatal(n, failure, w.data)
+	}
+}
+
+type cancelReader struct{ cancel context.CancelFunc }
+
+func (r cancelReader) Read(p []byte) (int, error) { r.cancel(); return copy(p, "abc"), nil }
+
+func TestRangeValidatorContradictions(t *testing.T) {
+	for _, tc := range []struct{ change, code string }{
+		{"redirect", "SOURCE_CHANGED"}, {"date", "SOURCE_CHANGED"}, {"larger", "SOURCE_CHANGED"},
+		{"shorter", "SOURCE_CHANGED"}, {"malformed", "RANGE_INVALID"},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
+			var network testnet.Network
+			url := network.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.change == "redirect" && r.URL.Path != "/other" {
+					http.Redirect(w, r, "/other", http.StatusFound)
+					return
+				}
+				content, body, date := "bytes 0-2/3", "abc", "old"
+				switch tc.change {
+				case "larger":
+					content = "bytes 0-2/4"
+				case "shorter":
+					content, body = "bytes 0-1/2", "ab"
+				case "malformed":
+					content = "bytes 1-2/4"
+				case "date":
+					date = "new"
+				}
+				w.Header().Set("Content-Range", content)
+				w.Header().Set("Last-Modified", date)
+				w.Header().Set("ETag", `"a"`)
+				w.WriteHeader(206)
+				io.WriteString(w, body)
+			}))
+			client := network.Client()
+			defer client.CloseIdleConnections()
+			file, err := os.CreateTemp(t.TempDir(), "part")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			_, failure := RangeProgress(t.Context(), client, ipc.Source{URL: url}, file, 0, 2, 3, Validators{ETag: `"a"`, FinalURL: url, LastModified: "old"}, nil)
+			if failure == nil || failure.Code != tc.code {
+				t.Fatal(failure)
+			}
+		})
+	}
+}

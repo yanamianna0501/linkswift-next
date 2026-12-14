@@ -149,3 +149,72 @@ func TestRetryBackoffReleasesJobSlotsAndCancels(t *testing.T) {
 		t.Fatal("a retry ran during Retry-After")
 	}
 }
+
+func TestSharedOriginCooldown(t *testing.T) {
+	s := newScheduler()
+	release := s.acquire(t.Context(), "first", "a", nil)
+	until := s.retryAt("a", &fetch.Failure{RateLimited: true, After: 400 * time.Millisecond}, 1)
+	if next := s.retryAt("a", &fetch.Failure{RateLimited: true}, 1); next.Before(until) {
+		t.Fatal("shorter cooldown replaced a shared deadline")
+	}
+	release()
+	started := make(chan time.Time, 1)
+	go s.do(t.Context(), "second", "a", func() { started <- time.Now() })
+	s.do(t.Context(), "other", "b", func() {
+		if !time.Now().Before(until) {
+			t.Error("another origin blocked by cooldown")
+		}
+	})
+	if receive(t, started).Before(until) {
+		t.Fatal("same origin dispatched before cooldown")
+	}
+}
+
+func TestOriginFileAdmissionAndCancellation(t *testing.T) {
+	s := newScheduler()
+	files := make(chan struct{}, globalLimit)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	for i := range policy.PerOrigin {
+		release := s.acquire(ctx, fmt.Sprint(i), "busy", files)
+		if release == nil {
+			t.Fatal("failed initial admission")
+		}
+		release()
+	}
+	waiter, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan func(), 1)
+	go func() { done <- s.acquire(waiter, "waiting", "busy", files) }()
+	for {
+		s.mu.Lock()
+		queued := s.waitingOriginFiles["busy"] != nil
+		s.mu.Unlock()
+		if queued {
+			break
+		}
+		select {
+		case <-done:
+			t.Fatal("origin file limit exceeded")
+		case <-ctx.Done():
+			t.Fatal("probe never queued")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	release := s.acquire(ctx, "unrelated", "other", files)
+	if release == nil {
+		t.Fatal("unrelated origin was starved")
+	}
+	release()
+	s.releaseFile(files, "other")
+	stop()
+	if receive(t, done) != nil {
+		t.Fatal("canceled probe was admitted")
+	}
+	for range policy.PerOrigin {
+		s.releaseFile(files, "busy")
+	}
+	if len(files) != 0 || len(s.fileUsers) != 0 || len(s.waitingOriginFiles) != 0 || len(s.pending) != 0 {
+		t.Fatal("stale file reservation")
+	}
+}

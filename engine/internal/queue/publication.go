@@ -1,38 +1,155 @@
 package queue
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/linkswift/linkswift-next/engine/internal/checkpoint"
 )
 
-func (e *Engine) publishCandidate(record *checkpoint.Record, part, dst string) error {
-	link := e.linkFile
-	if link == nil {
-		link = func(src, dst string) error { return linkUnder(record.SaveDir, src, dst) }
+// Keep both parent directory handles open across collision search, intent
+// persistence and publication. Never re-resolve an absolute destination
+// in the link/rename syscall.
+type publication struct {
+	root                *os.Root
+	src, dst, file      *os.File
+	dir, part, from, to string
+	verified            os.FileInfo
+}
+
+func pinPublication(dir, part, dst string, verified os.FileInfo) (*publication, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
 	}
-	err := link(part, dst)
-	if err == nil || errors.Is(err, fs.ErrExist) ||
-		(!errors.Is(err, errors.ErrUnsupported) && !unsupportedLink(err)) {
+	p := &publication{root: root, dir: dir, part: part, verified: verified}
+	p.from, err = filepath.Rel(dir, filepath.Dir(part))
+	if err == nil {
+		p.to, err = filepath.Rel(dir, dst)
+	}
+	if err == nil {
+		p.src, err = root.Open(p.from)
+	}
+	if err == nil {
+		p.dst, err = root.Open(p.to)
+	}
+	if err == nil {
+		err = p.check()
+	}
+	if err != nil {
+		p.close()
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *publication) close() {
+	if p.src != nil {
+		p.src.Close()
+	}
+	if p.dst != nil {
+		p.dst.Close()
+	}
+	p.root.Close()
+}
+
+func (p *publication) check() error {
+	root, err := p.root.Stat(".")
+	if err != nil {
 		return err
 	}
+	current, err := os.Lstat(p.dir)
+	if err != nil || !safeDir(current) || !os.SameFile(root, current) {
+		return errors.New("download root changed")
+	}
+	for _, parent := range []struct {
+		rel  string
+		file *os.File
+	}{{p.from, p.src}, {p.to, p.dst}} {
+		var path string
+		var entry os.FileInfo
+		for _, part := range strings.Split(parent.rel, string(filepath.Separator)) {
+			path = filepath.Join(path, part)
+			entry, err = p.root.Lstat(path)
+			if err != nil || !safeDir(entry) {
+				return errors.New("unsafe publication directory")
+			}
+		}
+		opened, err := parent.file.Stat()
+		if err != nil || !os.SameFile(opened, entry) {
+			return errors.New("publication directory changed")
+		}
+	}
+	return nil
+}
 
-	// Some filesystems report unsupported links even for an occupied name.
-	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+func (p *publication) checkSource() error {
+	if err := p.check(); err != nil {
+		return err
+	}
+	info, err := p.root.Lstat(filepath.Join(p.from, filepath.Base(p.part)))
+	if err != nil {
+		return err
+	}
+	if !unchangedSource(p.verified, info) {
+		return errors.New("staging file metadata changed")
+	}
+	return compareIdentity(p.verified, info)
+}
+
+func (p *publication) checkTarget(name string) error {
+	if err := p.check(); err != nil {
+		return err
+	}
+	return matchIdentity(p.verified, func() (os.FileInfo, error) { return p.root.Lstat(filepath.Join(p.to, name)) })
+}
+
+func (p *publication) commit(ctx context.Context, e *Engine, record *checkpoint.Record, dst string) error {
+	name := filepath.Base(dst)
+	if err := p.checkSource(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var err error
+	if e.linkFile != nil {
+		err = e.linkFile(p.part, dst)
+	} else {
+		err = p.link(name)
+	}
+	if err == nil {
+		return p.checkTarget(name)
+	}
+	if errors.Is(err, fs.ErrExist) || (!errors.Is(err, errors.ErrUnsupported) && !unsupportedLink(err)) {
+		return err
+	}
+	if _, err := p.root.Lstat(filepath.Join(p.to, name)); !errors.Is(err, fs.ErrNotExist) {
 		if err == nil {
 			return fs.ErrExist
 		}
 		return err
 	}
-	record.MovePending = true
-	if err := e.save(record, nil); err != nil {
+	intent := *record
+	intent.MovePending = true
+	if err := e.save(&intent, nil); err != nil {
 		return err
 	}
-	// The move must still reject collisions that race with Lstat.
-	return moveExclusive(part, dst)
+	*record = intent
+	if err := p.checkSource(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := p.move(name); err != nil {
+		return err
+	}
+	return p.checkTarget(name)
 }
 
 func syncPublication(part, dir string, moved bool) error {
@@ -44,27 +161,4 @@ func syncPublication(part, dir string, moved bool) error {
 		return checkpoint.SyncDir(filepath.Dir(part))
 	}
 	return nil
-}
-
-// Root.Link was added in Go 1.25. Keep the Go 1.24 minimum while using
-// handle-relative publication on toolchains that support it.
-func linkUnder(dir, part, dst string) error {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	linker, ok := any(root).(interface{ Link(string, string) error })
-	if !ok {
-		return os.Link(part, dst)
-	}
-	from, err := filepath.Rel(dir, part)
-	if err != nil {
-		return err
-	}
-	to, err := filepath.Rel(dir, dst)
-	if err != nil {
-		return err
-	}
-	return linker.Link(from, to)
 }

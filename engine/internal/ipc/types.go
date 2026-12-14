@@ -3,6 +3,7 @@ package ipc
 import (
 	"encoding/json"
 	"strconv"
+	"strings"
 )
 
 const Version = 1
@@ -54,10 +55,15 @@ type Cookie struct {
 	Value string `json:"value"`
 }
 
+const MaxCookies = 256
+const MaxCookieBytes = 32 << 10
+
+// Sources are immutable after decoding. Keep the derived header off the wire.
 type Source struct {
-	URL     string   `json:"url"`
-	Headers []Header `json:"headers"`
-	Cookies []Cookie `json:"cookies"`
+	cookieHeader string
+	URL          string   `json:"url"`
+	Headers      []Header `json:"headers"`
+	Cookies      []Cookie `json:"cookies"`
 }
 
 type Spec struct {
@@ -146,3 +152,34 @@ type Event struct {
 }
 
 func (Event) isEnvelope() {}
+
+func (s Source) CookieHeader() (string, bool) {
+	if s.cookieHeader != "" {
+		return s.cookieHeader, true
+	}
+	ok := s.cacheCookies()
+	return s.cookieHeader, ok
+}
+
+func (s *Source) cacheCookies() bool {
+	if len(s.Cookies) > MaxCookies {
+		return false
+	}
+	var b strings.Builder
+	for i, c := range s.Cookies {
+		separator := ""
+		if i > 0 {
+			separator = "; "
+		}
+		if len(separator)+len(c.Name)+len(c.Value)+1 > MaxCookieBytes-b.Len() ||
+			!cookieNamePattern.MatchString(c.Name) || !cookieValuePattern.MatchString(c.Value) {
+			return false
+		}
+		b.WriteString(separator)
+		b.WriteString(c.Name)
+		b.WriteByte('=')
+		b.WriteString(c.Value)
+	}
+	s.cookieHeader = b.String()
+	return true
+}

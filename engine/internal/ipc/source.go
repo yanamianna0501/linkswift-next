@@ -6,12 +6,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
-var sourceURLPattern = regexp.MustCompile(`^[hH][tT][tT][pP][sS]?://[^/?#@\\\x00-\x20\x7f]+(?:[/?#][^\\\x00-\x20\x7f]*)?$`)
+var sourceURLPattern = regexp.MustCompile(`^[hH][tT][tT][pP][sS]?://(?:[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\.?|\[[0-9a-fA-F:.]+\])(?::[0-9]{1,5})?(?:[/?#][^\\\x00-\x20\x7f]*)?$`)
 
 func validSourceURL(raw string) bool {
-	if !sourceURLPattern.MatchString(raw) {
+	if !utf8.ValidString(raw) || !sourceURLPattern.MatchString(raw) {
 		return false
 	}
 	// net/url leaves RawQuery uninterpreted, including invalid percent escapes.
@@ -23,7 +24,7 @@ func validSourceURL(raw string) bool {
 		return false
 	}
 	if port := parsed.Port(); port != "" {
-		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
 			return false
 		}
 	}

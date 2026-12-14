@@ -2,6 +2,7 @@ package queue
 
 import (
 	"os"
+	"slices"
 	"time"
 
 	"github.com/linkswift/linkswift-next/engine/internal/fetch"
@@ -64,17 +65,12 @@ func (e *Engine) flush(j *job, file *os.File, b *rangeBatch) *fetch.Failure {
 	b.indices, b.deadline = b.indices[:0], time.Time{}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	for _, i := range indices {
-		j.record.Mark(i)
-	}
+	j.waitWriter()
 	r := j.record
-	if err := e.persist(j, &r, file); err != nil {
-		for _, i := range indices {
-			j.record.Unmark(i)
-		}
+	if err := e.persist(j, &r, file, indices...); err != nil {
 		return fetch.Fault("IO")
 	}
-	j.record.SequenceEnd = r.SequenceEnd
+	j.record.Bitmap, j.record.SequenceEnd = r.Bitmap, r.SequenceEnd
 	for _, i := range indices {
 		delete(j.inFlight, i)
 		start, end := fetch.Bounds(i, j.record.Size)
@@ -86,4 +82,42 @@ func (e *Engine) flush(j *job, file *os.File, b *rangeBatch) *fetch.Failure {
 		return fetch.Fault("IO")
 	}
 	return nil
+}
+
+// rollback removes both unsynced and already checkpointed boundaries of
+// one malformed response. Other owners' data remains resumable.
+func (e *Engine) rollback(j *job, b *rangeBatch, units []int64) error {
+	if len(units) == 0 {
+		return nil
+	}
+	b.indices = slices.DeleteFunc(b.indices, func(i int64) bool { return slices.Contains(units, i) })
+	if len(b.indices) == 0 {
+		b.deadline = time.Time{}
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	r := j.record
+	r.Bitmap = slices.Clone(r.Bitmap)
+	var count, bytes int64
+	for _, i := range units {
+		if r.Has(i) {
+			r.Bitmap[i/8] &^= 1 << uint(i%8)
+			start, end := fetch.Bounds(i, r.Size)
+			count++
+			bytes += end - start + 1
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	if err := e.persist(j, &r, nil); err != nil {
+		// Even if storage failed, never allow another transfer to reuse a
+		// suspect bitmap. A missing part forces fresh preparation on restart.
+		j.discardPart = true
+		return err
+	}
+	j.record = r
+	j.committed -= count
+	j.bytes -= bytes
+	return e.emit(j, true)
 }

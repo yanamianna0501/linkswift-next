@@ -17,16 +17,22 @@ func (e *Engine) remember(j *job) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.history = append(e.history, j.record.Spec.JobID)
-	if e.ctx != nil && len(e.history) > historyLimit && !e.pruning {
+	if e.accepting && len(e.history) > historyLimit && !e.pruning {
 		e.pruning = true
 		e.wg.Add(1)
 		go func() {
 			defer e.wg.Done()
-			err := e.prune(historyLimit)
-			e.mu.Lock()
-			e.pruning = false
-			e.historyErr = err
-			e.mu.Unlock()
+			for {
+				err := e.prune(historyLimit)
+				e.mu.Lock()
+				if err != nil || len(e.history) <= historyLimit {
+					e.pruning = false
+					e.historyErr = err
+					e.mu.Unlock()
+					return
+				}
+				e.mu.Unlock()
+			}
 		}()
 	}
 }
@@ -62,10 +68,16 @@ func (e *Engine) prune(keep int) error {
 			return nil
 		}
 		id := e.history[0]
+		j := e.jobs[id]
 		e.mu.Unlock()
-		if err := e.store.Delete(id); err != nil {
+		j.mu.Lock()
+		// Keep the entry visible while deletion is pending. Lazy reads
+		// wait on the same writer token and cannot resurrect a deleted record.
+		if err := j.disk(func() error { return e.store.Delete(id) }); err != nil {
+			j.mu.Unlock()
 			return err
 		}
+		j.pruned = true
 		e.mu.Lock()
 		e.history = e.history[1:]
 		delete(e.jobs, id)
@@ -73,6 +85,7 @@ func (e *Engine) prune(keep int) error {
 			delete(s.jobs, id)
 		}
 		e.mu.Unlock()
+		j.mu.Unlock()
 	}
 }
 

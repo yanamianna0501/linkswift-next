@@ -2,10 +2,20 @@ package queue
 
 import (
 	"errors"
+	"os"
 	"runtime"
+	"strconv"
+	"syscall"
 )
 
+const linkTrap = syscall.SYS_LINKAT
+
 func moveExclusive(src, dst string) error {
+	cwd := -100
+	return moveAt(uintptr(cwd), uintptr(cwd), src, dst)
+}
+
+func moveAt(from, to uintptr, src, dst string) error {
 	// Linux renameat2 syscall numbers, including architectures where syscall
 	// does not expose SYS_RENAMEAT2. The kernel checks RENAME_NOREPLACE atomically.
 	var trap uintptr
@@ -29,5 +39,26 @@ func moveExclusive(src, dst string) error {
 	default:
 		return errors.ErrUnsupported
 	}
-	return renameAtExclusive(trap, -100, 1, src, dst) // AT_FDCWD, RENAME_NOREPLACE
+	return relativeOp(trap, from, to, 1, src, dst) // AT_FDCWD, RENAME_NOREPLACE
+}
+
+// Link the verified descriptor itself. AT_EMPTY_PATH may require a
+// capability, so use the kernel's descriptor link on unprivileged hosts.
+func (p *publication) linkAt(base, name string) error {
+	if p.file == nil {
+		return relativeOp(linkTrap, p.src.Fd(), p.dst.Fd(), 0, base, name)
+	}
+	const atEmptyPath = 0x1000
+	const atSymlinkFollow = 0x400
+	err := relativeOp(linkTrap, p.file.Fd(), p.dst.Fd(), atEmptyPath, "", name)
+	if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EINVAL) {
+		path := "/proc/self/fd/" + strconv.FormatUint(uint64(p.file.Fd()), 10)
+		return relativeOp(linkTrap, p.src.Fd(), p.dst.Fd(), atSymlinkFollow, path, name)
+	}
+	return err
+}
+
+func unchangedSource(before, after os.FileInfo) bool {
+	old, current := before.Sys().(*syscall.Stat_t), after.Sys().(*syscall.Stat_t)
+	return current.Nlink == 1 && old.Ctim == current.Ctim
 }

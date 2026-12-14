@@ -39,12 +39,51 @@ func WriteFrame(writer io.Writer, payload []byte) error {
 	if len(payload) == 0 || len(payload) > MaxFrameBytes {
 		return ErrInvalidFrame
 	}
-	var prefix [prefixBytes]byte
-	binary.LittleEndian.PutUint32(prefix[:], uint32(len(payload)))
-	if err := writeFull(writer, prefix[:]); err != nil {
+	buffer := takeBuffer()
+	defer releaseBuffer(buffer)
+	buffer.Write(payload)
+	return writeFull(writer, prefix(buffer.Bytes()))
+}
+
+// Limit both the number and capacity of retained buffers. Public encoders
+// return caller-owned slices; only synchronous writes borrow from this pool.
+var frameBuffers = make(chan *bytes.Buffer, 16)
+
+func takeBuffer() *bytes.Buffer {
+	var buf *bytes.Buffer
+	select {
+	case buf = <-frameBuffers:
+		buf.Reset()
+	default:
+		buf = new(bytes.Buffer)
+	}
+	buf.Write([]byte{0, 0, 0, 0})
+	return buf
+}
+
+func releaseBuffer(buf *bytes.Buffer) {
+	if buf.Cap() <= 64<<10 {
+		select {
+		case frameBuffers <- buf:
+		default:
+		}
+	}
+}
+
+func prefix(frame []byte) []byte {
+	binary.LittleEndian.PutUint32(frame, uint32(len(frame)-prefixBytes))
+	return frame
+}
+
+// WriteEnvelope encodes after the reserved length field and writes once.
+func WriteEnvelope(writer io.Writer, envelope Envelope) error {
+	buffer := takeBuffer()
+	defer releaseBuffer(buffer)
+	frame, err := encodeInto(buffer, envelope)
+	if err != nil {
 		return err
 	}
-	return writeFull(writer, payload)
+	return writeFull(writer, prefix(frame))
 }
 
 func writeFull(writer io.Writer, data []byte) error {
@@ -70,13 +109,9 @@ func DecodeFrame(frame []byte) (Envelope, error) {
 }
 
 func EncodeFrame(envelope Envelope) ([]byte, error) {
-	payload, err := EncodeEnvelope(envelope)
+	frame, err := encodeInto(bytes.NewBuffer(make([]byte, prefixBytes, 512)), envelope)
 	if err != nil {
 		return nil, err
 	}
-	buffer := bytes.NewBuffer(make([]byte, 0, prefixBytes+len(payload)))
-	if err := WriteFrame(buffer, payload); err != nil {
-		return nil, err
-	}
-	return buffer.Bytes(), nil
+	return prefix(frame), nil
 }

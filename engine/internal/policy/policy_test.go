@@ -137,3 +137,21 @@ func TestIdleTimeoutResetsOnBodyProgress(t *testing.T) {
 		t.Fatal("stalled request leaked its origin slot")
 	}
 }
+
+func TestIdleTimerExcludesConsumerDelay(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	body := &heldBody{ReadCloser: io.NopCloser(strings.NewReader("ab")), cancel: cancel, idle: 20 * time.Millisecond, release: func() {}}
+	defer body.Close()
+	var buf [1]byte
+	if _, err := body.Read(buf[:]); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * body.idle)
+	if ctx.Err() != nil {
+		t.Fatal("disk latency counted as network time")
+	}
+	if _, err := body.Read(buf[:]); err != nil || buf[0] != 'b' {
+		t.Fatal(buf, err)
+	}
+}

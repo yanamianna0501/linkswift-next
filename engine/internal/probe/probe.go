@@ -13,6 +13,9 @@ import (
 )
 
 type Result struct {
+	FinalURL string
+	// Body transfers ownership of a successful full response to the caller.
+	Body         io.ReadCloser
 	Mode         string
 	Size         int64 // -1 if the response and spec both omit a length.
 	ETag         string
@@ -29,9 +32,19 @@ func Get(ctx context.Context, client *http.Client, source ipc.Source, expected *
 	if err != nil {
 		return Result{}, fetch.RequestError(err)
 	}
-	defer res.Body.Close()
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			res.Body.Close()
+		}
+	}()
 
-	result := Result{Mode: "stream", Size: -1}
+	result := Result{Mode: "stream", Size: -1, FinalURL: fetch.ResponseURL(res, req)}
+	if dates := res.Header.Values("Last-Modified"); len(dates) > 1 {
+		return Result{}, fetch.Fault("RANGE_INVALID")
+	} else if len(dates) == 1 {
+		result.LastModified = dates[0]
+	}
 	switch res.StatusCode {
 	case http.StatusPartialContent:
 		ranges := res.Header.Values("Content-Range")
@@ -58,7 +71,6 @@ func Get(ctx context.Context, client *http.Client, source ipc.Source, expected *
 		}
 		tags := res.Header.Values("ETag")
 		if result.Size > 0 && len(tags) == 1 && fetch.EntityTag(tags[0]) {
-			result.LastModified = res.Header.Get("Last-Modified")
 			result.Mode, result.ETag = "range", tags[0]
 		}
 	case http.StatusRequestedRangeNotSatisfiable:
@@ -81,6 +93,10 @@ func Get(ctx context.Context, client *http.Client, source ipc.Source, expected *
 			return Result{}, fetch.Fault("RANGE_INVALID")
 		}
 		result.Size = int64(*expected)
+	}
+	if res.StatusCode == http.StatusOK {
+		result.Body = res.Body
+		handedOff = true
 	}
 	return result, nil
 }

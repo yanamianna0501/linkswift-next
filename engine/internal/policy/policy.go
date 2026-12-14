@@ -79,10 +79,17 @@ func Request(ctx context.Context, source ipc.Source) (*http.Request, error) {
 	}
 	req.Header.Set("Accept-Encoding", "identity")
 	for _, header := range source.Headers {
+		if !ipc.ValidHeader(header) {
+			return nil, ipc.ErrInvalidEnvelope
+		}
 		req.Header.Set(header[0], header[1])
 	}
-	for _, cookie := range source.Cookies {
-		req.AddCookie(&http.Cookie{Name: cookie.Name, Value: cookie.Value})
+	cookies, ok := source.CookieHeader()
+	if !ok {
+		return nil, ipc.ErrInvalidEnvelope
+	}
+	if cookies != "" {
+		req.Header.Set("Cookie", cookies)
 	}
 	return req, nil
 }
@@ -189,32 +196,44 @@ func (t *originTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	body := &heldBody{ReadCloser: res.Body, idle: t.idle, release: release, cancel: cancel}
-	body.timer = time.AfterFunc(t.idle, cancel)
+
 	res.Body = body
 	return res, nil
 }
 
 type heldBody struct {
 	io.ReadCloser
-	once    sync.Once
-	release func()
-	cancel  context.CancelFunc
-	timer   *time.Timer
-	idle    time.Duration
-	mu      sync.Mutex
-	closed  bool
-	err     error
+	once       sync.Once
+	release    func()
+	cancel     context.CancelFunc
+	generation uint64
+	idle       time.Duration
+	mu         sync.Mutex
+	closed     bool
+	err        error
 }
 
 func (b *heldBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	b.generation++
+	generation := b.generation
+	timer := time.AfterFunc(b.idle, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if !b.closed && generation == b.generation {
+			b.cancel()
+		}
+	})
+	b.mu.Unlock()
 	n, err := b.ReadCloser.Read(p)
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if err != nil {
-		b.timer.Stop()
-	} else if n > 0 && !b.closed {
-		b.timer.Reset(b.idle)
-	}
+	b.generation++
+	timer.Stop()
+	b.mu.Unlock()
 	return n, err
 }
 
@@ -222,7 +241,6 @@ func (b *heldBody) Close() error {
 	b.once.Do(func() {
 		b.mu.Lock()
 		b.closed = true
-		b.timer.Stop()
 		b.mu.Unlock()
 		b.cancel()
 		b.err = b.ReadCloser.Close()

@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 type drive struct {
@@ -27,11 +26,12 @@ type drive struct {
 }
 
 type driveRequest struct {
-	Cross   bool              `json:"cross"`
-	Method  string            `json:"method"`
-	Path    string            `json:"path"`
-	Query   map[string]string `json:"query"`
-	Headers map[string]string `json:"headers"`
+	Timestamp int64             `json:"timestamp"`
+	Cross     bool              `json:"cross"`
+	Method    string            `json:"method"`
+	Path      string            `json:"path"`
+	Query     map[string]string `json:"query"`
+	Headers   map[string]string `json:"headers"`
 }
 
 type driveRecords struct {
@@ -89,10 +89,14 @@ func (r driveRecords) forFile(id, mode string) []driveRequest {
 	return selected
 }
 
+func (r driveRequest) isProbe() bool {
+	return r.Method == "GET" && r.Headers["range"] == "bytes=0-0" && r.Headers["if-range"] == ""
+}
+
 func (r driveRecords) fileBodies(id, mode string) []driveRequest {
 	var selected []driveRequest
 	for _, request := range r.forFile(id, mode) {
-		if request.Method == "GET" && request.Headers["range"] != "bytes=0-0" {
+		if request.Method == "GET" && !request.isProbe() {
 			selected = append(selected, request)
 		}
 	}
@@ -215,7 +219,12 @@ func TestMockDriveTransfers(t *testing.T) {
 		{mode: "transient-503", id: "tiny", result: "completed"},
 		{mode: "rate-limited", id: "tiny", result: "completed"},
 		{mode: "expired", id: "tiny", result: "needs_source", code: "AUTH_EXPIRED"},
-		{mode: "etag-change", id: "tiny", result: "failed", code: "SOURCE_CHANGED"},
+		// The replacement generation stays stable, but its bytes no longer match the submitted digest.
+		{mode: "etag-change", id: "tiny", result: "failed", code: "HASH_MISMATCH"},
+		{mode: "etag-change", id: "one", result: "failed", code: "HASH_MISMATCH"},
+		{mode: "short-body", id: "one", result: "failed", code: "RETRY_EXHAUSTED"},
+		{mode: "transient-503", id: "one", result: "completed"},
+		{mode: "rate-limited", id: "one", result: "completed"},
 		{mode: "hash-mismatch", id: "tiny", result: "failed", code: "HASH_MISMATCH"},
 		{mode: "slow", id: "multi", result: "completed"},
 		{mode: "redirect-same", id: "tiny", result: "completed"},
@@ -241,7 +250,6 @@ func TestMockDriveTransfers(t *testing.T) {
 				s.Cookies = []cookie{{Name: "mock_session", Value: "classroom"}}
 			}
 
-			start := time.Now()
 			jobID := h.submit(t, f, s)
 			result := h.wait(t, jobID, tc.result)
 			if result.Error != tc.code {
@@ -276,21 +284,15 @@ func TestMockDriveTransfers(t *testing.T) {
 				if len(requests) < 2 || len(requests) > 6 {
 					t.Fatalf("expected a bounded retry after %s, got %d body requests", tc.mode, len(requests))
 				}
-				if tc.mode == "rate-limited" && time.Since(start) < time.Second {
-					t.Fatal("retry completed before the 1-second Retry-After interval")
+				if tc.mode == "rate-limited" && requests[1].Timestamp-requests[0].Timestamp < 1000 {
+					t.Fatal("retry started before the 1-second Retry-After interval")
 				}
 			case "etag-change":
 				requests := d.records(t).forFile(f.ID, tc.mode)
-				probes, conditionalBodies := 0, 0
-				for _, request := range requests {
-					if request.Headers["range"] == "bytes=0-0" {
-						probes++
-					} else if request.Method == "GET" && (request.Headers["if-match"] != "" || request.Headers["if-range"] != "") {
-						conditionalBodies++
-					}
-				}
-				if probes < 2 || conditionalBodies == 0 || result.CommittedBytes != "0" {
-					t.Fatalf("changed ETag was not re-probed safely: %d probes, %d conditional requests, %+v", probes, conditionalBodies, result)
+				if len(requests) != 4 || !requests[0].isProbe() || !requests[2].isProbe() ||
+					requests[1].Headers["if-range"] != `"`+f.SHA256+`"` ||
+					requests[3].Headers["if-range"] != `"`+f.SHA256+`-changed"` || result.CommittedBytes != "0" {
+					t.Fatalf("expected a new conditional transfer after re-probe and no reusable bytes: %+v, %+v", requests, result)
 				}
 			case "redirect-same", "redirect-cross":
 				assertRedirect(t, d, f.ID, tc.mode)

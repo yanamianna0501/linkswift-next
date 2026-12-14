@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/linkswift/linkswift-next/engine/internal/checkpoint"
 	"github.com/linkswift/linkswift-next/engine/internal/fetch"
@@ -107,12 +108,74 @@ func TestStreamRetryDiscardsOldHash(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, ContentLength: r.Size, Body: io.NopCloser(bytes.NewReader(body))}, nil
 	})
-	size, p, failure := e.stream(t.Context(), j, ipc.Source{URL: "https://example.org/"}, "https://example.org", f, r.Size)
+	size, p, failure := e.stream(t.Context(), j, ipc.Source{URL: "https://example.org/"}, "https://example.org", &partLease{file: f}, r.Size, nil)
 	if failure != nil || p == nil {
 		t.Fatal(failure)
 	}
 	defer p.Close()
 	if digest, err := p.Finish(size); err != nil || digest != fmt.Sprintf("%x", sha256.Sum256(data)) || attempts != 2 {
 		t.Fatal("retry reused stale bytes", digest, attempts, err)
+	}
+}
+
+func TestControlsDuringBlockedCheckpoint(t *testing.T) {
+	for _, op := range []string{"pause", "cancel"} {
+		t.Run(op, func(t *testing.T) {
+			e := testEngine(t)
+			r := paused(testID, e.output)
+			r.Phase = "downloading"
+			j := newJob(r, 1)
+			e.jobs[testID] = j
+			blocked, release := make(chan struct{}), make(chan struct{})
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+			e.save = func(r *checkpoint.Record, f *os.File) error {
+				if f != nil {
+					close(blocked)
+					<-release
+				}
+				return e.store.Save(r, f)
+			}
+			e.client.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+				h := make(http.Header)
+				h.Set("Content-Range", "bytes 0-0/1")
+				h.Set("ETag", r.ETag)
+				return &http.Response{StatusCode: 206, ContentLength: 1, Header: h, Body: io.NopCloser(bytes.NewReader([]byte("x")))}, nil
+			})
+			j.mu.Lock()
+			e.start(j, ipc.Source{URL: "https://example.org/file"})
+			run := j.result
+			j.mu.Unlock()
+			receive(t, blocked)
+			replies := make(chan ipc.Reply, 1)
+			s := e.NewSession(func(v ipc.Envelope) { replies <- v.(ipc.Reply) })
+			defer s.Close()
+			for _, action := range []string{"get", op, "get"} {
+				go s.Handle(ipc.Request{Op: action, JobID: testID})
+				select {
+				case reply := <-replies:
+					if !reply.OK || reply.Snapshot.CommittedBytes != 0 || reply.Snapshot.ChunkCounts.Committed != 0 {
+						t.Fatal(reply)
+					}
+				case <-time.After(250 * time.Millisecond):
+					t.Fatal(action, "waited for disk")
+				}
+			}
+			if durable, err := e.store.Load(); err != nil || len(durable) != 1 || durable[0].Has(0) {
+				t.Fatal(durable, err)
+			}
+			close(release)
+			receive(t, run.done)
+			durable, err := e.store.Load()
+			want := map[string]string{"pause": "paused", "cancel": "canceled"}[op]
+			if err != nil || len(durable) != 1 || durable[0].Phase != want || durable[0].Has(0) != (op == "pause") {
+				t.Fatal(durable, err)
+			}
+		})
 	}
 }

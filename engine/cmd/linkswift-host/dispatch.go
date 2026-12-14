@@ -31,7 +31,7 @@ func (s *hostSession) Handle(ctx context.Context, request ipc.Request) {
 		s.send(s.host.pickDirectory(ctx, request))
 		return
 	}
-	s.Session.Handle(request)
+	s.Session.HandleContext(ctx, request)
 }
 
 func (h *host) pickDirectory(ctx context.Context, request ipc.Request) ipc.Reply {

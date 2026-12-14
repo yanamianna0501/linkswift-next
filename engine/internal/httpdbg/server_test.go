@@ -353,22 +353,27 @@ func TestSocketBackpressureAndHeartbeat(t *testing.T) {
 			go func() { s.subscribe(t.Context(), ws); close(done) }()
 			switch mode {
 			case "overflow":
-				var header [2]byte
-				for {
-					if _, err := io.ReadFull(client, header[:]); err != nil {
+				c := wsClient{conn: client, reader: bufio.NewReader(client)}
+				for received := 0; received < 65; {
+					first, err := c.reader.Peek(1)
+					if err != nil {
 						t.Fatal(err)
 					}
-					body := make([]byte, header[1])
-					if _, err := io.ReadFull(client, body); err != nil {
-						t.Fatal(err)
+					switch first[0] {
+					case 0x80 | wsPing:
+						c.send(t, 0x80|wsPong, string(c.read(t, wsPing)))
+						continue
+					case 0x80 | wsPong:
+						c.read(t, wsPong)
+						continue
 					}
-					if header[0] == 0x80|wsClose {
-						if len(body) != 2 || binary.BigEndian.Uint16(body) != 1013 {
-							t.Fatal(body)
-						}
-						break
+					received++
+					v, err := ipc.DecodeEnvelope(c.read(t, wsText))
+					if err != nil || v.(ipc.Reply).ID != requestID {
+						t.Fatal(v, err)
 					}
 				}
+				client.Close()
 			case "idle":
 				c := wsClient{conn: client, reader: bufio.NewReader(client)}
 				c.read(t, wsPing)

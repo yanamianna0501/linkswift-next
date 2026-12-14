@@ -66,16 +66,16 @@ func run() int {
 		}
 		*download = filepath.Join(home, "Downloads")
 	}
-	engine, err := queue.Open(*state, *download)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	engine, err := queue.OpenContext(ctx, *state, *download)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "linkswift: could not open engine state")
 		return 1
 	}
 	defer engine.Close()
 	host := &host{engine: engine, picker: picker.System{}}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	if *debug != "" {
 		server, err := httpdbg.Listen(*debug, allow, host.newSession)
 		if err != nil {
@@ -106,16 +106,29 @@ func native(parent context.Context, input io.ReadCloser, output io.WriteCloser, 
 	pickerCtx, stopPicking := context.WithCancel(ctx)
 	defer stopPicking()
 	var picking sync.WaitGroup
-	out := make(chan ipc.Envelope, 128)
+	out := ipc.NewOutbox(128)
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-out.Failed():
+			cancel(errors.New("native output overflow"))
+		}
+	}()
 	finished := make(chan struct{})
 	type frame struct {
 		body []byte
 		err  error
 	}
 	frames := make(chan frame)
+	admission, stopAdmission := context.WithCancel(ctx)
+	defer stopAdmission()
 	go func() {
 		for {
 			body, err := ipc.ReadFrame(input)
+			if err != nil {
+				// The receiver may be waiting for output space before reading EOF.
+				stopAdmission()
+			}
 			select {
 			case frames <- frame{body, err}:
 			case <-ctx.Done():
@@ -128,38 +141,17 @@ func native(parent context.Context, input io.ReadCloser, output io.WriteCloser, 
 	}()
 	go func() {
 		defer close(finished)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case envelope, ok := <-out:
-				if !ok {
-					return
-				}
-				payload, err := ipc.EncodeEnvelope(envelope)
-				if err == nil {
-					err = ipc.WriteFrame(output, payload)
-				}
-				if err != nil {
-					cancel(err)
-					return
-				}
-			}
+		if err := writeNative(ctx, output, out); err != nil {
+			cancel(err)
 		}
 	}()
-	send := func(envelope ipc.Envelope) {
-		select {
-		case out <- envelope:
-		default:
-			cancel(errors.New("native output overflow"))
-		}
-	}
+	send := out.Enqueue
 	session := host.newSession(send)
 	finish := func(status int) int {
 		stopPicking()
 		picking.Wait()
 		session.Close()
-		close(out)
+		out.Close()
 		timer := time.NewTimer(2 * time.Second)
 		defer timer.Stop()
 		select {
@@ -167,6 +159,13 @@ func native(parent context.Context, input io.ReadCloser, output io.WriteCloser, 
 		case <-ctx.Done():
 		case <-timer.C:
 			cancel(errors.New("native output drain timeout"))
+		}
+		// A drained writer can finish before the overflow watcher runs.
+		select {
+		case <-out.Failed():
+			fmt.Fprintln(os.Stderr, "linkswift: native output overflow")
+			return 1
+		default:
 		}
 		if cause := context.Cause(ctx); cause != nil && cause != context.Cause(parent) {
 			fmt.Fprintln(os.Stderr, "linkswift: native output failed")
@@ -189,6 +188,19 @@ func native(parent context.Context, input io.ReadCloser, output io.WriteCloser, 
 			fmt.Fprintln(os.Stderr, "linkswift: invalid native frame")
 			return finish(1)
 		}
+		// A full reliable queue throttles request intake, never event producers.
+		// Bound stalls even when another unread frame hides EOF. On observed
+		// EOF admit the one already received request, then drain its reply.
+		wait, stop := context.WithTimeout(admission, 2*time.Second)
+		room := out.WaitRoom(wait)
+		stop()
+		if !room && admission.Err() == nil {
+			cancel(errors.New("native output admission timeout"))
+			return finish(1)
+		}
+		if ctx.Err() != nil {
+			return finish(0)
+		}
 		request, err := ipc.DecodeRequest(payload)
 		if err != nil {
 			if id := ipc.CorrelationID(payload); id != "" {
@@ -204,6 +216,23 @@ func native(parent context.Context, input io.ReadCloser, output io.WriteCloser, 
 			}()
 		} else {
 			session.Handle(ctx, request)
+		}
+	}
+}
+
+func writeNative(ctx context.Context, output io.Writer, out *ipc.Outbox) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-out.Ready():
+			envelope, ok := out.Pop()
+			if !ok {
+				return nil
+			}
+			if err := ipc.WriteEnvelope(output, envelope); err != nil {
+				return err
+			}
 		}
 	}
 }

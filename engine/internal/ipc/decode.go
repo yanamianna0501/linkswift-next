@@ -8,6 +8,7 @@ import (
 	"math"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -32,9 +33,6 @@ var (
 func DecodeEnvelope(payload []byte) (Envelope, error) {
 	if len(payload) == 0 || len(payload) > MaxFrameBytes {
 		return nil, ErrInvalidFrame
-	}
-	if !utf8.Valid(payload) {
-		return nil, ErrInvalidEnvelope
 	}
 	fields := readObject(payload)
 	if fields.err != nil {
@@ -159,6 +157,13 @@ func decodeSpec(body []byte) (Spec, error) {
 	return spec, fields.finish()
 }
 
+// ValidHeader checks v1 header names and HTTP field content (RFC 9110).
+func ValidHeader(header Header) bool {
+	return utf8.ValidString(header[1]) && slices.Contains(allowedHeaderNames, header[0]) && !strings.ContainsFunc(header[1], func(r rune) bool {
+		return r < 0x20 && r != '\t' || r == 0x7f
+	})
+}
+
 func decodeSource(body []byte) (Source, error) {
 	fields := readFields(body)
 	var source Source
@@ -167,7 +172,7 @@ func decodeSource(body []byte) (Source, error) {
 	fields.read("url", &source.URL)
 	fields.read("headers", &headers)
 	fields.read("cookies", &cookies)
-	if fields.finish() != nil || !validSourceURL(source.URL) || len(headers) > len(allowedHeaderNames) {
+	if fields.finish() != nil || !validSourceURL(source.URL) || len(headers) > len(allowedHeaderNames) || len(cookies) > MaxCookies {
 		return Source{}, ErrInvalidEnvelope
 	}
 	source.Headers = make([]Header, 0, len(headers))
@@ -177,7 +182,7 @@ func decodeSource(body []byte) (Source, error) {
 			return Source{}, ErrInvalidEnvelope
 		}
 		name, value := *header[0], *header[1]
-		if !slices.Contains(allowedHeaderNames, name) || seen[name] || strings.ContainsAny(value, "\r\n\x00") {
+		if seen[name] || !ValidHeader(Header{name, value}) {
 			return Source{}, ErrInvalidEnvelope
 		}
 		seen[name] = true
@@ -187,12 +192,15 @@ func decodeSource(body []byte) (Source, error) {
 	for _, rawCookie := range cookies {
 		cookieFields := readFields(rawCookie)
 		var cookie Cookie
-		cookieFields.match("name", &cookie.Name, cookieNamePattern)
-		cookieFields.match("value", &cookie.Value, cookieValuePattern)
+		cookieFields.read("name", &cookie.Name)
+		cookieFields.read("value", &cookie.Value)
 		if err := cookieFields.finish(); err != nil {
 			return Source{}, err
 		}
 		source.Cookies = append(source.Cookies, cookie)
+	}
+	if !source.cacheCookies() {
+		return Source{}, ErrInvalidEnvelope
 	}
 	return source, nil
 }
@@ -218,13 +226,13 @@ func decodeReply(fields *wireObject) (Reply, error) {
 		var directory DirectorySelection
 		fields.readNullable("path", &directory.Path)
 		fields.read("cancelled", &directory.Cancelled)
-		if directory.Cancelled != (directory.Path == nil) || (directory.Path != nil && *directory.Path == "") {
-			return Reply{}, ErrInvalidEnvelope
-		}
 		reply.Directory = &directory
 	default:
 		var chunks []json.RawMessage
 		fields.read("chunks", &chunks)
+		if len(chunks) > 256 {
+			return Reply{}, ErrInvalidEnvelope
+		}
 		reply.Chunks = make([]Chunk, 0, len(chunks))
 		for _, rawChunk := range chunks {
 			chunk, err := decodeChunk(rawChunk)
@@ -239,6 +247,9 @@ func decodeReply(fields *wireObject) (Reply, error) {
 			count := fields.safeCount(*next)
 			reply.Next = &count
 		}
+	}
+	if !validReply(reply) {
+		return Reply{}, ErrInvalidEnvelope
 	}
 	return reply, fields.finish()
 }
@@ -289,21 +300,47 @@ func decodeSnapshot(body []byte) (Snapshot, error) {
 	snapshot.ChunkCounts = ChunkCounts{
 		Pending: counts.count("pending"), InFlight: counts.count("inFlight"), Committed: counts.count("committed"),
 	}
-	if counts.finish() != nil || !slices.Contains(phases, snapshot.Phase) || !slices.Contains(modes, snapshot.Mode) ||
-		snapshot.BytesPerSecond < 0 || (snapshot.ETASeconds != nil && *snapshot.ETASeconds < 0) ||
-		(snapshot.SHA256 != nil && !digestPattern.MatchString(*snapshot.SHA256)) ||
-		(snapshot.Error != nil && !slices.Contains(errorCodes, *snapshot.Error)) {
+	if counts.finish() != nil || !validSnapshot(snapshot) {
 		return Snapshot{}, ErrInvalidEnvelope
 	}
 	return snapshot, fields.finish()
 }
 
+// pairedEscapes runs on syntactically valid JSON before encoding/json can
+// replace a lone surrogate. Skip escaped backslashes, including literal "\\u".
+func pairedEscapes(data []byte) bool {
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			continue
+		}
+		i++
+		if data[i] != 'u' {
+			continue
+		}
+		code, _ := strconv.ParseUint(string(data[i+1:i+5]), 16, 16)
+		i += 4
+		if code < 0xd800 || code > 0xdfff {
+			continue
+		}
+		if code >= 0xdc00 || i+7 > len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
+			return false
+		}
+		low, err := strconv.ParseUint(string(data[i+3:i+7]), 16, 16)
+		if err != nil || low < 0xdc00 || low > 0xdfff {
+			return false
+		}
+		i += 6
+	}
+	return true
+}
+
 // UniqueKeys checks every object, including those embedded in array values.
 // Token decodes escaped keys before comparison. UseNumber avoids float overflow.
 func UniqueKeys(data []byte) bool {
-	if !json.Valid(data) {
+	// Enforce the standard library nesting limit before recursion.
+	if !utf8.Valid(data) || !json.Valid(data) || !pairedEscapes(data) {
 		return false
-	} // Enforce the standard library nesting limit before recursion.
+	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.UseNumber()
 	var value func() bool

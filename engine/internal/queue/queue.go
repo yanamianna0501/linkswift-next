@@ -33,6 +33,7 @@ type Engine struct {
 	pending         map[string]chan struct{}
 	history         []string
 	pruning         bool
+	accepting       bool
 	historyErr      error
 	pruneMu         sync.Mutex
 	syncPublication func(string, string, bool) error
@@ -58,9 +59,15 @@ type runResult struct {
 }
 
 type job struct {
-	mu           sync.Mutex
-	result       *runResult
-	unreserved   bool
+	mu          sync.Mutex
+	result      *runResult
+	unreserved  bool
+	discardPart bool
+	lazySeq     bool
+	// A single writer owns the checkpoint until it installs the result.
+	// Readers keep using the previous durable state while the channel is open.
+	writing      chan struct{}
+	pruned       bool
 	record       checkpoint.Record
 	seq          ipc.UInt
 	bytes        int64
@@ -75,18 +82,22 @@ type job struct {
 }
 
 func Open(stateDir, downloadDir string) (*Engine, error) {
+	return OpenContext(context.Background(), stateDir, downloadDir)
+}
+
+func OpenContext(parent context.Context, stateDir, downloadDir string) (*Engine, error) {
 	store, err := checkpoint.Open(stateDir)
 	if err != nil {
 		return nil, err
 	}
-	e, err := open(store, stateDir, downloadDir)
+	e, err := open(parent, store, stateDir, downloadDir)
 	if err != nil {
 		store.Close()
 	}
 	return e, err
 }
 
-func open(store *checkpoint.Store, state, output string) (*Engine, error) {
+func open(parent context.Context, store *checkpoint.Store, state, output string) (*Engine, error) {
 	absolute, err := filepath.Abs(state)
 	if err != nil {
 		return nil, err
@@ -119,15 +130,24 @@ func open(store *checkpoint.Store, state, output string) (*Engine, error) {
 	if _, err := e.stagingDir(output, true); err != nil {
 		return nil, err
 	}
+	e.ctx, e.cancel = context.WithCancel(parent)
 	for _, r := range records {
+		if e.ctx.Err() != nil {
+			e.cancel()
+			return nil, e.ctx.Err()
+		}
 		if err := e.recover(r); err != nil {
 			e.unavailable[r.Spec.JobID] = err
 			continue
 		}
 		e.remember(e.jobs[r.Spec.JobID])
 	}
+	if err := e.ctx.Err(); err != nil {
+		e.cancel()
+		return nil, err
+	}
 	e.restoreHistory()
-	e.ctx, e.cancel = context.WithCancel(context.Background())
+	e.accepting = true
 	return e, nil
 }
 
@@ -152,7 +172,7 @@ func (e *Engine) recover(r checkpoint.Record) error {
 		return err
 	}
 	if !r.Published && r.PublishName != "" {
-		published, err := e.recoverPublication(&recovered)
+		published, err := e.recoverPublication(e.ctx, &recovered)
 		if err != nil {
 			return err
 		}
@@ -180,21 +200,26 @@ func (e *Engine) recover(r checkpoint.Record) error {
 		}
 		recovered.Bitmap = nil
 	}
-	// The old high-water mark might itself have been delivered. Make the
-	// next block durable even when no recovery transition was needed.
+	// An unchanged record has no new observable sequence until its first RPC.
 	seq := recovered.SequenceEnd
-	if err := reserve(&recovered); err != nil {
-		return err
-	}
-	if err := e.save(&recovered, nil); err != nil {
-		return err
+	changed := recovered.SaveDir != r.SaveDir || recovered.Phase != r.Phase ||
+		recovered.PublishName != r.PublishName || len(recovered.Bitmap) != len(r.Bitmap)
+	if changed {
+		if err := reserve(&recovered); err != nil {
+			return err
+		}
+		if err := e.save(&recovered, nil); err != nil {
+			return err
+		}
+		seq++
 	}
 	if recovered.Published {
 		if err := e.removePart(&recovered); err != nil {
 			return err
 		}
 	}
-	j := newJob(recovered, seq+1)
+	j := newJob(recovered, seq)
+	j.lazySeq = !changed
 	j.recount()
 	e.jobs[r.Spec.JobID] = j
 	return nil
@@ -299,15 +324,56 @@ func reserve(r *checkpoint.Record) error {
 	return nil
 }
 
-// persist reserves the next event in the same replacement as the transition.
-// Callers hold j.mu, so no intermediate state is observable by RPC readers.
-func (e *Engine) persist(j *job, r *checkpoint.Record, part *os.File) error {
+// waitWriter is used by competing mutations of inactive jobs and pruning.
+// While running, only the run coordinator writes. Controls signal it directly.
+func (j *job) waitWriter() {
+	for j.writing != nil {
+		done := j.writing
+		j.mu.Unlock()
+		<-done
+		j.mu.Lock()
+	}
+}
+
+// disk lends the job's single writer token to fn. Called with j.mu held.
+// The owner installs its result or handles failure before releasing j.mu.
+func (j *job) disk(fn func() error) error {
+	j.waitWriter()
+	j.writing = make(chan struct{})
+	j.mu.Unlock()
+	defer func() {
+		j.mu.Lock()
+		close(j.writing)
+		j.writing = nil
+	}()
+	return fn()
+}
+
+// persist is called with j.mu held and a private record. Bitmap slices are
+// immutable once installed. Store.Save syncs part before publishing any bits.
+func (e *Engine) persist(j *job, r *checkpoint.Record, part *os.File, indices ...int64) error {
 	if j.seq == r.SequenceEnd {
 		if err := reserve(r); err != nil {
 			return err
 		}
 	}
-	return e.save(r, part)
+	return j.disk(func() error {
+		if len(indices) != 0 {
+			*r = r.WithChunks(indices)
+		}
+		return e.save(r, part)
+	})
+}
+
+func (e *Engine) observe(j *job) error {
+	r := j.record
+	if err := e.persist(j, &r, nil); err != nil {
+		return err
+	}
+	j.record.SequenceEnd = r.SequenceEnd
+	j.seq++
+	j.lazySeq, j.unreserved = false, false
+	return nil
 }
 
 func (e *Engine) emit(j *job, force bool) error {
@@ -318,10 +384,12 @@ func (e *Engine) emit(j *job, force bool) error {
 	if j.seq == j.record.SequenceEnd {
 		r := j.record
 		if err := e.persist(j, &r, nil); err != nil {
+			j.unreserved = true
 			return err
 		}
 		j.record.SequenceEnd = r.SequenceEnd
 	}
+	j.lazySeq, j.unreserved = false, false
 	j.lastProgress = now
 	j.seq++
 	event := ipc.Event{V: 1, Event: "progress", Snapshot: j.snapshot()}
@@ -339,21 +407,20 @@ func (e *Engine) emit(j *job, force bool) error {
 func (e *Engine) phase(j *job, next, code string) error {
 	r := j.record
 	r.Phase, r.Error = next, code
-	if next == "canceled" {
-		r.FinishedAt = finishTime()
-	}
+	return e.transition(j, r, false)
+}
+
+// transition installs metadata, counters and sequence together only after
+// the private snapshot is durable. The run coordinator owns the writer.
+func (e *Engine) transition(j *job, r checkpoint.Record, reset bool) error {
 	if err := e.persist(j, &r, nil); err != nil {
-		// Report a local I/O failure only within an already durable block.
-		// Leave the previous on-disk intent intact for recovery.
-		if j.seq == j.record.SequenceEnd {
-			j.unreserved = true
-		} else {
-			j.record.Phase, j.record.Error = "failed", "IO"
-			err = errors.Join(err, e.emit(j, true))
-		}
+		j.unreserved = j.seq == j.record.SequenceEnd
 		return err
 	}
 	j.record = r
+	if reset {
+		j.resetProgress()
+	}
 	j.unreserved = false
 	return e.emit(j, true)
 }
@@ -379,7 +446,9 @@ func (s *Session) Close() {
 	delete(e.sessions, s)
 }
 
-func (s *Session) Handle(req ipc.Request) {
+func (s *Session) Handle(req ipc.Request) { s.HandleContext(s.engine.ctx, req) }
+
+func (s *Session) HandleContext(ctx context.Context, req ipc.Request) {
 	e := s.engine
 	e.mu.Lock()
 	if s.closed {
@@ -411,22 +480,40 @@ func (s *Session) Handle(req ipc.Request) {
 	if code == "" {
 		j.mu.Lock()
 		defer j.mu.Unlock()
+		if j.unreserved || j.lazySeq || j.result == nil && (req.Op == "resume" || req.Op == "pause" || req.Op == "cancel") {
+			j.waitWriter()
+		}
 		switch {
-		case j.unreserved:
+		case j.pruned:
+			code = "NOT_FOUND"
+		case j.unreserved && e.observe(j) != nil:
 			code = "IO"
 		case req.Op == "chunks":
+			if req.From < 0 || req.Limit < 1 || req.Limit > 256 {
+				code = "INVALID"
+				break
+			}
 			reply.Chunks, reply.Next = j.chunks(req.From, req.Limit)
+			if !reply.ValidPage(req.From, req.Limit) {
+				reply.Chunks, reply.Next, code = nil, nil, "INVALID"
+			}
 		case req.Op == "pause" || req.Op == "cancel":
 			reply.Snapshot, code = e.control(j, req.Op)
 		case req.Op == "resume":
-			code = e.resume(j, *req.Source)
+			code = e.resumeContext(ctx, j, *req.Source)
 		case req.Op == "get" || req.Op == "submit" || req.Op == "subscribe":
 		default:
 			code = "INVALID"
 		}
 		if code == "" && reply.Snapshot == nil && req.Op != "chunks" {
-			snapshot := j.snapshot()
-			reply.Snapshot = &snapshot
+			// A mutation already reserved its sequence with the transition.
+			// Pure reads reserve once, immediately before exposing the snapshot.
+			if j.lazySeq && e.observe(j) != nil {
+				code = "IO"
+			} else {
+				snapshot := j.snapshot()
+				reply.Snapshot = &snapshot
+			}
 		}
 	}
 	reply.OK, reply.Error = code == "", code
@@ -443,6 +530,10 @@ func (s *Session) Handle(req ipc.Request) {
 }
 
 func (e *Engine) resume(j *job, source ipc.Source) string {
+	return e.resumeContext(e.ctx, j, source)
+}
+
+func (e *Engine) resumeContext(ctx context.Context, j *job, source ipc.Source) string {
 	phase := j.record.Phase
 	if j.result != nil || (phase != "paused" && phase != "needs_source" && phase != "failed") {
 		return "CONFLICT"
@@ -450,9 +541,20 @@ func (e *Engine) resume(j *job, source ipc.Source) string {
 	if _, err := policy.Parse(source.URL); err != nil {
 		return "DENIED"
 	}
+	r := j.record
+	reset := false
 	if j.record.PublishName != "" {
 		// Never reopen a part which could already be linked to a final file.
-		published, err := e.recoverPublication(&j.record)
+		var published bool
+		err := j.disk(func() error {
+			var err error
+			recovery, cancel := context.WithCancel(ctx)
+			defer cancel()
+			stop := context.AfterFunc(e.ctx, cancel)
+			defer stop()
+			published, err = e.recoverPublication(recovery, &r)
+			return err
+		})
 		if err != nil {
 			return "IO"
 		}
@@ -463,9 +565,14 @@ func (e *Engine) resume(j *job, source ipc.Source) string {
 			e.remember(j)
 			return ""
 		}
-		j.record.PublishName, j.record.Digest, j.record.MovePending = "", "", false
+		reset = len(r.Bitmap) == 0
+		if reset {
+			clearRecord(&r)
+		}
+		r.PublishName, r.Digest, r.MovePending = "", "", false
 	}
-	if e.phase(j, "queued", "") != nil {
+	r.Phase, r.Error = "queued", ""
+	if e.transition(j, r, reset) != nil {
 		return "IO"
 	}
 	e.start(j, source)
@@ -570,7 +677,18 @@ func (e *Engine) control(j *job, operation string) (*ipc.Snapshot, string) {
 	}
 	j.cancel()
 	j.mu.Unlock()
-	<-run.done
+	// Usually the final durable snapshot is ready immediately. Bound the
+	// wait on slow disks. The subscription delivers the transition after sync.
+	select {
+	case <-run.done:
+	case <-time.After(50 * time.Millisecond):
+		j.mu.Lock()
+		if j.result == run {
+			current := j.snapshot()
+			return &current, ""
+		}
+		j.mu.Unlock()
+	}
 	j.mu.Lock()
 	if run.code != "" {
 		return nil, run.code
@@ -579,29 +697,49 @@ func (e *Engine) control(j *job, operation string) (*ipc.Snapshot, string) {
 }
 
 func (e *Engine) stopJob(j *job, next string) error {
-	if next == "canceled" {
-		e.clear(j)
-		if err := e.removePart(&j.record); err != nil {
-			return errors.Join(err, e.phase(j, "failed", "IO"))
-		}
+	if next != "canceled" {
+		return e.phase(j, next, "")
 	}
-	return e.phase(j, next, "")
+	return e.discard(j, "canceled", "")
 }
 
-func (e *Engine) remove(j *job) bool {
-	return e.removePart(&j.record) == nil
+func (e *Engine) discard(j *job, phase, code string) error {
+	r := j.record
+	clearRecord(&r)
+	r.Phase, r.Error = phase, code
+	if phase == "canceled" {
+		r.FinishedAt = finishTime()
+	}
+	// Persist the cleanup intent before unlinking. A restart can finish
+	// cleanup, and a failed reservation cannot destroy resumable data.
+	if err := e.persist(j, &r, nil); err != nil {
+		j.unreserved = j.seq == j.record.SequenceEnd
+		return err
+	}
+	cleanupErr := j.disk(func() error { return e.removePart(&r) })
+	j.record = r
+	j.resetProgress()
+	if cleanupErr != nil {
+		return errors.Join(cleanupErr, e.phase(j, "failed", "IO"))
+	}
+	return e.emit(j, true)
 }
 
-func (e *Engine) clear(j *job) {
-	j.record.ETag, j.record.Digest, j.record.PublishName = "", "", ""
-	j.record.MovePending = false
-	j.record.LastModified, j.record.ResourceKey = "", ""
-	j.record.Bitmap = nil
-	j.bytes, j.committed = 0, 0
+func clearRecord(r *checkpoint.Record) {
+	r.ETag, r.Digest, r.PublishName = "", "", ""
+	r.MovePending = false
+	r.LastModified, r.ResourceKey = "", ""
+	r.Bitmap = nil
+}
+
+func (j *job) resetProgress() {
+	j.bytes, j.committed, j.baseline = 0, 0, 0
 	j.resetAttempts()
 }
 
-func openPart(dir, path string) (*os.File, error) {
+var errSharedPart = errors.New("staging file has multiple links")
+
+func openPart(dir, path string, resume bool) (*os.File, error) {
 	tree, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
@@ -611,15 +749,32 @@ func openPart(dir, path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	if resume {
+		return openExisting(tree, path, true)
+	}
 	file, err := tree.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err == nil || !errors.Is(err, fs.ErrExist) {
 		return file, err
 	}
+	return openExisting(tree, path, resume)
+}
+
+func openExisting(tree *os.Root, path string, resume bool) (*os.File, error) {
 	entry, err := tree.Lstat(path)
-	if err != nil || !entry.Mode().IsRegular() {
+	if err != nil {
+		return nil, err
+	}
+	if !entry.Mode().IsRegular() {
 		return nil, errors.New("invalid staging file")
 	}
-	file, err = tree.OpenFile(path, os.O_RDWR, 0)
+	if !resume {
+		// With no reusable bitmap there is no reason to write an old inode.
+		if err := tree.Remove(path); err != nil {
+			return nil, err
+		}
+		return tree.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	}
+	file, err := tree.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -627,6 +782,14 @@ func openPart(dir, path string) (*os.File, error) {
 	if err != nil || !os.SameFile(entry, opened) {
 		file.Close()
 		return nil, errors.New("staging file changed")
+	}
+	links, err := linkCount(file, opened)
+	if err != nil || links != 1 {
+		file.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, errSharedPart
 	}
 	return file, nil
 }

@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/linkswift/linkswift-next/engine/internal/checkpoint"
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
@@ -264,6 +265,8 @@ func TestPublicationDurabilityAndRetry(t *testing.T) {
 			if j.record.Published || j.record.Phase == "completed" || j.record.PublishName == "" || len(events) != 0 {
 				t.Fatal(j.record, events)
 			}
+			j.mu.Lock()
+			defer j.mu.Unlock()
 			if err := e.phase(j, "failed", "IO"); err != nil {
 				t.Fatal(err)
 			}
@@ -288,5 +291,181 @@ func TestPublicationDurabilityAndRetry(t *testing.T) {
 				t.Fatal(entries, err)
 			}
 		})
+	}
+}
+
+func TestPublicationInspectionErrorPreservesIntentAndPart(t *testing.T) {
+	e := testEngine(t)
+	j, part, dst := stagePublication(t, e)
+	r := j.record
+	r.Mode, r.ETag, r.PublishName = "range", `"v"`, r.Spec.FileName
+	r.Mark(0)
+	if err := e.store.Save(&r, nil); err != nil {
+		t.Fatal(err)
+	}
+	// A non-directory component reliably fails inspection even as root.
+	dir := filepath.Dir(dst)
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.recover(r); err == nil {
+		t.Fatal("expected destination inspection error")
+	}
+	if data, err := os.ReadFile(part); err != nil || string(data) != publicationData {
+		t.Fatal("lost complete staging file", string(data), err)
+	}
+	records, err := e.store.Load()
+	if err != nil || len(records) != 1 || records[0].PublishName != r.PublishName ||
+		records[0].Digest != r.Digest || !records[0].Has(0) {
+		t.Fatal("lost publication intent", records, err)
+	}
+}
+
+func TestInterruptedLinkDoesNotExposeUserFileToResume(t *testing.T) {
+	for _, change := range []string{"edit", "truncate", "rename"} {
+		t.Run(change, func(t *testing.T) {
+			state, downloads := t.TempDir(), t.TempDir()
+			e, err := Open(state, downloads)
+			if err != nil {
+				t.Fatal(err)
+			}
+			j, part, dst := stagePublication(t, e)
+			r := j.record
+			r.Mode, r.ETag, r.PublishName = "range", `"v"`, r.Spec.FileName
+			r.Mark(0)
+			if err := e.store.Save(&r, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(part, dst); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Close(); err != nil {
+				t.Fatal(err)
+			}
+			want := publicationData
+			switch change {
+			case "edit":
+				want = "X" + want[1:]
+				err = os.WriteFile(dst, []byte(want), 0600)
+			case "truncate":
+				want = want[:2]
+				err = os.Truncate(dst, 2)
+			case "rename":
+				err = os.Rename(dst, dst+".user")
+				dst += ".user"
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, err = Open(state, downloads)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			got := e.jobs[testID]
+			if got == nil || got.record.Phase != "needs_source" || got.record.Published || got.bytes != 0 ||
+				got.record.Has(0) || got.record.PublishName != "" {
+				t.Fatalf("unsafe recovery: %+v", got)
+			}
+			if _, err := os.Lstat(part); !os.IsNotExist(err) {
+				t.Fatal("still linked", err)
+			}
+			f, err := openPart(r.SaveDir, part, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if _, err := f.WriteString("new transfer"); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(dst); err != nil || string(data) != want {
+				t.Fatal("user file changed", string(data), err)
+			}
+		})
+	}
+}
+
+func TestPublicationRejectsSwapAfterVerification(t *testing.T) {
+	for _, change := range []string{"replace", "mutate", "directory"} {
+		t.Run(change, func(t *testing.T) {
+			e := testEngine(t)
+			j, part, dst := stagePublication(t, e)
+			outside := t.TempDir()
+			e.save = func(r *checkpoint.Record, f *os.File) error {
+				if err := e.store.Save(r, f); err != nil {
+					return err
+				}
+				if r.PublishName != "" && !r.Published {
+					switch change {
+					case "replace":
+						if err := os.Rename(part, part+".old"); err != nil {
+							return err
+						}
+						return os.WriteFile(part, []byte("unverified bytes!"), 0600)
+					case "mutate":
+						if err := os.WriteFile(part, []byte("unverified bytes!"), 0600); err != nil {
+							return err
+						}
+						return os.Chtimes(part, time.Unix(1, 0), time.Unix(1, 0))
+					default:
+						dir := filepath.Dir(dst)
+						if err := os.Rename(dir, dir+".old"); err != nil {
+							return err
+						}
+						return os.Symlink(outside, dir)
+					}
+				}
+				return nil
+			}
+			failure := e.publish(e.ctx, j, j.record.Digest)
+			if failure == nil || failure.Code != "IO" || j.record.Published {
+				t.Fatal("published changed part", failure)
+			}
+			if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal("unexpected destination", err)
+			}
+			records, err := e.store.Load()
+			if err != nil || len(records) != 1 || records[0].PublishName == "" {
+				t.Fatal("lost intent", err)
+			}
+		})
+	}
+}
+
+func TestRecoveryRetainsPrivateVerifiedPart(t *testing.T) {
+	e := testEngine(t)
+	j, part, _ := stagePublication(t, e)
+	r := j.record
+	r.Mode, r.ETag, r.PublishName = "range", `"v"`, r.Spec.FileName
+	r.Mark(0)
+	if published, err := e.recoverPublication(t.Context(), &r); published || err != nil || !r.Has(0) {
+		t.Fatal(published, err, r)
+	}
+	if _, err := os.Stat(part); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecoveryRejectsDestinationSwapDuringSync(t *testing.T) {
+	e := testEngine(t)
+	j, part, dst := stagePublication(t, e)
+	j.record.PublishName = j.record.Spec.FileName
+	if err := os.Link(part, dst); err != nil {
+		t.Fatal(err)
+	}
+	e.syncPublication = func(string, string, bool) error {
+		if err := os.Rename(dst, dst+".old"); err != nil {
+			return err
+		}
+		return os.WriteFile(dst, []byte(publicationData), 0600)
+	}
+	if published, err := e.recoverPublication(t.Context(), &j.record); published || err == nil {
+		t.Fatal("accepted a different target after hashing", published, err)
+	}
+	if _, err := os.Stat(part); err != nil {
+		t.Fatal("lost staging on inspection failure", err)
 	}
 }

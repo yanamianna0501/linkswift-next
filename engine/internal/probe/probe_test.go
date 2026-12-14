@@ -50,6 +50,16 @@ func TestGet(t *testing.T) {
 			client := network.Client()
 			defer client.CloseIdleConnections()
 			got, failure := Get(context.Background(), client, ipc.Source{URL: url}, tc.expected)
+			if got.Body != nil {
+				defer got.Body.Close()
+			}
+			if tc.code == "" {
+				if got.FinalURL != url || (got.Body != nil) != (tc.status == 200) {
+					t.Fatal("unexpected response ownership", got)
+				}
+				got.Body = nil
+				got.FinalURL = ""
+			}
 			if tc.code != "" {
 				if failure == nil || failure.Code != tc.code {
 					t.Fatalf("failure = %v, want %s", failure, tc.code)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/linkswift/linkswift-next/engine/internal/fetch"
@@ -48,10 +49,14 @@ func (r *Record) Mark(index int64) {
 	r.Bitmap[index/8] |= 1 << uint(index%8)
 }
 
-func (r *Record) Unmark(index int64) {
-	if index/8 < int64(len(r.Bitmap)) {
-		r.Bitmap[index/8] &^= 1 << uint(index%8)
+// WithChunks builds a private bitmap for a pending disk transaction.
+// Readers can continue to inspect the previous, immutable bitmap.
+func (r Record) WithChunks(indices []int64) Record {
+	r.Bitmap = slices.Clone(r.Bitmap)
+	for _, index := range indices {
+		r.Mark(index)
 	}
+	return r
 }
 
 type Store struct {
@@ -172,8 +177,8 @@ func (s *Store) LoadReporting(invalid func(string, error)) ([]Record, error) {
 
 func (s *Store) Save(record *Record, part *os.File) (err error) {
 	name := record.Spec.JobID + ".json"
-	if !jobFile.MatchString(name) {
-		return errors.New("invalid checkpoint name")
+	if !jobFile.MatchString(name) || !record.valid(name) {
+		return errors.New("invalid checkpoint")
 	}
 	if part != nil {
 		if err := s.syncFile(part); err != nil {

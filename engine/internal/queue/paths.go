@@ -13,7 +13,7 @@ import (
 	"github.com/linkswift/linkswift-next/engine/internal/verify"
 )
 
-const partsDirectory = ".linkswift-parts"
+const partsDirectory = ipc.PartsDirectory
 
 func resolveSaveDir(dir string) (string, error) {
 	if !filepath.IsAbs(dir) || !ipc.ValidSaveDir(dir) {
@@ -36,7 +36,7 @@ func checkedSubdirs(root string, parts []string, create bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !info.IsDir() {
+	if !safeDir(info) {
 		return "", errors.New("invalid download directory")
 	}
 	tree, err := os.OpenRoot(root)
@@ -54,8 +54,11 @@ func checkedSubdirs(root string, parts []string, create bool) (string, error) {
 			return "", errors.New("invalid download subdirectory")
 		}
 		relative = filepath.Join(relative, part)
+		created := false
 		if create {
-			if err := tree.Mkdir(relative, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
+			err := tree.Mkdir(relative, 0700)
+			created = err == nil
+			if err != nil && !errors.Is(err, fs.ErrExist) {
 				return "", err
 			}
 		}
@@ -63,10 +66,10 @@ func checkedSubdirs(root string, parts []string, create bool) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if !entry.IsDir() {
+		if !safeDir(entry) {
 			return "", errors.New("invalid download subdirectory")
 		}
-		if create {
+		if created {
 			if err := checkpoint.SyncDir(root); err != nil {
 				return "", err
 			}
@@ -80,7 +83,7 @@ func destinationDir(root, relative string, create bool) (string, error) {
 	var parts []string
 	if relative != "" {
 		parts = strings.Split(strings.ReplaceAll(relative, `\`, "/"), "/")
-		if strings.EqualFold(parts[0], partsDirectory) {
+		if !ipc.ValidRelativePath(relative) {
 			return "", errors.New("destination overlaps the staging directory")
 		}
 	}
@@ -110,7 +113,59 @@ func (e *Engine) removePart(record *checkpoint.Record) error {
 	return checkpoint.RemovePart(record.SaveDir, part)
 }
 
-func (e *Engine) recoverPublication(record *checkpoint.Record) (bool, error) {
+func (e *Engine) recoverPublication(ctx context.Context, record *checkpoint.Record) (bool, error) {
+	published, err := e.checkPublication(ctx, record)
+	if err != nil {
+		return false, err
+	}
+	if published {
+		return true, nil
+	}
+	// An interrupted intent may precede link creation. Only keep a
+	// private part whose content still matches the verified digest.
+	part, err := e.partPath(record, false)
+	if err == nil {
+		var file *os.File
+		file, err = openPart(record.SaveDir, part, true)
+		if err == nil {
+			matches, verifyErr := matchesPart(ctx, file, part, record)
+			if verifyErr != nil || matches {
+				return false, verifyErr
+			}
+		}
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errSharedPart) {
+		return false, err
+	}
+	// The user may have renamed the other link. Retire our name durably
+	// before clearing intent. No file is open during removal on Windows.
+	if err := e.removePart(record); err != nil {
+		return false, err
+	}
+	record.Bitmap = nil
+	return false, nil
+}
+
+func matchesPart(ctx context.Context, file *os.File, path string, r *checkpoint.Record) (bool, error) {
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.Size() != r.Size {
+		return false, err
+	}
+	digest, err := verify.SHA256(ctx, file, r.Size)
+	if err != nil || digest != r.Digest {
+		return false, err
+	}
+	if err := matchIdentity(info, func() (os.FileInfo, error) { return os.Lstat(path) }); err != nil {
+		return false, err
+	}
+	if err := checkPrivateFile(info, file); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (e *Engine) checkPublication(ctx context.Context, record *checkpoint.Record) (bool, error) {
 	if _, err := checkedSubdirs(record.SaveDir, nil, false); err != nil {
 		return false, err
 	}
@@ -134,12 +189,30 @@ func (e *Engine) recoverPublication(record *checkpoint.Record) (bool, error) {
 		if _, err := os.Lstat(part); !errors.Is(err, fs.ErrNotExist) {
 			return false, err
 		}
-		matches, err := verify.MatchesFile(context.Background(), dst, record.Size, record.Digest)
-		if err != nil || !matches {
-			return false, err
-		}
 	} else if linked, err := verify.Linked(part, dst); err != nil || !linked {
 		return false, err
 	}
-	return true, e.syncPublication(part, dir, record.MovePending)
+	target, err := os.Lstat(dst)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	pins, err := pinPublication(record.SaveDir, part, dir, target)
+	if err != nil {
+		return false, err
+	}
+	defer pins.close()
+	matches, err := verify.MatchesFile(ctx, dst, record.Size, record.Digest)
+	if err != nil || !matches {
+		return false, err
+	}
+	if err := e.syncPublication(part, dir, record.MovePending); err != nil {
+		return false, err
+	}
+	if err := pins.checkTarget(record.PublishName); err != nil {
+		return false, err
+	}
+	return true, ctx.Err()
 }

@@ -2,7 +2,9 @@ package queue
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/linkswift/linkswift-next/engine/internal/fetch"
@@ -16,12 +18,28 @@ type rangeWork struct {
 	due                    time.Time
 }
 
+// Ownership ends only after the scheduler has joined the worker. Intermediate
+// outcomes hand off complete chunks, never the suffix still being written.
+type rangeOwner struct {
+	cancel    context.CancelFunc
+	began     atomic.Pointer[time.Time]
+	written   atomic.Int64
+	length    int64
+	preempted bool    // coordinator only
+	units     []int64 // complete boundaries from this response, including synced units
+}
+
 type rangeOutcome struct {
+	owner     *rangeOwner
+	partial   bool
+	preempted bool
 	rangeWork
 	bytes            int64
 	elapsed, latency time.Duration
 	failure          *fetch.Failure
 }
+
+var errPreempted = fmt.Errorf("range reassigned: %w", context.Canceled)
 
 const maxDelayedRanges = 4 * jobLimit
 
@@ -37,7 +55,9 @@ func (p *rangePlan) take(j *job, now time.Time) (rangeWork, bool) {
 	if now.Before(p.window.cooldown) {
 		return rangeWork{}, false
 	}
-	width := p.window.width(p.count)
+	// Both active and staged-but-not-durable units are still in flight.
+	remaining := p.count - j.committed - int64(len(j.inFlight))
+	width := p.window.width(remaining)
 	for i, work := range p.pending {
 		if now.Before(work.due) {
 			continue
@@ -91,47 +111,125 @@ func (p *rangePlan) failed(j *job, out rangeOutcome) *fetch.Failure {
 		return out.failure
 	}
 	work := out.rangeWork
-	work.due = time.Now().Add(fetch.Backoff(int(work.attempt), out.failure.After))
 	work.attempt++
 	p.window.retry(out.failure, work.due)
 	p.pending = append(p.pending, work)
 	return nil
 }
 
-func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origin string, file *os.File,
-	result probe.Result, pipeline *verify.Pipeline) (failure *fetch.Failure) {
-	ctx, cancel := context.WithCancel(parent)
-	results := make(chan rangeOutcome, jobLimit)
-	active := 0
-	plan := rangePlan{count: fetch.Count(result.Size), window: rangeWindow{limit: jobLimit}}
-	batch := rangeBatch{pipeline: pipeline}
-	j.mu.Lock()
-	id := j.record.Spec.JobID
-	batch.advance(j)
-	j.mu.Unlock()
-	defer func() {
-		cancel()
-		for ; active > 0; active-- {
-			<-results
+func (e *Engine) downloadRange(ctx context.Context, id, origin string, source ipc.Source,
+	file *os.File, result probe.Result, work rangeWork, owner *rangeOwner, results chan<- rangeOutcome) {
+	start, _ := fetch.Bounds(work.index, result.Size)
+	end := start + owner.length - 1
+	out := rangeOutcome{owner: owner, rangeWork: work, bytes: owner.length, failure: fetch.Fault("IO")}
+	e.slots.do(ctx, id, origin, func() {
+		began := time.Now()
+		owner.began.Store(&began)
+		validators := fetch.Validators{ETag: result.ETag, LastModified: result.LastModified, FinalURL: result.FinalURL}
+		out.latency, out.failure = fetch.RangeProgress(ctx, e.client, source, file, start, end, result.Size, validators, func(n int64) {
+			owner.written.Store(n)
+			// Hold the last unit back until the response ends at exactly the
+			// requested byte. Earlier chunks are immutable even on disconnect.
+			if n%fetch.ChunkSize == 0 && n < out.bytes {
+				unit := out.rangeWork
+				unit.chunks = 1
+				results <- rangeOutcome{owner: owner, partial: true, rangeWork: unit}
+				out.index++
+				out.chunks--
+			}
+		})
+		out.preempted = out.failure != nil && out.failure.Canceled && context.Cause(ctx) == errPreempted
+		out.elapsed = time.Since(began)
+		if !out.preempted {
+			out.due = e.slots.retryAt(origin, out.failure, int(work.attempt))
 		}
-		// Flush a partial batch on completion, pause, shutdown or network
-		// failure. Only a fully committed prefix can proceed to publication.
-		if err := e.flush(j, file, &batch); err != nil {
-			failure = err
-		} else if parent.Err() == nil && failure == nil && batch.prefix != plan.count {
-			failure = fetch.Fault("IO")
+	})
+	results <- out
+}
+
+// A spare worker can take over the suffix of a multi-unit request. Exclude
+// scheduler wait, allow for header latency and require a sustained 4x slowdown.
+func (w *rangeWindow) preempt(active map[*rangeOwner]bool, now time.Time) time.Time {
+	var check time.Time
+	for owner := range active {
+		written := owner.written.Load()
+		if owner.preempted || owner.length <= fetch.ChunkSize || written >= owner.length {
+			continue
 		}
-		j.mu.Lock()
-		clear(j.inFlight)
-		j.mu.Unlock()
-	}()
-	for {
-		if !batch.deadline.IsZero() && !time.Now().Before(batch.deadline) {
-			if err := e.flush(j, file, &batch); err != nil {
-				return err
+		if began := owner.began.Load(); began != nil {
+			elapsed := now.Sub(*began)
+			if elapsed >= max(500*time.Millisecond, 2*w.latency) && float64(written)/elapsed.Seconds() < w.rate/4 {
+				owner.preempted = true
+				owner.cancel()
+				return time.Time{} // Wait for drain before redistributing.
 			}
 		}
-		for active < plan.window.limit && ctx.Err() == nil {
+		check = now.Add(100 * time.Millisecond)
+	}
+	return check
+}
+
+// wait returns a worker outcome, or an empty outcome to reschedule after
+// a timer or cancellation. Once canceled, drain only owners that can send.
+func (p *rangePlan) wait(ctx context.Context, active map[*rangeOwner]bool, deadline time.Time,
+	results <-chan rangeOutcome) (out rangeOutcome, done bool) {
+	canceled := ctx.Err() != nil
+	if len(active) == 0 && (canceled || len(p.pending) == 0) {
+		return out, true
+	}
+	if canceled {
+		return <-results, false
+	}
+	due := p.wake(len(active), deadline)
+	if len(active) < p.window.limit && len(p.pending) == 0 {
+		check := p.window.preempt(active, time.Now())
+		if !check.IsZero() && (due.IsZero() || check.Before(due)) {
+			due = check
+		}
+	}
+	var alarm <-chan time.Time
+	if !due.IsZero() {
+		alarm = time.After(time.Until(due))
+	}
+	select {
+	case <-ctx.Done():
+		return out, len(active) == 0
+	case <-alarm:
+		return out, false
+	case out = <-results:
+		return out, false
+	}
+}
+
+func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origin string, part *partLease,
+	result probe.Result, window rangeWindow) (failure *fetch.Failure) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	// Each owner emits at most one outcome per unit. Capacity covers
+	// every active response even while the coordinator is blocked in Sync.
+	results := make(chan rangeOutcome, jobLimit*maxRangeChunks)
+	active := make(map[*rangeOwner]bool)
+	plan := rangePlan{count: fetch.Count(result.Size), window: window}
+	file := part.file
+	batch := rangeBatch{pipeline: part.pipeline}
+	j.mu.Lock()
+	id, generation := j.record.Spec.JobID, j.record.Generation
+	batch.advance(j)
+	j.mu.Unlock()
+
+	// Drain through the same receiver even on pause or error so a worker can
+	// always report the last completed boundary before releasing ownership.
+	for {
+		if failure != nil {
+			cancel()
+		}
+		if !batch.deadline.IsZero() && !time.Now().Before(batch.deadline) {
+			if err := e.flush(j, file, &batch); err != nil {
+				failure = err
+				cancel()
+			}
+		}
+		for len(active) < plan.window.limit && ctx.Err() == nil {
 			j.mu.Lock()
 			work, ok := plan.take(j, time.Now())
 			if !ok {
@@ -145,45 +243,97 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 				}
 			}
 			j.mu.Unlock()
-			active++
-			go func() {
-				start, _ := fetch.Bounds(work.index, result.Size)
-				_, end := fetch.Bounds(work.index+work.chunks-1, result.Size)
-				out := rangeOutcome{rangeWork: work, bytes: end - start + 1}
-				e.slots.do(ctx, id, origin, func() {
-					began := time.Now()
-					out.latency, out.failure = fetch.Range(ctx, e.client, source, file, start, end, result.Size, result.ETag)
-					out.elapsed = time.Since(began)
-				})
-				results <- out
-			}()
+			attempt, stop := context.WithCancelCause(ctx)
+			start, _ := fetch.Bounds(work.index, result.Size)
+			_, end := fetch.Bounds(work.index+work.chunks-1, result.Size)
+			owner := &rangeOwner{cancel: func() { stop(errPreempted) }, length: end - start + 1}
+			active[owner] = true
+			go e.downloadRange(attempt, id, origin, source, file, result, work, owner, results)
 		}
-		if ctx.Err() != nil || active == 0 && len(plan.pending) == 0 {
-			return nil
-		}
-		var alarm <-chan time.Time
-		if due := plan.wake(active, batch.deadline); !due.IsZero() {
-			alarm = time.After(time.Until(due))
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-alarm:
-		case out := <-results:
-			active--
-			if ctx.Err() != nil {
-				return nil // A canceled scheduler admission can return without running.
-			}
-			if out.failure != nil {
-				if err := plan.failed(j, out); err != nil {
-					return err
+		// No active worker or pending sync may retain the old descriptor.
+		if len(active) == 0 && ctx.Err() == nil && part.path != "" && len(plan.pending) > 0 {
+			until := plan.wake(0, time.Time{})
+			if time.Until(until) >= longBackoff {
+				if err := e.flush(j, file, &batch); err != nil {
+					failure = err
+					break
 				}
+				if err := e.backoff(ctx, part, until); err != nil {
+					failure = fetch.Fault("IO")
+					break
+				}
+				if part.pipeline != nil {
+					continue
+				}
+				file = part.file
+				// Finish runs after the range workers have been canceled.
+				part.pipeline = verify.Start(parent, file)
+				batch = rangeBatch{pipeline: part.pipeline}
+				j.mu.Lock()
+				batch.advance(j)
+				j.mu.Unlock()
 				continue
 			}
-			plan.window.observe(out.bytes, out.elapsed, out.latency)
-			if err := e.stage(j, file, &batch, out.rangeWork); err != nil {
-				return err
+		}
+		out, done := plan.wait(ctx, active, batch.deadline, results)
+		if done {
+			break
+		}
+		if !active[out.owner] {
+			continue
+		}
+		if !out.partial {
+			out.owner.cancel()
+			delete(active, out.owner)
+		}
+		j.mu.Lock()
+		current := j.record.Generation == generation
+		j.mu.Unlock()
+		if !current {
+			batch.indices = nil
+			failure = fetch.Fault("SOURCE_CHANGED")
+			continue
+		}
+		switch {
+		case out.failure == nil:
+			if out.partial {
+				out.owner.units = append(out.owner.units, out.index)
+			} else {
+				plan.window.observe(out.bytes, out.elapsed, out.latency)
 			}
+			if err := e.stage(j, file, &batch, out.rangeWork); err != nil {
+				failure = err
+			}
+		case out.failure.Code == "RANGE_INVALID" || out.failure.Code == "SOURCE_CHANGED":
+			// Structural errors invalidate the response even if another worker
+			// has already triggered cancellation. Never retry with this hash.
+			if err := e.rollback(j, &batch, out.owner.units); err != nil {
+				failure = fetch.Fault("IO")
+			} else if failure == nil || out.failure.Code == "SOURCE_CHANGED" && failure.Code != "IO" {
+				failure = out.failure
+			}
+		case ctx.Err() != nil:
+			// Only complete units survive cancellation.
+		case out.preempted:
+			// Cancellation is not a network retry. Only the drained suffix is
+			// unclaimed, with its original retry budget.
+			j.mu.Lock()
+			for i := out.index; i < out.index+out.chunks; i++ {
+				delete(j.inFlight, i)
+			}
+			j.mu.Unlock()
+			plan.pending = append(plan.pending, out.rangeWork)
+		default:
+			failure = plan.failed(j, out)
 		}
 	}
+	if err := e.flush(j, file, &batch); err != nil {
+		failure = err
+	} else if parent.Err() == nil && failure == nil && batch.prefix != plan.count {
+		failure = fetch.Fault("IO")
+	}
+	j.mu.Lock()
+	clear(j.inFlight)
+	j.mu.Unlock()
+	return failure
 }

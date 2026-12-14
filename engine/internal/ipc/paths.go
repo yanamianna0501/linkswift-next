@@ -33,11 +33,15 @@ func ValidSaveDir(path string) bool {
 	return true
 }
 
+const PartsDirectory = ".linkswift-parts"
+
 func ValidRelativePath(path string) bool {
+	first := true
 	for part := range strings.SplitSeq(strings.ReplaceAll(path, `\`, "/"), "/") {
-		if !validComponent(part) {
+		if !ValidBasename(part) || first && strings.EqualFold(part, PartsDirectory) {
 			return false
 		}
+		first = false
 	}
 	return true
 }

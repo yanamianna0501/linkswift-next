@@ -270,3 +270,221 @@ func TestNestedDuplicateKeysAndEscapes(t *testing.T) {
 		t.Fatal("rejected valid escapes")
 	}
 }
+
+type countingWriter struct {
+	bytes.Buffer
+	calls int
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.calls++
+	return w.Buffer.Write(p)
+}
+
+func TestContiguousNativeFrame(t *testing.T) {
+	frame := fixtureBytes(t, "progress.bin")
+	w := new(countingWriter)
+	if err := WriteFrame(w, frame[prefixBytes:]); err != nil || w.calls != 1 || !bytes.Equal(w.Bytes(), frame) {
+		t.Fatal("frame fragmented", w.calls, err)
+	}
+}
+
+func TestTypedOutboundRejectsInvalidFields(t *testing.T) {
+	snapshot := Snapshot{JobID: testJobID, Phase: "queued", Mode: "unknown"}
+	bad := snapshot
+	bad.ChunkCounts.Pending = maxSafeCount + 1
+	next := int64(-1)
+	for _, v := range []Envelope{
+		Event{V: 1, Event: "progress", Snapshot: bad},
+		Event{V: 1, Event: "other", Snapshot: snapshot},
+		Reply{V: 1, ID: testID, OK: true, Snapshot: &snapshot, Chunks: []Chunk{}},
+		Reply{V: 1, ID: testID, OK: true, Chunks: []Chunk{}, Next: &next},
+		Reply{V: 1, ID: testID, OK: true, Directory: &DirectorySelection{}},
+		Reply{V: 1, ID: testID, Error: "IO", Snapshot: &snapshot},
+		Request{V: 1, ID: testID, Op: "get", JobID: testJobID, Limit: 1},
+		Request{V: 1, ID: testID, Op: "resume", JobID: testJobID, Source: &Source{URL: "https://example.org", Cookies: []Cookie{}, Headers: []Header{{"referer", "x\v"}}}},
+	} {
+		if _, err := EncodeEnvelope(v); !errors.Is(err, ErrInvalidEnvelope) {
+			t.Fatal(v, err)
+		}
+	}
+}
+
+func TestHTTPFieldValueASCII(t *testing.T) {
+	for ch := 0; ch < 128; ch++ {
+		h := Header{"authorization", "a" + string(rune(ch)) + "b"}
+		want := ch == 9 || ch >= 32 && ch < 127
+		if ValidHeader(h) != want {
+			t.Errorf("wrong validation for 0x%02x", ch)
+		}
+	}
+}
+
+func TestOutboxKeepsLatestPerJobAndEveryPhase(t *testing.T) {
+	out := NewOutbox(2)
+	ids := []string{testID, testJobID}
+	for seq := UInt(1); seq <= 1000; seq++ {
+		for _, id := range ids {
+			ev := Event{V: 1, Event: "progress", Snapshot: Snapshot{JobID: id, Seq: seq, Phase: "downloading", Mode: "range"}}
+			out.Enqueue(&ev)
+		}
+	}
+	if len(out.latest) != 2 || out.queue.Len() != 4 {
+		t.Fatal("unbounded progress", out.queue.Len())
+	}
+	for _, id := range ids {
+		out.Enqueue(Event{V: 1, Event: "progress", Snapshot: Snapshot{JobID: id, Seq: 1001, Phase: "paused", Mode: "range"}})
+		out.Enqueue(Event{V: 1, Event: "progress", Snapshot: Snapshot{JobID: id, Seq: 1002, Phase: "canceled", Mode: "range"}})
+	}
+	out.Close()
+	seen := make(map[string][]UInt)
+	for {
+		<-out.Ready()
+		v, ok := out.Pop()
+		if !ok {
+			break
+		}
+		s := v.(Event).Snapshot
+		seen[s.JobID] = append(seen[s.JobID], s.Seq)
+	}
+	for _, id := range ids {
+		if !reflect.DeepEqual(seen[id], []UInt{1, 1000, 1001, 1002}) {
+			t.Fatal(id, seen[id])
+		}
+	}
+}
+
+func TestChunkAndPickerParity(t *testing.T) {
+	path := "../escape"
+	one, two := int64(1), int64(2)
+	a := Chunk{Index: 1, Start: 10, End: 20, State: "pending"}
+	b := a
+	b.Index++
+	reversed := a
+	reversed.Start = 21
+	over := make([]Chunk, 257)
+	for i := range over {
+		over[i] = a
+		over[i].Index = int64(i)
+	}
+	for _, tc := range []struct {
+		reply Reply
+		valid bool
+	}{
+		{Reply{Directory: &DirectorySelection{Path: &path}}, false},
+		{Reply{Chunks: []Chunk{reversed}}, false},
+		{Reply{Chunks: []Chunk{a, b}}, true},
+		{Reply{Chunks: []Chunk{b, a}}, false},
+		{Reply{Chunks: []Chunk{a, a}}, false},
+		{Reply{Chunks: []Chunk{a}, Next: &one}, false},
+		{Reply{Chunks: []Chunk{a}, Next: &two}, true},
+		{Reply{Chunks: []Chunk{}, Next: &two}, false},
+		{Reply{Chunks: over}, false},
+		{Reply{Chunks: over[:256]}, true},
+	} {
+		r := tc.reply
+		r.V, r.ID, r.OK = 1, testID, true
+		raw, err := json.Marshal(replyWire(r))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, enc := EncodeEnvelope(r)
+		_, dec := DecodeEnvelope(raw)
+		if (enc == nil) != tc.valid || (dec == nil) != tc.valid {
+			t.Fatalf("encode=%v decode=%v expected %t", enc, dec, tc.valid)
+		}
+	}
+	page := Reply{Chunks: []Chunk{a, b}}
+	if page.ValidPage(1, 1) || page.ValidPage(2, 2) || !page.ValidPage(1, 2) {
+		t.Fatal("request page bounds")
+	}
+}
+
+func TestEscapesAndCookieBudget(t *testing.T) {
+	for _, v := range []string{`"\ud800"`, `"\uDfff"`, `{"\uD800":true}`, `"\uD800\uD800"`} {
+		if UniqueKeys([]byte(v)) {
+			t.Fatal("accepted", v)
+		}
+	}
+	for _, v := range []string{`"\\ud800"`, `"\uD800\udc00"`, `"�"`} {
+		if !UniqueKeys([]byte(v)) {
+			t.Fatal("rejected", v)
+		}
+	}
+	source := Source{URL: "https://example.org/", Headers: []Header{}, Cookies: []Cookie{{"k", strings.Repeat("x", MaxCookieBytes-2)}}}
+	if !validSource(source) {
+		t.Fatal("exact header limit")
+	}
+	source.Cookies[0].Value += "x"
+	if validSource(source) {
+		t.Fatal("accepted oversized header")
+	}
+	source.Cookies = make([]Cookie, MaxCookies+1)
+	for i := range source.Cookies {
+		source.Cookies[i] = Cookie{"a", "b"}
+	}
+	if validSource(source) {
+		t.Fatal("accepted oversized cookie list")
+	}
+}
+
+func TestOutboxBoundsAndFairEviction(t *testing.T) {
+	for _, bytesOnly := range []bool{true, false} {
+		o := NewOutbox(3)
+		if bytesOnly {
+			o.byteLimit = 1024
+		}
+		reply := Reply{V: 1, ID: testID, Error: "IO"}
+		for range o.hardLimit + 1 {
+			o.Enqueue(reply)
+		}
+		select {
+		case <-o.Failed():
+		default:
+			t.Fatal("overflow not signaled")
+		}
+		if o.WaitRoom(t.Context()) || o.queue.Len() > o.hardLimit || o.bytes > o.byteLimit {
+			t.Fatal("unbounded reliable messages")
+		}
+	}
+	o := NewOutbox(2)
+	send := func(id string) {
+		o.Enqueue(Event{V: 1, Event: "progress", Snapshot: Snapshot{JobID: id, Phase: "downloading"}})
+	}
+	for _, id := range []string{"a", "b", "c", "a", "b", "a", "c"} {
+		send(id)
+	}
+	if o.latest["b"] != nil || o.latest["a"] == nil || o.latest["c"] == nil {
+		t.Fatal("did not evict oldest update")
+	}
+	for _, id := range []string{"a", "b", "c", "a", "c"} {
+		v, ok := o.Pop()
+		if !ok || v.(Event).Snapshot.JobID != id {
+			t.Fatal(v)
+		}
+	}
+	if o.bytes != 0 || o.order.Len() != 0 {
+		t.Fatal("outbox accounting leak")
+	}
+}
+
+func TestOutboxReservesFrozenProgressBeforePhaseChange(t *testing.T) {
+	out := NewOutbox(1)
+	event := Event{V: 1, Event: "progress", Snapshot: Snapshot{JobID: testID, Phase: "downloading", Mode: "range"}}
+	out.Enqueue(event)
+	event.Snapshot.Seq++
+	out.Enqueue(event)
+	for range out.hardLimit - 1 {
+		out.Enqueue(Reply{V: 1, ID: testID, Error: "IO"})
+	}
+	event.Snapshot.Phase = "paused"
+	out.Enqueue(event)
+	select {
+	case <-out.Failed():
+	default:
+		t.Fatal("missing overflow signal")
+	}
+	if out.queue.Len()-len(out.latest) > out.hardLimit {
+		t.Fatal("frozen progress exceeded reliable count")
+	}
+}
