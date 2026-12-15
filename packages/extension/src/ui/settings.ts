@@ -14,12 +14,12 @@ export type SettingsPanel = HTMLElement & { onlinkswiftSettings?: (settings: Set
 const svgNamespace = 'http://www.w3.org/2000/svg';
 function groupIcon(paths: string[]) {
   const svg = document.createElementNS(svgNamespace, 'svg');
-  svg.setAttribute('width', '15');
-  svg.setAttribute('height', '15');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.85');
+  svg.setAttribute('stroke-width', '1.75');
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
   svg.setAttribute('aria-hidden', 'true');
@@ -109,6 +109,8 @@ export async function loadSettings(panel: SettingsPanel, send: Send, guide: Engi
 function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, state: HTMLElement, guide: EngineGuide) {
   let settings = structuredClone(initial);
   const form = document.createElement('form');
+  const scroll = document.createElement('div');
+  scroll.className = 'settings-scroll';
   const controls = document.createElement('fieldset');
   const routing = group('下载方式', ['M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2', 'M7 11l5 5 5-5', 'M12 4v12']);
   const mode = select('下载模式', modeLabels, settings.downloadMode);
@@ -139,6 +141,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   const drafts = rpcExporters.map((target) => {
     const current = settings.rpc[target];
     const endpoint = field('本地 RPC 接口地址', current.endpoint);
+    endpoint.node.className = 'technical-value';
     endpoint.node.spellcheck = false;
     const dir = target === 'idm' ? null : directory('下载保存目录', current.directory, `rpc.${target}`);
     const username = field('比特彗星用户名', current.username);
@@ -156,7 +159,8 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     const test = document.createElement('button');
     test.type = 'button';
     test.textContent = '测试连接';
-    const connection = note('');
+    const connection = document.createElement('p');
+    connection.className = 'connection-status';
     connection.setAttribute('role', 'status');
     test.onclick = async () => {
       if (!rpcEndpoint(endpoint.node.value)) {
@@ -167,7 +171,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
       }
       test.disabled = true;
       connection.textContent = '检测中…';
-      delete connection.dataset.tone;
+      connection.dataset.tone = 'loading';
       try {
         if (profile === 'live' && !await chrome.permissions.request({ origins: ['http://127.0.0.1/*'] })) {
           connection.textContent = '请授予本地回环地址（127.0.0.1）访问权限。';
@@ -283,7 +287,8 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   feedback.setAttribute('role', 'status');
   footer.append(save, dirtyBadge, feedback);
   controls.append(routing, rpc, engine, cli, advanced);
-  form.append(controls, footer);
+  scroll.append(controls);
+  form.append(scroll, footer);
   state.replaceWith(form);
 
   function clearInvalid(inputNode?: HTMLInputElement) {
@@ -300,8 +305,9 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
       showRpcTarget();
     }
     inputNode.setAttribute('aria-invalid', 'true');
-    inputNode.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
-    inputNode.focus();
+    const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    inputNode.focus({ preventScroll: true });
+    inputNode.scrollIntoView?.({ block: 'center', behavior: reducedMotion ? 'instant' : 'smooth' });
   }
 
   function syncSettings(next: Settings, saved = false) {

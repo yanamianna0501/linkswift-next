@@ -28,7 +28,7 @@ export function installCommands(extensionId: unknown, platform: Platform = 'linu
 export function engineInstallGuide(doc: Document, probe: () => Promise<ReplyData>) {
   const platform = detectPlatform(doc);
   const status = doc.createElement('span');
-  status.className = 'engine-status';
+  status.className = 'engine-status connection-status';
   status.setAttribute('role', 'status');
   status.textContent = '下载引擎待检测';
 

@@ -115,10 +115,11 @@ function syncBanner() {
 }
 
 const header = element('header');
+header.className = 'app-header';
 const brand = element('div');
 brand.className = 'brand';
 const mark = element('img');
-mark.src = './icons/48.png';
+mark.src = './icons/128.png';
 mark.alt = '';
 mark.width = mark.height = 26;
 brand.append(mark, element('h1', 'LinkSwift'));
@@ -134,6 +135,7 @@ if (document.body.classList.contains('popup')) {
     });
   });
   open.prepend(svgIcon(['M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z', 'M14 3v18']));
+  open.className = 'ghost-button';
   open.disabled = true;
   void chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
     windowId = tab?.windowId;
@@ -217,7 +219,9 @@ for (let i = 0; i < 2; i++) {
   trackBar.className = 'skeleton-bar track';
   const metaBar = element('div');
   metaBar.className = 'skeleton-bar meta';
-  card.append(titleBar, trackBar, metaBar);
+  const actionsBar = element('div');
+  actionsBar.className = 'skeleton-bar actions';
+  card.append(titleBar, trackBar, metaBar, actionsBar);
   skeleton.append(card);
 }
 
@@ -244,18 +248,25 @@ function setText(node: HTMLElement, text: string) {
   if (node.textContent !== text) node.textContent = text;
 }
 
+// Keep the text separators for assistive technology without making them flex/grid items.
+function separator(text = ' · ') {
+  const node = element('i', text);
+  node.className = 'sr-only';
+  return node;
+}
+
 function createMetrics(node: HTMLElement) {
   const phase = element('span');
   phase.className = 'metric-phase';
   node.append(phase);
   function metric(className = '') {
-    const separator = document.createTextNode('');
+    const divider = separator('');
     const value = element('span');
     if (className) value.className = className;
-    node.append(separator, value);
+    node.append(divider, value);
     return (text: string) => {
       if (value.textContent === text) return;
-      if (!!text !== !!separator.data) separator.data = text ? ' · ' : '';
+      setText(divider, text ? ' · ' : '');
       value.textContent = text;
     };
   }
@@ -299,7 +310,7 @@ function renderControls(item: ReturnType<typeof createJob>) {
   function command(key: Command, label: string, pendingLabel: string, danger = false) {
     desired.push({
       key, label: pending.has(key) ? pendingLabel : label,
-      className: danger ? 'danger-button' : undefined,
+      className: danger ? 'danger-button' : 'tint-button',
       disabled: pending.size > 0,
       run: () => void control(item, key),
     });
@@ -397,19 +408,24 @@ chunkDialog.setAttribute('aria-labelledby', chunkTitle.id);
 const chunkStatus = element('p');
 chunkStatus.className = 'panel-state';
 chunkStatus.setAttribute('role', 'status');
+const chunkOverview = element('div');
+chunkOverview.className = 'chunk-overview';
+chunkOverview.setAttribute('aria-hidden', 'true');
 const chunkList = element('ol');
 const chunkFooter = element('footer');
 chunkFooter.className = 'controls';
+const chunkPage = element('span');
+chunkPage.className = 'chunk-page';
 const chunkRetry = action('重试', () => undefined);
 chunkRetry.className = 'chunk-retry';
 chunkRetry.hidden = true;
 const first = action('返回首页', () => undefined);
 const previous = action('上一页', () => undefined);
 const next = action('下一页', () => undefined);
+for (const button of [first, previous, next]) button.className = 'ghost-button';
 const close = action('关闭', () => chunkDialog.close());
-close.className = 'accent-button';
-chunkFooter.append(chunkRetry, first, previous, next, close);
-chunkDialog.append(chunkHeader, chunkStatus, chunkList, chunkFooter);
+chunkFooter.append(chunkPage, chunkRetry, first, previous, next, close);
+chunkDialog.append(chunkHeader, chunkStatus, chunkOverview, chunkList, chunkFooter);
 document.body.append(chunkDialog);
 let chunkRequest = 0;
 let chunkJobId: string | undefined;
@@ -438,7 +454,10 @@ function updateChunkSummary(job: PublicJob) {
 async function loadChunks(jobId: string, pages: number[]) {
   const request = ++chunkRequest;
   const from = pages[pages.length - 1];
+  chunkPage.textContent = `第 ${pages.length} 页`;
+  chunkOverview.replaceChildren();
   chunkList.replaceChildren();
+  chunkList.scrollTop = 0;
   chunkStatus.textContent = '正在加载分片…';
   chunkStatus.dataset.tone = '';
   chunkRetry.hidden = true;
@@ -461,6 +480,12 @@ async function loadChunks(jobId: string, pages: number[]) {
   chunkStatus.dataset.tone = result.ok ? '' : 'error';
   chunkRetry.hidden = result.ok;
   chunkRetry.onclick = () => void loadChunks(jobId, pages);
+  chunkOverview.replaceChildren(...chunks.map(({ start, end, state }) => {
+    const segment = element('span');
+    segment.dataset.state = state;
+    segment.style.flexGrow = String(BigInt(end) - BigInt(start) + 1n);
+    return segment;
+  }));
   chunkList.replaceChildren(...chunks.map(showChunk));
 
   first.disabled = previous.disabled = pages.length === 1;
@@ -484,7 +509,7 @@ function showChunk(chunk: Chunk) {
   state.dataset.phase = { pending: 'queued', in_flight: 'downloading', committed: 'completed' }[chunk.state];
   const retries = element('span', `已重试 ${Math.max(0, chunk.attempts - 1)} 次`);
   retries.className = 'chunk-retries';
-  node.append(index, ' · ', range, ' · ', state, ' · ', retries);
+  node.append(index, separator(), range, separator(), state, separator(), retries);
   return node;
 }
 
@@ -498,6 +523,7 @@ function showJobs(jobs: PublicJob[]) {
   }
   const count = jobs.filter(({ snapshot, missing }) => !missing && (!snapshot || !terminal.has(snapshot.phase))).length;
   badge.hidden = count === 0;
+  badge.title = `${count} 个活动任务`;
   badge.textContent = String(count);
   if (count) tabs[0].setAttribute('aria-description', `${count} 个活动任务`);
   else tabs[0].removeAttribute('aria-description');

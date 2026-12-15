@@ -21,15 +21,18 @@ export function directoryControl(
   const title = doc.createElement('span');
   title.textContent = label;
   const input = doc.createElement('input');
+  input.className = 'technical-value';
   input.value = value;
   input.spellcheck = false;
   field.append(title, input);
 
   const button = doc.createElement('button');
+  button.className = 'directory-picker';
   button.type = 'button';
   button.textContent = '选择目录';
   button.setAttribute('aria-label', `选择目录：${label}`);
   const recent = doc.createElement('select');
+  recent.className = 'technical-value';
   recent.setAttribute('aria-label', `${label}的最近目录`);
   const feedback = doc.createElement('span');
   feedback.className = 'directory-feedback';

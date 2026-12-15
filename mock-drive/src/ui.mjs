@@ -57,24 +57,29 @@ function node(tag, text, classes) {
 }
 
 const svgNamespace = 'http://www.w3.org/2000/svg';
-function entryIcon(isFolder) {
-  const wrapper = node('span', '', 'fixture-icon');
-  wrapper.setAttribute('aria-hidden', 'true');
+function lineIcon(size, viewSize, pathData) {
   const svg = document.createElementNS(svgNamespace, 'svg');
-  svg.setAttribute('width', '15');
-  svg.setAttribute('height', '15');
-  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('viewBox', `0 0 ${viewSize} ${viewSize}`);
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.85');
+  svg.setAttribute('stroke-width', '1.75');
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
   const path = document.createElementNS(svgNamespace, 'path');
-  path.setAttribute('d', isFolder
-    ? 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'
-    : 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5');
+  path.setAttribute('d', pathData);
   svg.append(path);
-  wrapper.append(svg);
+  return svg;
+}
+
+function entryIcon(isFolder) {
+  const wrapper = node('span', '', isFolder ? 'fixture-icon folder' : 'fixture-icon');
+  wrapper.setAttribute('aria-hidden', 'true');
+  wrapper.append(lineIcon(22, 24, isFolder
+    ? 'M2 6.5A2.5 2.5 0 0 1 4.5 4H9l2.5 2.5h8A2.5 2.5 0 0 1 22 9v8.5a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 17.5ZM2 10h20'
+    : 'M14 2.5H7A2.5 2.5 0 0 0 4.5 5v14A2.5 2.5 0 0 0 7 21.5h10a2.5 2.5 0 0 0 2.5-2.5V8ZM14 2.5V7a1 1 0 0 0 1 1h4.5M8.5 12h7m-7 4h5'));
   return wrapper;
 }
 
@@ -170,7 +175,12 @@ function populateNav(provider, current, native, shareId) {
       navLinks.set(route, link);
       return link;
     });
-    nav.replaceChildren(navSelect, ...links);
+    const routes = node('div', '', 'drive-routes');
+    routes.append(...links);
+    const picker = node('div', '', 'provider-picker');
+    // Keep the chevron in the DOM since the fixture CSP disallows data URLs.
+    picker.append(navSelect, lineIcon(14, 14, 'm3 5 4 4 4-4'));
+    nav.replaceChildren(routes, picker);
   }
   if (navSelect.value !== provider) navSelect.value = provider;
   for (const [route, link] of navLinks) {
@@ -312,20 +322,19 @@ async function mount() {
     const selectionBadge = node('span', '', 'selection-badge');
     selectionBadge.hidden = true;
     selectionBadge.setAttribute('role', 'status');
-    headerRow.append(heading, selectionBadge);
+    headerRow.append(heading, selectionBadge, createToolbar(provider, share));
 
     const driveKind = /^\/drive\/(?:file\/)?(backup|resource)(?:\/|$)/.exec(location.pathname)?.[1];
     if (driveKind) for (const file of files) file.meta.driveId = 'classroom-' + driveKind;
-    const toolbar = createToolbar(provider, share);
     if (!files.length) {
-      root.replaceChildren(headerRow, toolbar, stateBox('当前目录暂无文件。'));
+      root.replaceChildren(headerRow, stateBox('当前目录暂无文件。'));
       return;
     }
     const list = createList(files, provider, share, shareId, projectionOnly, (count) => {
       selectionBadge.hidden = count === 0;
       selectionBadge.textContent = count ? `已选 ${count} 项` : '';
     });
-    root.replaceChildren(headerRow, toolbar, list);
+    root.replaceChildren(headerRow, list);
   } catch {
     if (mountId === revision) root.replaceChildren(stateBox('无法加载模拟文件。', 'error', () => void mount()));
   }

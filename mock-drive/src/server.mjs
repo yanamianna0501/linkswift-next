@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { FaultScenarios, faultModes, handleFile } from './faults.mjs';
 import { fixtureIds, getFixture } from './files.mjs';
 import { htmlHeaders, htmlType, redirect, send } from './http.mjs';
-import { oauth, sessionCookie } from './oauth.mjs';
+import { brandSvg, oauth, sessionCookie } from './oauth.mjs';
 import { handleProviderApi, handleReplay, providers } from './providers.mjs';
 import { handleRpc, isRpcPath } from './rpc-stubs.mjs';
 
@@ -53,7 +53,14 @@ const uiDocument = (delay) => `<!doctype html>
 <html lang="zh-CN" data-theme="light">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LinkSwift 模拟网盘</title><link rel="stylesheet" href="/assets/drive.css"><script type="module" src="/assets/drive.mjs"></script></head>
-<body><header><nav aria-label="网盘导航"></nav><button id="fixture-theme" type="button" aria-pressed="false">深色模式</button></header>
+<body><header>
+<div class="drive-brand"><span class="brand-badge">${brandSvg}</span>MockDrive</div>
+<nav aria-label="网盘导航"></nav>
+<button id="fixture-theme" type="button" aria-pressed="false" aria-label="深色模式" title="深色模式">
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path class="moon" d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/>
+<g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></g>
+</svg></button></header>
 <main data-delay="${delay}"><p>正在加载文件…</p></main></body></html>`;
 
 function open(server, port) {
