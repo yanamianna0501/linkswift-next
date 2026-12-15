@@ -5,8 +5,13 @@ package queue
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"syscall"
 )
+
+func (p *publication) replace(name string) error {
+	return relativeOp(syscall.SYS_RENAMEAT, p.src.Fd(), p.dst.Fd(), 0, filepath.Base(p.part), name)
+}
 
 func moveExclusive(string, string) error { return errors.ErrUnsupported }
 

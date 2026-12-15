@@ -203,17 +203,26 @@ func startHost(t *testing.T, stateDir, downloadDir string) *host {
 	return &host{process: startProcess(t, readFrame, hostBinary, "--state-dir", stateDir, "--download-dir", downloadDir)}
 }
 
+type hash struct {
+	Algorithm string `json:"algorithm"`
+	Value     string `json:"value"`
+}
+
 type snapshot struct {
-	JobID          string `json:"jobId"`
-	Seq            string `json:"seq"`
-	Phase          string `json:"phase"`
-	Mode           string `json:"mode"`
-	CommittedBytes string `json:"committedBytes"`
-	TotalBytes     string `json:"totalBytes"`
-	SHA256         string `json:"sha256"`
-	Error          string `json:"error"`
-	SaveDir        string `json:"saveDir"`
-	RelativePath   string `json:"relativePath"`
+	VerifiedHash    *hash  `json:"verifiedHash"`
+	Priority        string `json:"priority"`
+	ConflictPolicy  string `json:"conflictPolicy"`
+	SkippedExisting bool   `json:"skippedExisting"`
+	JobID           string `json:"jobId"`
+	Seq             string `json:"seq"`
+	Phase           string `json:"phase"`
+	Mode            string `json:"mode"`
+	CommittedBytes  string `json:"committedBytes"`
+	TotalBytes      string `json:"totalBytes"`
+	SHA256          string `json:"sha256"`
+	Error           string `json:"error"`
+	SaveDir         string `json:"saveDir"`
+	RelativePath    string `json:"relativePath"`
 }
 
 type chunk struct {
@@ -225,14 +234,17 @@ type chunk struct {
 }
 
 type envelope struct {
-	V        int      `json:"v"`
-	ID       string   `json:"id"`
-	OK       bool     `json:"ok"`
-	Event    string   `json:"event"`
-	Snapshot snapshot `json:"snapshot"`
-	Error    string   `json:"error"`
-	Chunks   []chunk  `json:"chunks"`
-	Next     *int     `json:"next"`
+	Affected *int              `json:"affected"`
+	Cleared  *int              `json:"cleared"`
+	Config   map[string]string `json:"config"`
+	V        int               `json:"v"`
+	ID       string            `json:"id"`
+	OK       bool              `json:"ok"`
+	Event    string            `json:"event"`
+	Snapshot snapshot          `json:"snapshot"`
+	Error    string            `json:"error"`
+	Chunks   []chunk           `json:"chunks"`
+	Next     *int              `json:"next"`
 }
 
 func uuid() string {

@@ -3,12 +3,17 @@ package queue
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"syscall"
 )
 
 const linkTrap = syscall.SYS_LINKAT
+
+func (p *publication) replace(name string) error {
+	return syscall.Renameat(int(p.src.Fd()), filepath.Base(p.part), int(p.dst.Fd()), name)
+}
 
 func moveExclusive(src, dst string) error {
 	cwd := -100

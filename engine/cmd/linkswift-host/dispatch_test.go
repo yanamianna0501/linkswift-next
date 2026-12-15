@@ -183,3 +183,37 @@ func decodeReply(t *testing.T, body []byte) ipc.Reply {
 	}
 	return reply
 }
+
+func TestEngineCommandsBothTransports(t *testing.T) {
+	for _, connect := range []func(*testing.T, *host) func(ipc.Request) ipc.Reply{nativeRequests, debugRequests} {
+		e, err := queue.OpenVersion(t.Context(), t.TempDir(), t.TempDir(), "test-build")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { e.Close() })
+		send := connect(t, &host{engine: e})
+		for _, op := range []string{"get_info", "get_config", "set_config", "pause_all", "clear_history", "set_priority", "reveal_in_folder"} {
+			req := ipc.Request{V: 1, ID: pickerRequestID, Op: op}
+			switch op {
+			case "set_config":
+				rate := ipc.UInt(777)
+				req.Config = &ipc.EngineConfigPatch{MaxBytesPerSec: &rate}
+			case "set_priority":
+				req.Priority = ipc.High
+				req.JobID = pickerRequestID
+			case "reveal_in_folder":
+				req.JobID = pickerRequestID
+			}
+			r := send(req)
+			if !r.ValidFor(req) || req.JobID != "" && r.Error != "NOT_FOUND" || req.JobID == "" && !r.OK {
+				t.Fatal(op, r)
+			}
+			if op == "get_info" && (r.Info.EngineVersion != "test-build" || r.Info.Platform == "" || r.Info.Arch == "" || len(r.Info.Capabilities) == 0 || r.Info.Config.ConcurrencyPreset != ipc.Balanced) {
+				t.Fatal(r.Info)
+			}
+			if op == "set_config" && r.Config.MaxBytesPerSec != 777 {
+				t.Fatal(r.Config)
+			}
+		}
+	}
+}

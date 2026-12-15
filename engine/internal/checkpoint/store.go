@@ -17,6 +17,9 @@ import (
 
 type Record struct {
 	Spec ipc.Spec
+	// A live override keeps the submitted spec immutable for idempotent submit.
+	Priority        ipc.JobPriority `json:",omitempty"`
+	SkippedExisting bool            `json:",omitempty"`
 	// SaveDir is the resolved host directory, including when Spec.SaveDir was omitted.
 	SaveDir      string
 	Phase        string
@@ -31,7 +34,7 @@ type Record struct {
 	Digest       string
 	Error        string
 	PublishName  string
-	// MovePending records an exclusive rename intent before the staging file is moved.
+	// MovePending records a rename intent before the staging file is moved.
 	MovePending bool `json:",omitempty"`
 	// Once set, the completed destination was synced before staging removal.
 	Published  bool
@@ -105,7 +108,9 @@ var jobFile = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.js
 
 func (r *Record) valid(name string) bool {
 	count := fetch.Count(r.Size)
-	if r.Spec.JobID+".json" != name || r.Size < -1 || r.SequenceEnd < 0 ||
+	if !r.Spec.ValidOptions() || r.Priority != "" && !r.Priority.Valid() ||
+		r.SkippedExisting && (!r.Published || r.Spec.ConflictPolicy != ipc.Skip || r.PublishName != r.Spec.FileName) ||
+		r.Spec.JobID+".json" != name || r.Size < -1 || r.SequenceEnd < 0 ||
 		!ipc.ValidState(r.Phase, r.Mode, r.Error) || !ipc.ValidBasename(r.Spec.FileName) ||
 		(r.SaveDir != "" && (!ipc.ValidSaveDir(r.SaveDir) || !filepath.IsAbs(r.SaveDir))) ||
 		(r.Spec.SaveDir != "" && (!ipc.ValidSaveDir(r.Spec.SaveDir) || !filepath.IsAbs(r.Spec.SaveDir))) ||
@@ -135,7 +140,8 @@ func (r *Record) valid(name string) bool {
 	}
 	return (r.Published || r.Phase == "verifying" || r.Phase == "failed" && r.Error == "IO") &&
 		r.Size >= 0 && ipc.ValidBasename(r.PublishName) && ipc.ValidDigest(r.Digest) &&
-		(r.Spec.ExpectedSHA256 == nil || *r.Spec.ExpectedSHA256 == r.Digest)
+		(r.Spec.ExpectedSHA256 == nil || *r.Spec.ExpectedSHA256 == r.Digest) &&
+		(r.Spec.ExpectedHash == nil || r.Spec.ExpectedHash.Algorithm != "sha256" || r.Spec.ExpectedHash.Value == r.Digest)
 }
 
 // Load isolates malformed records. Callers serving job requests use LoadReporting
@@ -185,6 +191,28 @@ func (s *Store) Save(record *Record, part *os.File) (err error) {
 			return err
 		}
 	}
+	return s.saveJSON(name, record)
+}
+
+func (s *Store) LoadConfig() (ipc.EngineConfig, error) {
+	data, err := os.ReadFile(filepath.Join(s.dir, "config.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return ipc.EngineConfig{ConcurrencyPreset: ipc.Balanced}, nil
+	}
+	if err != nil {
+		return ipc.EngineConfig{}, err
+	}
+	return ipc.DecodeConfig(data)
+}
+
+func (s *Store) SaveConfig(c ipc.EngineConfig) error {
+	if !c.Valid() {
+		return ipc.ErrInvalidEnvelope
+	}
+	return s.saveJSON("config.json", c)
+}
+
+func (s *Store) saveJSON(name string, value any) (err error) {
 	file, err := os.CreateTemp(s.dir, ".checkpoint-*")
 	if err != nil {
 		return err
@@ -197,7 +225,7 @@ func (s *Store) Save(record *Record, part *os.File) (err error) {
 			}
 		}
 	}()
-	err = json.NewEncoder(file).Encode(record)
+	err = json.NewEncoder(file).Encode(value)
 	if err == nil {
 		err = s.syncFile(file)
 	}

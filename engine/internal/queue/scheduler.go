@@ -3,6 +3,7 @@ package queue
 import (
 	"container/list"
 	"context"
+	"sort"
 	"sync"
 	"time"
 
@@ -11,8 +12,10 @@ import (
 )
 
 const (
-	globalLimit = 16
-	jobLimit    = 4
+	globalLimit    = 16
+	jobLimit       = 4
+	maxJobLimit    = 6
+	maxGlobalLimit = 24
 )
 
 type attempt struct {
@@ -25,6 +28,7 @@ type readyJob struct {
 	id       string
 	attempts []*attempt
 	queue    *list.List
+	order    uint64
 }
 
 // Only runnable jobs rotate through ready. Each blocked group is linked
@@ -38,10 +42,15 @@ type scheduler struct {
 	pending                          map[string]*list.Element
 	jobs, origins                    map[string]int
 	active                           int
+	limits                           policy.Limits
+	high                             map[string]bool
+	order                            uint64
+	changed                          chan struct{}
 }
 
 func newScheduler() *scheduler {
 	return &scheduler{
+		limits: policy.Preset(""), high: make(map[string]bool), changed: make(chan struct{}),
 		pending:            make(map[string]*list.Element),
 		jobs:               make(map[string]int),
 		origins:            make(map[string]int),
@@ -111,6 +120,9 @@ func (s *scheduler) acquire(ctx context.Context, job, origin string, files chan 
 		decrement(s.jobs, job)
 		decrement(s.origins, origin)
 		s.active--
+		// Promote origin waiters before re-queuing the job that just ran.
+		// Otherwise a simultaneous job/origin limit can starve its peers.
+		s.wakeOrigin(origin)
 		if entry := s.pending[job]; entry != nil {
 			group := entry.Value.(*readyJob)
 			if group.queue == &s.waitingJobs {
@@ -118,7 +130,6 @@ func (s *scheduler) acquire(ctx context.Context, job, origin string, files chan 
 				s.queue(group)
 			}
 		}
-		s.wakeOrigin(origin)
 		s.dispatch()
 	}
 }
@@ -136,7 +147,7 @@ func (s *scheduler) unlink(g *readyJob) {
 }
 
 func (s *scheduler) saturated(origin string) bool {
-	return origin != "" && (s.origins[origin] >= policy.PerOrigin || time.Now().Before(s.cooldown[origin]))
+	return origin != "" && (s.origins[origin] >= s.limits.Origin || time.Now().Before(s.cooldown[origin]))
 }
 
 func (s *scheduler) queue(g *readyJob) {
@@ -145,9 +156,9 @@ func (s *scheduler) queue(g *readyJob) {
 	}
 	t := g.attempts[0]
 	switch {
-	case s.jobs[g.id] >= jobLimit:
+	case s.jobs[g.id] >= s.limits.Job:
 		g.queue = &s.waitingJobs
-	case t.files != nil && s.fileUsers[t.origin] >= policy.PerOrigin:
+	case t.files != nil && s.fileUsers[t.origin] >= s.limits.Origin:
 		// One saturated origin must leave room for other origins even
 		// when all its range workers are waiting for the same cooldown.
 		if s.waitingOriginFiles[t.origin] == nil {
@@ -159,10 +170,22 @@ func (s *scheduler) queue(g *readyJob) {
 			s.blocked[t.origin] = new(list.List)
 		}
 		g.queue = s.blocked[t.origin]
-	case t.files != nil && len(t.files) == cap(t.files):
+	case t.files != nil && len(t.files) >= min(s.limits.Global, cap(t.files)):
 		g.queue = &s.waitingFiles
 	default:
 		g.queue = &s.ready
+	}
+	s.order++
+	g.order = s.order
+	// Each list is FIFO within a priority tier, including origin and file
+	// waiters. A dispatched job rejoins at the tail of its own tier.
+	if s.high[g.id] {
+		for el := g.queue.Front(); el != nil; el = el.Next() {
+			if !s.high[el.Value.(*readyJob).id] {
+				s.pending[g.id] = g.queue.InsertBefore(g, el)
+				return
+			}
+		}
 	}
 	s.pending[g.id] = g.queue.PushBack(g)
 }
@@ -172,7 +195,7 @@ func (s *scheduler) wakeOrigin(origin string) {
 		return
 	}
 	q := s.blocked[origin]
-	for n := policy.PerOrigin - s.origins[origin]; n > 0 && q != nil && q.Len() > 0; {
+	for n := s.limits.Origin - s.origins[origin]; n > 0 && q != nil && q.Len() > 0; {
 		g := q.Front().Value.(*readyJob)
 		s.unlink(g)
 		s.queue(g)
@@ -183,7 +206,7 @@ func (s *scheduler) wakeOrigin(origin string) {
 }
 
 func (s *scheduler) wakeOriginFile(origin string) {
-	if q := s.waitingOriginFiles[origin]; q != nil && s.fileUsers[origin] < policy.PerOrigin {
+	if q := s.waitingOriginFiles[origin]; q != nil && s.fileUsers[origin] < s.limits.Origin {
 		g := q.Front().Value.(*readyJob)
 		s.unlink(g)
 		s.queue(g)
@@ -205,13 +228,13 @@ func (s *scheduler) releaseFile(files chan struct{}, origin string) {
 }
 
 func (s *scheduler) dispatch() {
-	for s.active < globalLimit {
+	for s.active < s.limits.Global {
 		// Check file waiters at dispatch time. A promoted probe might have
 		// been canceled or become rate limited before it could take a slot.
 		if front := s.waitingFiles.Front(); front != nil {
 			g := front.Value.(*readyJob)
 			files := g.attempts[0].files
-			if len(files) < cap(files) {
+			if len(files) < min(s.limits.Global, cap(files)) {
 				s.unlink(g)
 				s.queue(g)
 				if g.queue != &s.ready {
@@ -225,11 +248,15 @@ func (s *scheduler) dispatch() {
 		g := s.ready.Front().Value.(*readyJob)
 		t := g.attempts[0]
 		s.unlink(g)
-		if s.saturated(t.origin) || s.jobs[g.id] >= jobLimit || t.files != nil && s.fileUsers[t.origin] >= policy.PerOrigin {
+		if s.saturated(t.origin) || s.jobs[g.id] >= s.limits.Job || t.files != nil && s.fileUsers[t.origin] >= s.limits.Origin {
 			s.queue(g)
 			continue
 		}
 		if t.files != nil {
+			if len(t.files) >= s.limits.Global {
+				s.queue(g)
+				continue
+			}
 			select {
 			case t.files <- struct{}{}:
 				if t.origin != "" {
@@ -281,4 +308,53 @@ func decrement(counts map[string]int, key string) {
 	if counts[key]--; counts[key] == 0 {
 		delete(counts, key)
 	}
+}
+
+func (s *scheduler) priority(id string, high bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if high == s.high[id] {
+		return
+	}
+	if high {
+		s.high[id] = true
+	} else {
+		delete(s.high, id)
+	}
+	if el := s.pending[id]; el != nil {
+		g := el.Value.(*readyJob)
+		s.unlink(g)
+		s.queue(g)
+		s.dispatch()
+	}
+}
+
+func (s *scheduler) configure(limits policy.Limits) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limits == s.limits {
+		return
+	}
+	s.limits = limits
+	close(s.changed)
+	s.changed = make(chan struct{})
+	// Reclassify every waiter, including origins whose last active request
+	// may be stalled. Preserve FIFO order across the change.
+	groups := make([]*readyJob, 0, len(s.pending))
+	for _, el := range s.pending {
+		g := el.Value.(*readyJob)
+		groups = append(groups, g)
+		s.unlink(g)
+	}
+	sort.Slice(groups, func(i, j int) bool { return groups[i].order < groups[j].order })
+	for _, g := range groups {
+		s.queue(g)
+	}
+	s.dispatch()
+}
+
+func (s *scheduler) window() (int, <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.limits.Job, s.changed
 }

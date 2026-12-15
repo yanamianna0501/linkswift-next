@@ -116,6 +116,13 @@ func (p *publication) commit(ctx context.Context, e *Engine, record *checkpoint.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if record.MovePending {
+		// An overwrite intent is already durable before replacing the entry.
+		if err := p.replace(name); err != nil {
+			return err
+		}
+		return p.checkTarget(name)
+	}
 	var err error
 	if e.linkFile != nil {
 		err = e.linkFile(p.part, dst)
@@ -157,7 +164,7 @@ func syncPublication(part, dir string, moved bool) error {
 		return err
 	}
 	if moved {
-		// An exclusive rename changes both directories.
+		// A rename changes both directories.
 		return checkpoint.SyncDir(filepath.Dir(part))
 	}
 	return nil

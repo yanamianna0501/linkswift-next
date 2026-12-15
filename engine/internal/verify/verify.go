@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -20,7 +19,7 @@ import (
 
 // readPrefix extends the same SHA-256 state in file order, never crossing a
 // hole in a partially downloaded file.
-func readPrefix(ctx context.Context, file io.ReaderAt, h hash.Hash, buf []byte, start, end int64) error {
+func readPrefix(ctx context.Context, file io.ReaderAt, h io.Writer, buf []byte, start, end int64) error {
 	if end < start {
 		return errors.New("verification prefix regressed")
 	}

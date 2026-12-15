@@ -212,7 +212,7 @@ func (s *Server) rpc(w http.ResponseWriter, r *http.Request) {
 
 	replies := make(chan ipc.Envelope, 1)
 	session := s.newSession(func(envelope ipc.Envelope) {
-		if reply, ok := envelope.(ipc.Reply); ok && reply.ID == request.ID {
+		if reply, ok := envelope.(ipc.Reply); ok && reply.ValidFor(request) {
 			select {
 			case replies <- reply:
 			default:

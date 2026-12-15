@@ -12,10 +12,18 @@ const maxRangeChunks = (64 << 20) / fetch.ChunkSize
 
 type rangeWindow struct {
 	limit      int
+	ceiling    int
 	rate       float64 // smoothed bytes/s per request, excluding scheduler wait
 	latency    time.Duration
 	slow, good int
 	cooldown   time.Time
+}
+
+func (w *rangeWindow) maximum() int {
+	if w.ceiling == 0 {
+		return jobLimit
+	}
+	return w.ceiling
 }
 
 func (w *rangeWindow) reduce() {
@@ -55,7 +63,7 @@ func (w *rangeWindow) observe(bytes int64, elapsed, latency time.Duration) {
 	}
 	w.slow = 0
 	w.good++
-	if w.limit < jobLimit && w.good >= jobLimit {
+	if w.limit < w.maximum() && w.good >= w.maximum() {
 		w.limit++
 		w.good = 0
 	}
@@ -64,10 +72,10 @@ func (w *rangeWindow) observe(bytes int64, elapsed, latency time.Duration) {
 // Target roughly one second per request, retaining enough work for two
 // parallel waves. Probe at 4 MiB and return to small requests under pressure.
 func (w *rangeWindow) width(unclaimed int64) int64 {
-	if w.limit < jobLimit || w.good < jobLimit {
+	if w.limit < w.maximum() || w.good < w.maximum() {
 		return 1
 	}
-	capacity := min(maxRangeChunks, unclaimed/(2*jobLimit))
+	capacity := min(maxRangeChunks, unclaimed/int64(2*w.maximum()))
 	width := int64(1)
 	for width*2 <= capacity && float64(width*2*fetch.ChunkSize) <= w.rate {
 		width *= 2

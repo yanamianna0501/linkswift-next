@@ -47,6 +47,7 @@ type rangePlan struct {
 	count, cursor int64
 	pending       []rangeWork
 	window        rangeWindow
+	changed       <-chan struct{}
 }
 
 // take consumes a bounded retry or advances the cursor over a contiguous
@@ -194,6 +195,8 @@ func (p *rangePlan) wait(ctx context.Context, active map[*rangeOwner]bool, deadl
 	select {
 	case <-ctx.Done():
 		return out, len(active) == 0
+	case <-p.changed:
+		return out, false
 	case <-alarm:
 		return out, false
 	case out = <-results:
@@ -207,7 +210,7 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 	defer cancel()
 	// Each owner emits at most one outcome per unit. Capacity covers
 	// every active response even while the coordinator is blocked in Sync.
-	results := make(chan rangeOutcome, jobLimit*maxRangeChunks)
+	results := make(chan rangeOutcome, maxJobLimit*maxRangeChunks)
 	active := make(map[*rangeOwner]bool)
 	plan := rangePlan{count: fetch.Count(result.Size), window: window}
 	file := part.file
@@ -220,6 +223,15 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 	// Drain through the same receiver even on pause or error so a worker can
 	// always report the last completed boundary before releasing ownership.
 	for {
+		ceiling, changed := e.slots.window()
+		plan.changed = changed
+		if ceiling != plan.window.maximum() {
+			if plan.window.limit == plan.window.maximum() {
+				plan.window.limit = ceiling
+			}
+			plan.window.ceiling = ceiling
+			plan.window.limit = min(plan.window.limit, ceiling)
+		}
 		if failure != nil {
 			cancel()
 		}
@@ -267,7 +279,7 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 				}
 				file = part.file
 				// Finish runs after the range workers have been canceled.
-				part.pipeline = verify.Start(parent, file)
+				part.pipeline = verify.StartHash(parent, file, j.record.Spec.ExpectedHash)
 				batch = rangeBatch{pipeline: part.pipeline}
 				j.mu.Lock()
 				batch.advance(j)
@@ -314,6 +326,8 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 			}
 		case ctx.Err() != nil:
 			// Only complete units survive cancellation.
+		case part.rotate && out.failure.Retry && !out.preempted:
+			failure = out.failure
 		case out.preempted:
 			// Cancellation is not a network retry. Only the drained suffix is
 			// unclaimed, with its original retry budget.
