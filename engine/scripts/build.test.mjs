@@ -34,10 +34,13 @@ test('pins the native host despite inherited Go targets and isolates explicit cr
       ['windows', 'arm64', '', 'linkswift-host.exe'],
     ]) {
       if (GOOS === 'windows' && GOARCH === 'arm64') host.GOHOSTOS = 'windows';
-      process.argv = argv.slice(0, 2);
-      if (folder) process.argv.push(`--target=${GOOS}/${GOARCH}`);
-      await build(`${GOOS}-${GOARCH}`);
-      assert.deepEqual(actual, { GOOS, GOARCH, CGO_ENABLED: '0', output: join(bin, folder, filename) });
+      // Release bundles always pass an explicit target, even on a matching host.
+      const target = [`--target=${GOOS}/${GOARCH}`];
+      for (const args of folder ? [target] : [[], target]) {
+        process.argv = [...argv.slice(0, 2), ...args];
+        await build(`${GOOS}-${GOARCH}-${args.length}`);
+        assert.deepEqual(actual, { GOOS, GOARCH, CGO_ENABLED: '0', output: join(bin, folder, filename) });
+      }
     }
     process.argv = [...argv.slice(0, 2), '--target=../escape'];
     await assert.rejects(build('invalid'), /Expected --target/);

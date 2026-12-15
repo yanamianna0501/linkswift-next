@@ -21,10 +21,13 @@ if (-not (Test-Path -LiteralPath $hostBinary -PathType Leaf)) {
     throw "Missing $hostBinary. Extract the complete Windows release bundle or build the native host with npm run build:engine."
 }
 $hostBinary = (Resolve-Path -LiteralPath $hostBinary).ProviderPath
+# The Windows test redirects all three literal Software roots to its disposable HKCU tree.
+$chromeRoot = 'Software\'
 $registryRoots = [ordered]@{
-    chrome = 'Software\Google\Chrome\NativeMessagingHosts'
-    chromium = 'Software\Chromium\NativeMessagingHosts'
+    chrome = $chromeRoot + 'Google\Chrome\NativeMessagingHosts'
+    chromium = $chromeRoot + 'Chromium\NativeMessagingHosts'
     edge = 'Software\Microsoft\Edge\NativeMessagingHosts'
+    brave = 'Software\BraveSoftware\Brave-Browser\NativeMessagingHosts'
 }
 # powershell.exe -File passes a comma-separated argument as one string.
 $targets = @()
@@ -33,7 +36,7 @@ foreach ($item in ($Browsers -split ',')) {
     if ($browser -eq 'all') {
         $targets = @($registryRoots.Keys)
     } elseif (-not $registryRoots.Contains($browser)) {
-        throw "Unknown browser: $item. Choose chrome, chromium, edge or all."
+        throw "Unknown browser: $item. Choose chrome, chromium, edge, brave or all."
     } elseif ($targets -notcontains $browser) {
         $targets += $browser
     }

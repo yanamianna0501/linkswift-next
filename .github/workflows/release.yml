@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [darwin-arm64, darwin-amd64, linux-amd64, windows-amd64]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '26'
+          cache: npm
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.24.x'
+          cache: false
+      - run: npm ci
+      - run: node scripts/build-release-bundle.mjs --target=${{ matrix.target }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bundle-${{ matrix.target }}
+          path: |
+            dist-release/*.tar.gz
+            dist-release/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  checksums:
+    needs: bundle
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: bundle-*
+          merge-multiple: true
+          path: release
+      - run: sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+        working-directory: release
+      - uses: actions/upload-artifact@v6
+        with:
+          name: checksums
+          path: release/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    needs: checksums
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          merge-multiple: true
+          path: release
+      - name: Publish verified archives
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes *.tar.gz *.zip SHA256SUMS.txt
