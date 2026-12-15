@@ -11,7 +11,7 @@ import { uc } from './uc'
 import { pan123 } from './123pan'
 import { mockdrive } from './mockdrive'
 
-export type { Adapter, AdapterCode, AdapterContext, RequiredHeader, Resolution, ResolveOptions, Selection, TempSaved } from './types'
+export type { Adapter, AdapterCode, AdapterContext, Expansion, ExpansionCursor, RequiredHeader, Resolution, ResolveOptions, Selection, TempSaved } from './types'
 export { buildBaiduOAuthUrl, readBaiduOAuthCallback } from './baidu'
 
 export const adapters: Record<Provider, Adapter> = {

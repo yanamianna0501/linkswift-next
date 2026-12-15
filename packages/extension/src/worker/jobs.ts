@@ -1,12 +1,12 @@
 import { isSpec } from '@linkswift/protocol';
-import type { Event, Request, Source, Spec, Snapshot } from '@linkswift/protocol';
+import type { ConflictPolicy, Event, JobPriority, Request, Source, Spec, Snapshot } from '@linkswift/protocol';
 import type { Selection } from '../adapters';
 import { adapters } from '../adapters';
 import type { PublicJob, QueueUpdate } from '../shared/messages';
 import type { Route } from '../shared/routes';
 import { Semaphore } from './semaphore';
 import { fileIdentity, shareDigest } from '../shared/identity';
-import { Destinations, directory } from './destination';
+import { Destinations } from './destination';
 import { findSourceTab, finished, JobStore, refreshMetadata, shareScope } from './job-store';
 import type { StoredJob } from './job-store';
 import type { Transport } from './transport';
@@ -54,6 +54,7 @@ export class JobQueue {
   constructor(
     private readonly transport: () => Promise<Transport>,
     private readonly refresh: (route: Route, tabId: number, file: Selection) => Promise<Source | null>,
+    private readonly onTerminal?: (phase: 'completed' | 'failed', name: string) => void,
   ) {
     void this.initialize().catch(() => undefined);
   }
@@ -162,6 +163,9 @@ export class JobQueue {
     if (cancelFailed) delete job.cancelRequested;
     delete job.missing;
     delete job.checkFailed;
+    if (value.phase !== job.snapshot?.phase && (value.phase === 'completed' || value.phase === 'failed')) {
+      this.onTerminal?.(value.phase, job.displayName ?? job.spec.fileName);
+    }
     job.snapshot = value;
     this.index(job);
     if (finished(job)) {
@@ -323,7 +327,7 @@ export class JobQueue {
   }
 
   async submitMany(route: Route, tabId: number, inputs: Input[], saveDir?: string, incognito = false,
-    allowDuplicate = false, destinations = new Destinations()): Promise<Submission[]> {
+    allowDuplicate = false, destinations = new Destinations(), conflictPolicy: ConflictPolicy = 'rename'): Promise<Submission[]> {
     const [, scope, shares] = await Promise.all([this.initialize(), shareScope(route),
       Promise.all(inputs.map(({ file }) => shareDigest(file.meta)))]);
 
@@ -334,11 +338,12 @@ export class JobQueue {
       const { id, source, file } = input;
       const existing = this.rows.get(id);
       const jobId = existing ? requestId() : id;
-      const relativePath = directory(file);
+      const relativePath = destinations.directory(file);
       if (relativePath === null) continue;
       const spec: Spec = {
         jobId, provider: route.provider, fileId: file.id, fileName: file.name,
-        expectedBytes: file.size, expectedSha256: file.sha256 ?? null,
+        expectedBytes: file.size, expectedSha256: file.sha256 ?? (file.expectedHash?.algorithm === 'sha256' ? file.expectedHash.value : null),
+        conflictPolicy, ...(file.expectedHash && { expectedHash: file.expectedHash }),
         ...(saveDir ? { saveDir } : {}),
         ...(relativePath ? { relativePath } : {}),
       };
@@ -567,7 +572,7 @@ export class JobQueue {
         }
         const { route, id: tabId } = tab;
         const { fileId: id, fileName: name, expectedBytes: size, expectedSha256: sha256 } = job.spec;
-        const file = { id, name: job.displayName ?? name, size, sha256, meta: job.fileMeta,
+        const file = { id, name: job.displayName ?? name, size, sha256, expectedHash: job.spec.expectedHash ?? undefined, meta: job.fileMeta,
           relativePath: job.spec.relativePath, tempSaved: job.tempSaved };
         const source = await this.refresh(route, tabId, file).catch(() => null);
         if (!valid()) return false;
@@ -622,6 +627,57 @@ export class JobQueue {
       if (valid()) this.problem(job, 'offline');
     }
     return false;
+  }
+
+  async reveal(jobId: string) {
+    await this.initialize();
+    if (!this.rows.has(jobId)) return false;
+    const reply = await this.send({ op: 'reveal_in_folder', jobId });
+    return reply.ok && 'revealed' in reply;
+  }
+
+  async setPriority(jobId: string, priority: JobPriority) {
+    await this.initialize();
+    const job = this.rows.get(jobId);
+    if (!job || job.missing || job.cancelRequested || finished(job)) return false;
+    const reply = await this.send({ op: 'set_priority', jobId, priority });
+    if (!reply.ok || !('snapshot' in reply) || reply.snapshot.jobId !== jobId) return false;
+    if (this.snapshot(job, reply.snapshot)) {
+      job.spec.priority = reply.snapshot.priority ?? priority;
+      await this.saveSnapshot(job);
+    }
+    return true;
+  }
+
+  async pauseAll() {
+    await this.initialize();
+    const reply = await this.send({ op: 'pause_all' });
+    if (!reply.ok || !('affected' in reply)) return;
+    const active = [...this.rows.values()].filter(job => !job.missing && !job.cancelRequested &&
+      job.snapshot && ['queued', 'probing', 'downloading', 'verifying'].includes(job.snapshot.phase));
+    await Promise.all(active.map(job => this.reconcile(job)));
+    return reply.affected;
+  }
+
+  async resumeAll() {
+    await this.initialize();
+    const paused = [...this.rows.values()].filter(job => !job.cancelRequested && !job.missing &&
+      (job.snapshot?.phase === 'paused' || job.snapshot?.phase === 'needs_source'));
+    const workers = new Semaphore(4);
+    const results = await Promise.all(paused.map(job => workers.run(() => this.control(job.spec.jobId, 'resume'))));
+    return results.filter(Boolean).length;
+  }
+
+  async clearHistory() {
+    await this.initialize();
+    const history = [...this.rows.values()].filter(job => finished(job) || job.snapshot?.phase === 'failed')
+      .map(job => ({ job, snapshot: job.snapshot, generation: job.generation }));
+    const reply = await this.send({ op: 'clear_history' });
+    if (!reply.ok || !('cleared' in reply)) return;
+    const removed = await Promise.all(history.map(({ job, snapshot, generation }) =>
+      job.snapshot === snapshot && this.sameGeneration(job, generation) ? this.drop(job) : true));
+    this.history = this.history.filter(id => this.rows.has(id));
+    if (removed.every(Boolean)) return reply.cleared;
   }
 
   problemFor(jobId: string) {

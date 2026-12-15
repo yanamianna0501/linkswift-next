@@ -47,12 +47,18 @@ export async function sendAria2(config: Aria2Config, file: ExportFile, fetcher?:
   const dir = joinSaveDirectory(config.dir ?? file.saveDir, file.relativePath)
   if (dir === null || !validFile(file)) return fail('configuration')
   const options: Record<string, string | string[]> = { out: file.name, header: headerLines(file) }
+  if (file.conflictPolicy) {
+    options['allow-overwrite'] = String(file.conflictPolicy === 'overwrite')
+    options['auto-file-renaming'] = String(file.conflictPolicy === 'rename')
+  }
+  const mirrors = file.mirrors ?? []
+  if (mirrors.length > 8 || mirrors.some(url => !safeAddress(url))) return fail('configuration')
   const userAgent = header(file, 'user-agent')
   const origin = file.origin ? safeAddress(file.origin) : null
   const referer = header(file, 'referer') ?? (origin ? origin.origin + '/' : undefined)
   if (dir) options.dir = dir
   if (userAgent) options['user-agent'] = userAgent
   if (referer) options.referer = referer
-  return call(config, 'aria2.addUri', [[file.url], options], (value) =>
+  return call(config, 'aria2.addUri', [[file.url, ...mirrors], options], (value) =>
     typeof value === 'string' && /^(?!0{16}$)[\da-f]{16}$/i.test(value) ? value : null, fetcher)
 }

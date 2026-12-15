@@ -1,7 +1,7 @@
 import { isEvent, isReply, isRequest, isSaveDir, MAX_FRAME_BYTES, parseProtocolJson } from '@linkswift/protocol';
-import type { Event, Reply, Request } from '@linkswift/protocol';
+import type { EngineConfig, Event, Reply, Request } from '@linkswift/protocol';
 import type { EngineDisconnectReason, EngineStatus } from '../shared/messages';
-import { loopback } from '../shared/routes';
+import { loopback, profile } from '../shared/routes';
 
 export const nativeHostName = 'org.linkswift.engine';
 
@@ -37,13 +37,31 @@ function expected(request: Request) {
   return (reply: unknown): reply is Reply => isReply(reply, request);
 }
 
-export async function probeEngine(transport: Transport, extensionId: string): Promise<EngineStatus> {
-  // A read-only lookup works with existing hosts. NOT_FOUND confirms the host answered.
+export async function probeEngine(transport: Transport, extensionId: string, version: string | null = ''): Promise<EngineStatus> {
   const hostName = nativeHostName;
+  const legacy = { connected: true, hostName, extensionId, ...(version !== null && { versionMismatch: false }) };
   try {
+    if (version !== null) {
+      const info = { v: 1, id: crypto.randomUUID(), op: 'get_info' } satisfies Request;
+      try {
+        const reply = await transport.send(info);
+        if (isReply(reply, info)) {
+          if (reply.ok && 'info' in reply) return {
+            connected: true, hostName, extensionId, engineInfo: reply.info,
+            versionMismatch: !!version && reply.info.engineVersion !== version,
+          };
+          if (!reply.ok && (reply.error === 'INVALID' || reply.error === 'NOT_FOUND')) {
+            return legacy;
+          }
+        }
+      } catch (error) {
+        if (error instanceof NativeHostError) throw error;
+      }
+    }
+    // Older HTTP debug hosts reject unknown operations before sending a reply.
     const request = { v: 1, id: crypto.randomUUID(), op: 'get', jobId: crypto.randomUUID() } satisfies Request;
     const reply = await transport.send(request);
-    if (expected(request)(reply) && (reply.ok || reply.error === 'NOT_FOUND')) return { connected: true, hostName, extensionId };
+    if (expected(request)(reply) && (reply.ok || reply.error === 'NOT_FOUND')) return legacy;
   } catch (error) {
     // Chrome's disconnect error may include native paths.
     if (error instanceof NativeHostError && error.reason) {
@@ -51,6 +69,75 @@ export async function probeEngine(transport: Transport, extensionId: string): Pr
     }
   }
   return { connected: false, hostName, extensionId, error: '未连接本地下载引擎，请检查安装注册状态或重载扩展后重试。' };
+}
+
+export async function engineConfig(transport: Transport, config?: EngineConfig) {
+  const request: Request = { v: 1, id: crypto.randomUUID(), ...(config ? { op: 'set_config', config } : { op: 'get_config' }) };
+  const reply = await transport.send(request);
+  if (isReply(reply, request) && reply.ok && 'config' in reply) return reply.config;
+}
+
+// Serialize handshakes and config writes, including simultaneous cold-start submissions.
+export class EngineSession implements Transport {
+  private status?: EngineStatus;
+  private connection?: object | null;
+  private syncing?: Promise<EngineStatus>;
+
+  constructor(
+    private readonly raw: NativeTransport | DebugTransport, private readonly extensionId: string,
+    private readonly version: string | undefined, private readonly config: () => Promise<EngineConfig>,
+  ) {}
+
+  probe(force = false): Promise<EngineStatus> {
+    if (this.syncing) return this.syncing;
+    if (!force && this.status?.connected && this.connection && this.connection === this.raw.connection) {
+      return Promise.resolve(this.status);
+    }
+    this.syncing = this.handshake().finally(() => { this.syncing = undefined; });
+    return this.syncing;
+  }
+
+  private async handshake() {
+    const status = await probeEngine(this.raw, this.extensionId, this.version);
+    const opened = !this.connection || this.connection !== this.raw.connection;
+    this.connection = this.raw.connection;
+    if (status.engineInfo) {
+      const config = await this.config();
+      const current = status.engineInfo.config;
+      if (opened || config.maxBytesPerSec !== current.maxBytesPerSec ||
+          config.concurrencyPreset !== current.concurrencyPreset || config.proxyUrl !== current.proxyUrl) {
+        const updated = await engineConfig(this.raw, config).catch(() => undefined);
+        if (updated) status.engineInfo = { ...status.engineInfo, config: updated };
+        else this.connection = undefined; // Retry synchronization on the next request.
+      }
+    }
+    this.status = status;
+    return status;
+  }
+
+  async sync() {
+    await this.syncing;
+    return this.probe(true);
+  }
+
+  async send(request: Request) {
+    const status = await this.probe();
+    if (!status.connected) throw new Error('Engine offline');
+    if (!status.engineInfo && (request.op === 'submit' || request.op === 'resume')) {
+      // Legacy v1 engines reject unknown fields even when set to their defaults.
+      const source = { ...request.source };
+      delete source.mirrors;
+      if (request.op === 'resume') return this.raw.send({ ...request, source });
+      const spec = { ...request.spec };
+      delete spec.conflictPolicy;
+      delete spec.expectedHash;
+      delete spec.priority;
+      return this.raw.send({ ...request, spec, source });
+    }
+    return this.raw.send(request);
+  }
+
+  close() { this.raw.close(); }
 }
 
 export async function pickDirectory(transport: Transport, initialDir: unknown) {
@@ -91,6 +178,8 @@ export class NativeTransport implements Transport {
     private readonly update: (event: Event) => void,
     private readonly disconnected: () => void = () => undefined,
   ) {}
+
+  get connection() { return this.port; }
 
   private releaseIdle() {
     clearTimeout(this.idle);
@@ -244,6 +333,7 @@ function parse(text: string): unknown {
 }
 
 export class DebugTransport implements Transport {
+  connection = {};
   private readonly origin: string;
   private socket: WebSocket | null = null;
   private subscriptions = new Map<string, Pending>();
@@ -259,6 +349,9 @@ export class DebugTransport implements Transport {
 
   async send(request: Request): Promise<Reply> {
     validateRequest(request);
+    if (profile === 'live' && !await chrome.permissions.contains({ origins: [this.origin + '/*'] })) {
+      throw new Error('Debug origin permission required');
+    }
     if (request.op === 'subscribe') return this.subscribe(request);
     const response = await fetch(this.origin + '/v1/rpc', {
       method: 'POST', credentials: 'omit', redirect: 'error',
@@ -340,6 +433,7 @@ export class DebugTransport implements Transport {
   close() {
     const socket = this.socket;
     this.socket = null;
+    this.connection = {};
     socket?.close();
     for (const entry of this.subscriptions.values()) {
       clearTimeout(entry.timer);

@@ -1,17 +1,17 @@
-import type { Resolution, Selection } from '../adapters';
+import type { Expansion, ExpansionCursor, Resolution, Selection } from '../adapters';
 import { shareDigest } from '../shared/identity';
 import { removeSession, writeSession } from './session';
 import type { BatchProgress, PublicRow } from '../shared/messages';
 import type { Route } from '../shared/routes';
 import { refreshMetadata } from './job-store';
 
-export type PageBinding = { tab: number; document: string | undefined; href: string };
+export type PageBinding = { date?: string; tab: number; document: string | undefined; href: string };
 export function boundTo(entry: PageBinding, page: PageBinding) {
   return entry.tab === page.tab && entry.document === page.document && entry.href === page.href;
 }
 
 type Item = Selection | Resolution;
-type Cursor = PageBinding & BatchProgress & { version?: string; size: number; after: number;
+type Cursor = PageBinding & BatchProgress & { expansion?: ExpansionCursor; version?: string; size: number; after: number;
   discardAfter: number; replay?: { offset: number; rows: PublicRow[]; progress?: BatchProgress };
 };
 const keyFor = (tab: number, id: string) => 'linkswift.row.' + tab + '.batch.' + id;
@@ -47,25 +47,42 @@ export async function resolveItems(items: Item[], resolve: (files: Selection[]) 
   return items.map((item) => 'source' in item ? item : results[index++]);
 }
 
-export function firstGroup(route: Route, items: Item[]) {
+async function descriptor(item: Selection, root = false) {
+  const meta = refreshMetadata(item, true);
+  const digest = await shareDigest(item.meta);
+  if (digest) meta.shareDigest = digest;
+  if (root && item.folder && typeof item.meta?.path === 'string') meta.path = item.meta.path;
+  return { ...item, meta };
+}
+
+async function stageDescriptors(cursor: Cursor, items: Item[], start: number) {
+  const data: Record<string, unknown> = {};
+  if (cursor.expansion) {
+    cursor.expansion.remaining = await Promise.all(cursor.expansion.remaining.map(file => descriptor(file, true)));
+  }
+  for (let offset = 0; offset < items.length; offset += cursor.size) {
+    data[pageKey(cursor, start + offset)] = await Promise.all(items.slice(offset, offset + cursor.size).map(async item => {
+      if ('source' in item) return { file: { ...item.file, meta: {} }, source: null, error: item.error };
+      return descriptor(item);
+    }));
+  }
+  return data;
+}
+
+export function firstGroup(route: Route, expanded: Item[] | Expansion) {
   const { size, delay } = limits(route);
+  const { items, cursor: expansion } = Array.isArray(expanded) ? { items: expanded, cursor: undefined } : expanded;
+  // Keep one descriptor in reserve so an empty last listing still has a row to return.
+  const offset = expansion ? Math.min(size, Math.max(0, items.length - 1)) : Math.min(size, items.length);
   return {
-    items: items.slice(0, size),
+    items: items.slice(0, offset),
     async stage(page: PageBinding, version?: string, valid?: () => boolean): Promise<BatchProgress | undefined> {
-      if (items.length <= size) return;
-      const progress = { id: crypto.randomUUID(), total: items.length, offset: size, delay };
-      const cursor: Cursor = { ...page, ...progress, size, version, after: Date.now() + delay, discardAfter: Date.now() + 3_600_000 };
-      const data: Record<string, unknown> = { [keyFor(page.tab, cursor.id)]: cursor };
-      // Only queue file descriptors. Re-read authorization from the page on each pull.
-      for (let offset = size; offset < items.length; offset += size) {
-        data[pageKey(cursor, offset)] = await Promise.all(items.slice(offset, offset + size).map(async (item) => {
-          if ('source' in item) return { file: { ...item.file, meta: {} }, source: null, error: item.error };
-          const meta = refreshMetadata(item, true);
-          const digest = await shareDigest(item.meta);
-          if (digest) meta.shareDigest = digest;
-          return { ...item, meta };
-        }));
-      }
+      if (!expansion && items.length <= size) return;
+      const progress = { id: crypto.randomUUID(), total: Math.max(offset + 1, items.length), offset, delay };
+      const cursor: Cursor = { ...page, ...progress, size, version, expansion,
+        after: Date.now() + delay, discardAfter: Date.now() + 3_600_000 };
+      const data = await stageDescriptors(cursor, items.slice(offset), offset);
+      data[keyFor(page.tab, cursor.id)] = cursor;
       await writeSession(data, valid);
       return progress;
     },
@@ -82,7 +99,7 @@ async function cursorFor(page: PageBinding, id: string) {
 
 function discard(cursor: Cursor) {
   const keys = [keyFor(cursor.tab, cursor.id)];
-  for (let offset = cursor.size; offset < cursor.total; offset += cursor.size) keys.push(pageKey(cursor, offset));
+  for (let offset = cursor.offset; offset < cursor.total; offset += cursor.size) keys.push(pageKey(cursor, offset));
   return removeSession(keys);
 }
 
@@ -98,6 +115,7 @@ export function nextGroup(
   page: PageBinding, id: string, offset: unknown, resolve: (items: Item[]) => Promise<Resolution[]>,
   remember: (results: Resolution[], version: string | undefined,
     commit: (rows: PublicRow[]) => Record<string, unknown>) => Promise<PublicRow[]>,
+  expand?: (cursor: ExpansionCursor) => Promise<Expansion>,
 ) {
   return serialize(id, async () => {
     const cursor = await cursorFor(page, id);
@@ -114,17 +132,34 @@ export function nextGroup(
     }
     if (cursor.offset !== offset) return;
     const pending = pageKey(cursor, offset);
-    const items = (await session.get(pending))[pending] as Item[] | undefined;
-    if (!items?.length) return;
+    const items = (await session.get(pending))[pending] as Item[] | undefined ?? [];
+    if (!items.length && !cursor.expansion) return;
+    page.date = cursor.date;
     const wait = Math.min(cursor.delay, cursor.after - Date.now());
     if (wait > 0) await new Promise((done) => setTimeout(done, wait));
     if (!(await cursorFor(page, id))) return;
+    let staged: Record<string, unknown> = {};
+    if (cursor.expansion && (!items.length || offset + items.length >= cursor.total)) {
+      if (!expand) return;
+      // Fetch only when the current window runs out. Empty intermediate folders
+      // may require multiple bounded pulls to produce the next visible row.
+      do {
+        const next = await expand(cursor.expansion);
+        if (!(await cursorFor(page, id))) return;
+        items.push(...next.items);
+        cursor.expansion = next.cursor;
+      } while (cursor.expansion && items.length <= 1);
+      cursor.total = offset + items.length;
+      const take = Math.min(cursor.size, items.length - (cursor.expansion ? 1 : 0));
+      staged = await stageDescriptors(cursor, items.splice(take), offset + take);
+    }
     const results = await resolve(items);
     if (!(await cursorFor(page, id))) return;
     const next = offset + items.length;
     const progress = next < cursor.total ? { id, offset: next, total: cursor.total, delay: cursor.delay } : undefined;
     // One session commit publishes the new row bindings and the replay cursor.
     const rows = await remember(results, cursor.version, (rows) => ({
+      ...staged,
       [key]: { ...cursor, offset: next, after: Date.now() + cursor.delay,
         discardAfter: Date.now() + (progress ? 3_600_000 : 60_000), replay: { offset, rows, progress } },
     }));

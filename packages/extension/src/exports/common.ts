@@ -1,6 +1,9 @@
 import { isSource, isPortableBasename, isRelativePath, isSaveDir } from '@linkswift/protocol'
+import type { ConflictPolicy } from '@linkswift/protocol'
 
 export interface ExportFile {
+  conflictPolicy?: ConflictPolicy
+  mirrors?: readonly string[]
   url: string
   name: string
   headers?: Readonly<Record<string, string>>

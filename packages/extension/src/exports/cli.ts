@@ -62,3 +62,24 @@ export function buildCliCommand(file: ExportFile, tool: CliTool, shell: CliShell
   return `[void][System.IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(${path})); ` +
     `if ($?) { Push-Location -LiteralPath ${path} -ErrorAction Stop; try { ${command} } finally { Pop-Location } }`
 }
+
+export type BatchFormat = 'aria2c' | 'bash' | 'powershell'
+
+export function buildCliBatch(files: readonly ExportFile[], format: BatchFormat, tool: CliTool = 'curl'): string {
+  if (!files.length) throw new RangeError('Empty CLI batch')
+  if (format === 'aria2c') {
+    return files.map(file => {
+      const dir = joinSaveDirectory(file.saveDir, file.relativePath)
+      if (!validFile(file) || dir === null) throw new RangeError('Invalid aria2 input')
+      const options = ['out=' + file.name, ...(dir ? ['dir=' + dir] : []),
+        ...headerLines(file).map(line => 'header=' + line)]
+      if (options.some(line => /[\p{Cc}\u2028\u2029]/u.test(line))) throw new RangeError('Invalid aria2 option')
+      return [file.url, ...options.map(line => '  ' + line)].join('\n')
+    }).join('\n') + '\n'
+  }
+  if (format !== 'bash' && format !== 'powershell') throw new RangeError('Unknown CLI format')
+  const commands = files.map(file => buildCliCommand(file, tool, format))
+  if (format === 'bash') return '#!/usr/bin/env bash\nset -e\n' + commands.join('\n') + '\n'
+  return "$ErrorActionPreference = 'Stop'\r\n" + commands.map(command =>
+    command + '\r\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\r\n').join('')
+}

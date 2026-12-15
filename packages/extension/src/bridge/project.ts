@@ -40,6 +40,18 @@ export function projectPage(options: ProjectionOptions): Projection | null {
     }
     return result;
   };
+  const hashes = (row: Bag) => {
+    const supplied = record(row.expectedHash);
+    const name = provider === 'baidu' ? 'md5' : provider === 'aliyun' ? row.content_hash_name : undefined;
+    const raw = provider === 'baidu' ? row.md5 : provider === 'aliyun' ? row.content_hash : undefined;
+    const algorithm = typeof name === 'string' && raw != null ? name.toLowerCase() : supplied.algorithm;
+    const value = raw ?? supplied.value;
+    if (algorithm !== 'sha256' && algorithm !== 'sha1' && algorithm !== 'md5') return {};
+    if (raw != null && provider === 'aliyun' && algorithm === 'md5') return {};
+    if (typeof value !== 'string' || value.length !== { sha256: 64, sha1: 40, md5: 32 }[algorithm] ||
+        !/^[a-f0-9]+$/i.test(value)) return {};
+    return { expectedHash: { algorithm, value: value.toLowerCase() } };
+  };
   const validate = (files: Bag[], count: number) => {
     if (!options.selection) return { files: [] };
     const selectionErrors: SelectionError[] = [];
@@ -95,7 +107,7 @@ export function projectPage(options: ProjectionOptions): Projection | null {
     const raw = record(rawFile);
     const file = { ...raw, ...row };
     // MobX accessors can be non-enumerable or leave fields unset on the model.
-    for (const key of ['accountId', 'userId', 'driveId', 'drive_id', 'fileId', 'file_id', 'name', 'size', 'type', 'sha256']) {
+    for (const key of ['accountId', 'userId', 'driveId', 'drive_id', 'fileId', 'file_id', 'name', 'size', 'type', 'sha256', 'content_hash', 'content_hash_name']) {
       file[key] = row[key] ?? raw[key];
     }
     return file;
@@ -191,7 +203,7 @@ export function projectPage(options: ProjectionOptions): Projection | null {
       share: fields({ ...record(fixture.share), ...aliyunShare }, shareFields),
       ...validate(options.selection && files.length <= 256 ? files.map((file) => ({
         ...fields(file, ['id', 'name', 'size', 'sha256', 'folder']),
-        meta: fileMetadata(record(file).meta),
+        ...hashes(record(file)), meta: fileMetadata(record(file).meta),
       })) : [], files.length),
     };
   }
@@ -375,7 +387,7 @@ export function projectPage(options: ProjectionOptions): Projection | null {
       const size = row.size ?? row.contentSize ?? row.Size ?? row.fileSize ?? row.file_size ?? row.coSize;
       const mcloudFolder = provider === 'mcloud' &&
         (row.dirEtag !== undefined || (row.caName !== undefined && row.coName === undefined));
-      return {
+      const file = {
         id: typeof id === 'number' && Number.isSafeInteger(id) ? String(id) : id,
         name,
         sha256: provider === 'aliyun' ? row.sha256 : undefined,
@@ -383,9 +395,9 @@ export function projectPage(options: ProjectionOptions): Projection | null {
         folder: row.folder === true || row.isdir === 1 || row.isdir === '1' || row.isFolder === true ||
           row.type === 'folder' || row.kind === 'drive#folder' || row.resType === 2 || row.Type === 1 ||
           row.file === false || mcloudFolder || (provider === 'aliyun' && row.type === 'backupfolder'),
-        meta: fileMetadata(row),
       };
-    }).map((row) => ({ ...fields(row, ['id', 'name', 'size', 'sha256', 'folder']), meta: row.meta })), rows.length),
+      return { ...fields(file, ['id', 'name', 'size', 'sha256', 'folder']), ...hashes(row), meta: fileMetadata(row) };
+    }), rows.length),
     storage,
     share: fields(share, shareFields),
   };

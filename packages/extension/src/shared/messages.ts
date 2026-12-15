@@ -1,4 +1,5 @@
-import type { Provider, Snapshot, Chunk } from '@linkswift/protocol';
+import type { Provider, Snapshot, Chunk, EngineInfo, EngineConfig, JobPriority } from '@linkswift/protocol';
+import type { BatchFormat } from '../exports';
 import type { AdapterCode, RequiredHeader, Selection, TempSaved } from '../adapters';
 import type { DirectoryTarget, DownloadMode, RpcExporter, RpcProfile, SecretUpdate, Settings, SettingsPatch } from '../worker/settings';
 
@@ -55,6 +56,8 @@ type EngineProbe = { type: 'engine.probe' };
 export type EngineDisconnectReason = 'not_found' | 'forbidden' | 'exited' | 'timeout';
 export type EngineStatus = {
   connected: boolean;
+  engineInfo?: EngineInfo;
+  versionMismatch?: boolean;
   hostName: string;
   extensionId: string;
   reason?: EngineDisconnectReason;
@@ -69,6 +72,7 @@ export type PageMessage =
   | { type: 'resolve.stop'; id: string }
   | { type: 'download'; rowIds: string[]; planVersion?: string; forceBrowserDownload?: boolean; allowDuplicate?: boolean; selectionId?: string }
   | { type: 'copy_direct'; rowIds: string[]; confirmed?: true }
+  | { type: 'cli.batchExport'; rowIds: string[]; format: BatchFormat; confirmed?: true }
   | { type: 'copy_cli'; rowId: string; confirmed?: true }
   | { type: 'saveShareToDrive' | 'cleanup_temp_save'; rowId: string }
   | { type: 'oauth.begin' | 'oauth.complete' | 'open_settings' | 'pending_cleanup' };
@@ -76,6 +80,13 @@ export type PageMessage =
 export type UIMessage =
   | { type: 'queue' | 'settings' }
   | EngineProbe
+  | { type: 'engine.status' | 'engine.info' | 'engine.getConfig' | 'diagnostics.export' }
+  | { type: 'engine.setSpeedLimit'; maxBytesPerSec: number }
+  | { type: 'job.reveal'; jobId: string }
+  | { type: 'job.setPriority'; jobId: string; priority: JobPriority }
+  | { type: 'queue.pauseAll' | 'queue.resumeAll' | 'queue.clearHistory' }
+  | { type: 'settings.export'; includeSecrets?: boolean }
+  | { type: 'settings.import'; data: unknown }
   | { type: 'control'; action: 'pause' | 'resume' | 'cancel' | 'resubmit' | 'remove'; jobId: string }
   | { type: 'chunks'; jobId: string; from: number }
   | (PickDirectory & { persistTarget?: DirectoryTarget })
@@ -107,6 +118,10 @@ export type ReplyData = ({
   directory?: { path: string; cancelled: false } | { path: null; cancelled: true };
   connection?: string;
   engine?: EngineStatus;
+  config?: EngineConfig;
+  json?: string;
+  affected?: number;
+  cleared?: number;
   chunks?: Chunk[];
   next?: number | null;
   copy?: string;

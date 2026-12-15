@@ -1,3 +1,4 @@
+import type { ConflictPolicy } from '@linkswift/protocol';
 import { Destinations } from './destination';
 import type { Resolution } from '../adapters';
 import { profile, safeUrl } from '../shared/routes';
@@ -14,9 +15,9 @@ type Row = { id: string; result: Resolution };
 
 export async function browserDownload(
   route: Route, rows: Row[], force: boolean, prepare: (row: Row) => Promise<Resolution | undefined>,
+  conflictPolicy: ConflictPolicy = 'rename', destinations = new Destinations(),
 ) {
   const downloads: { row: Row; filename: string }[] = [];
-  const destinations = new Destinations();
   const invalid: { id: string; error: string }[] = [];
   let requiresCredentials = false;
   for (const row of rows) {
@@ -53,7 +54,7 @@ export async function browserDownload(
         invalid.push({ id, error: '下载地址或请求头已更改，请重新解析文件。' });
         continue;
       }
-      await chrome.downloads.download({ url: url.href, filename, conflictAction: 'uniquify' });
+      await chrome.downloads.download({ url: url.href, filename, conflictAction: conflictPolicy === 'overwrite' ? 'overwrite' : 'uniquify' });
     } catch {
       failedRowIds.push(id);
     }
