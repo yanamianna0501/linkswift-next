@@ -101,6 +101,14 @@ export function loopback(value: string): URL | null {
   return url?.protocol === 'http:' && url.hostname === '127.0.0.1' ? url : null;
 }
 
+export function rpcAddress(value: string, remote: boolean) {
+  if (!/^https?:\/\/(?:[\w.-]+|\[[a-f\d:.]+\])(?::\d{1,5})?(?:\/[^\s\\?#]*)?$/i.test(value) ||
+      /%(?![\da-f]{2})|\p{Cc}/iu.test(value)) return null;
+  if (!remote && !/^http:\/\/127\.0\.0\.1(?=[:/]|$)/i.test(value)) return null;
+  const url = safeUrl(value);
+  return url && url.port !== '0' ? url : null;
+}
+
 export function detectRoute(value: string, mode: Profile = profile): Route | null {
   const page = safeUrl(value);
   if (!page) return null;

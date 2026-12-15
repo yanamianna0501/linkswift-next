@@ -1,3 +1,4 @@
+import { isExpectedHash } from '@linkswift/protocol'
 import type { Header, Source } from '@linkswift/protocol'
 import type { AdapterCode, AdapterContext, RequiredHeader, Resolution, Selection } from './types'
 
@@ -33,6 +34,11 @@ export function str(value: unknown): string | undefined {
 export function id(value: unknown): string | undefined {
   if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value)
   return str(value)
+}
+
+export function expectedHash(algorithm: string, value: unknown) {
+  const hash = { algorithm, value: str(value)?.toLowerCase() }
+  return isExpectedHash(hash) ? { expectedHash: hash } : {}
 }
 
 export function uint(value: unknown): string | null {

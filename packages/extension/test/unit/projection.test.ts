@@ -309,3 +309,27 @@ describe('live provider selection projection', () => {
     expect(selections(result.files)).toMatchObject([{ id: 'selected', name: 'g.txt' }]);
   });
 });
+
+describe('projected integrity metadata', () => {
+  it('normalizes Baidu MD5 and ignores opaque ETags and invalid lengths', () => {
+    mount('list-view', { __vue__: { selectedList: [
+      { fs_id: 1, filename: 'one', md5: 'AB'.repeat(16) },
+      { fs_id: 2, filename: 'two', md5: 'f'.repeat(31), Etag: '1'.repeat(32) },
+    ] } });
+    const [first, second] = selections(project('baidu').files);
+    expect(first.expectedHash).toEqual({ algorithm: 'md5', value: 'ab'.repeat(16) });
+    expect(second.expectedHash).toBeUndefined();
+    expect(selections([{ ...first, expectedHash: { ...first.expectedHash, extra: true } }])[0].expectedHash).toBeUndefined();
+  });
+
+  it.each([['sha1', 40], ['sha256', 64]] as const)('projects Aliyun %s from raw models', (algorithm, size) => {
+    const rawFile = { file_id: 'file', name: 'real.txt', content_hash_name: algorithm.toUpperCase(),
+      content_hash: 'A'.repeat(size), sha256: 'a'.repeat(64) };
+    mount('node-list--fixture', { __reactProps$test: { listModel: { rawList: [{ rawFile }], selectedIds: ['file'] } } });
+    expect(selections(project('aliyun').files)).toMatchObject([{
+      sha256: rawFile.sha256, expectedHash: { algorithm, value: 'a'.repeat(size) },
+    }]);
+    rawFile.content_hash_name = 'etag';
+    expect(selections(project('aliyun').files)[0].expectedHash).toBeUndefined();
+  });
+});

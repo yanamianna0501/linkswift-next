@@ -1,7 +1,9 @@
+import { expandFolders } from './folders'
+import type { ExpansionCursor, Folder } from './types'
 import { identifier, owner } from '../shared/identity'
 import { isSha256 } from '@linkswift/protocol'
 import {
-  AdapterError, authHeader, downloadUrl, expirationMs, failure, hasAsciiWhitespaceOrControl,
+  AdapterError, authHeader, downloadUrl, expectedHash, expirationMs, failure, hasAsciiWhitespaceOrControl,
   id, isShare, parseRecord, pathSegment, post, record, resolveEach, shareId, str, success, uint,
 } from './common'
 import type { Adapter, AdapterContext, Selection, TempSaved } from './types'
@@ -75,50 +77,30 @@ type RequestApi = (path: string, body: Params, shareToken?: string) => Promise<P
 type Share = { shareId: string; token: string }
 type ListBudget = { pages: number; entries: number }
 
-async function* children(request: RequestApi, parent: string, driveId: string | undefined, budget: ListBudget, share?: Share) {
-  const markers = new Set<string>()
-  let marker: string | undefined
-  do {
-    if (++budget.pages > maxPages) throw new AdapterError('QUOTA')
-    const result = await request(share ? '/adrive/v2/file/list_by_share' : '/adrive/v3/file/list', {
-      parent_file_id: parent, limit: 100, ...(marker ? { marker } : {}),
-      ...(share ? { share_id: share.shareId } : { drive_id: driveId }),
-    }, share?.token)
-    if (!Array.isArray(result.items)) throw new AdapterError('PROVIDER_ERROR')
-    budget.entries += result.items.length
-    if (budget.entries > maxEntries) throw new AdapterError('QUOTA')
-    yield* result.items.map(record)
-    marker = str(result.next_marker)
-    if (marker && markers.has(marker)) throw new AdapterError('PROVIDER_ERROR')
-    if (marker) markers.add(marker)
-  } while (marker)
+async function listPage(request: RequestApi, folder: Folder, driveId: string | undefined, budget: ListBudget, share?: Share) {
+  const markers = folder.markers ??= []
+  const marker = markers.at(-1)
+  const result = await request(share ? '/adrive/v2/file/list_by_share' : '/adrive/v3/file/list', {
+    parent_file_id: folder.id, limit: 100, ...(marker ? { marker } : {}),
+    ...(share ? { share_id: share.shareId } : { drive_id: driveId }),
+  }, share?.token)
+  if (!Array.isArray(result.items)) throw new AdapterError('PROVIDER_ERROR')
+  budget.entries += result.items.length
+  if (budget.entries > maxEntries) throw new AdapterError('QUOTA')
+  const next = str(result.next_marker)
+  if (next && (next.length > 4096 || markers.includes(next))) throw new AdapterError('PROVIDER_ERROR')
+  if (next) markers.push(next)
+  return { items: result.items.map(record), more: !!next }
 }
 
-async function expandFolder(
-  root: Selection, request: RequestApi, driveId: string | undefined, budget: ListBudget, share?: Share,
-) {
-  const output: Selection[] = []
-  const visited = new Set([root.id])
-  const pending = [{ id: root.id, path: pathSegment(root.name), depth: 1 }]
-  for (const folder of pending) {
-    for await (const item of children(request, folder.id, driveId, budget, share)) {
-      const fileId = id(item.file_id ?? item.fileId)
-      const name = str(item.name ?? item.file_name ?? item.fileName)
-      if (!fileId || !name || visited.has(fileId)) continue
-      visited.add(fileId)
-      if (item.type === 'folder' || item.isFolder === true) {
-        if (folder.depth >= maxDepth) throw new AdapterError('QUOTA')
-        pending.push({ id: fileId, path: folder.path + '/' + pathSegment(name), depth: folder.depth + 1 })
-      } else {
-        output.push({
-          id: fileId, name, size: uint(item.size), relativePath: folder.path,
-          sha256: isSha256(item.sha256) ? item.sha256 : null,
-          meta: { ...owner(root.meta), ...(share ? { shareId: share.shareId } : { driveId }) },
-        })
-      }
-    }
+async function* children(request: RequestApi, parent: string, driveId: string, budget: ListBudget) {
+  const folder = { id: parent, path: '', depth: 1 }
+  while (true) {
+    if (++budget.pages > maxPages) throw new AdapterError('QUOTA')
+    const { items, more } = await listPage(request, folder, driveId, budget)
+    yield* items
+    if (!more) return
   }
-  return output
 }
 
 export function pageDrive(page: URL, token: Params) {
@@ -187,28 +169,61 @@ function connection(ctx: AdapterContext) {
   return { request, token, authorization, share, shareKey, shareMode, now }
 }
 
-async function expand(files: Selection[], ctx: AdapterContext, api: ReturnType<typeof connection>) {
+function expandPage(files: Selection[], ctx: AdapterContext, api: ReturnType<typeof connection>,
+  cursor?: ExpansionCursor, limit?: number) {
   const { request, token, share, shareKey, shareMode } = api
-  const budget = { pages: 0, entries: 0 }
-  const queue: (Selection | ReturnType<typeof failure>)[] = []
-  for (const file of files) {
-    const driveId = shareMode ? undefined : personalDrive(file, ctx, token)
-    if (!file.tempSaved && (shareMode ? !share : !driveId)) {
-      queue.push(failure(file, shareMode && shareKey ? 'AUTH_REQUIRED' : 'INVALID_SELECTION'))
-    } else if (file.folder) {
-      try {
-        const expanded = await expandFolder(file, request, driveId, budget, shareMode ? share : undefined)
-        queue.push(...(expanded.length ? expanded : [failure(file, 'NOT_FOUND')]))
-      } catch (error) { queue.push(failure(file, error)) }
-    } else queue.push(driveId ? { ...file, meta: { ...file.meta, driveId } } : file)
-  }
-  return queue
+  return expandFolders(files, {
+    prepare(file) {
+      const driveId = shareMode ? undefined : personalDrive(file, ctx, token)
+      if (!file.tempSaved && (shareMode ? !share : !driveId)) {
+        throw new AdapterError(shareMode && shareKey ? 'AUTH_REQUIRED' : 'INVALID_SELECTION')
+      }
+      return driveId ? { ...file, meta: { ...file.meta, driveId } } : file
+    },
+    root: file => file.id,
+    async page(root, folder, state, seen) {
+      const driveId = owner(root.meta).driveId
+      const { items, more } = await listPage(request, folder, driveId, state, shareMode ? share : undefined)
+      const files: Selection[] = []
+      for (const item of items) {
+        const fileId = id(item.file_id ?? item.fileId)
+        const name = str(item.name ?? item.file_name ?? item.fileName)
+        if (!fileId || !name || seen.has(fileId)) continue
+        seen.add(fileId)
+        if (item.type === 'folder' || item.isFolder === true) {
+          if (folder.depth >= maxDepth) throw new AdapterError('QUOTA')
+          state.pending.push({ id: fileId, path: folder.path + '/' + pathSegment(name), depth: folder.depth + 1 })
+          continue
+        }
+        const algorithm = str(item.content_hash_name)?.toLowerCase()
+        const hash = algorithm === 'sha1' || algorithm === 'sha256' ? expectedHash(algorithm, item.content_hash).expectedHash : undefined
+        const sha256 = isSha256(item.sha256) ? item.sha256 : null
+        files.push({
+          id: fileId, name, size: uint(item.size), relativePath: folder.path, sha256,
+          ...(hash && (hash.algorithm !== 'sha256' || !sha256 || hash.value === sha256) && { expectedHash: hash }),
+          meta: { ...owner(root.meta), ...(shareMode ? { shareId: share?.shareId } : { driveId }) },
+        })
+      }
+      return { files, more }
+    },
+  }, cursor, limit)
+}
+
+async function expand(files: Selection[], ctx: AdapterContext, api: ReturnType<typeof connection>) {
+  return (await expandPage(files, ctx, api, undefined, maxPages)).items
 }
 
 export function createAliyunAdapter(): Adapter {
   const cache = new Map<string, CachedLink>()
   return {
     capabilities: { share: true, refresh: true },
+    async expandPage(files, ctx, cursor) {
+      try { return await expandPage(files, ctx, connection(ctx), cursor) }
+      catch (error) {
+        if (cursor) throw error
+        return { items: files.map(file => failure(file, error)) }
+      }
+    },
     async expand(files, ctx) {
       try { return await expand(files, ctx, connection(ctx)) }
       catch (error) { return files.map(file => failure(file, error)) }

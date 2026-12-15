@@ -2,7 +2,7 @@ import {
   AdapterError, authHeader, deviceCredentials, downloadUrl, expirationMs, failAll, failure, id, isShare, json, post,
   readJsonResponse, record, resolveEach, str, success,
 } from './common'
-import type { Adapter } from './common'
+import type { Adapter, Selection } from './common'
 import { md5 } from 'js-md5'
 import { xunleiMirrorHosts } from './xunlei-mirrors'
 
@@ -37,6 +37,11 @@ export function xunleiMirrors(source: URL): string[] {
   })
 }
 
+function resolved(file: Selection, source: URL) {
+  const mirrors = xunleiMirrors(source).filter(url => url !== source.href).slice(0, 8)
+  return { ...success(file, source), mirror: mirrors, mirrors }
+}
+
 export const xunlei: Adapter = {
   capabilities: { share: false, refresh: false },
   async resolve(files, ctx) {
@@ -49,7 +54,7 @@ export const xunlei: Adapter = {
     let refreshedCaptcha: Promise<string> | undefined
     return resolveEach(files, async file => {
       const existing = ctx.refresh ? undefined : downloadUrl(file.meta?.downloadUrl)
-      if (existing) return { ...success(file, existing), mirror: xunleiMirrors(existing) }
+      if (existing) return resolved(file, existing)
       if (!clientId || !deviceId) return failure(file, 'AUTH_REQUIRED')
       if (!authorization || (expiry && expiry <= now() + 60_000)) {
         return failure(file, 'UNSUPPORTED_REFRESH')
@@ -99,7 +104,7 @@ export const xunlei: Adapter = {
       }
       if (String(response.error_code) === '9') return failure(file, 'AUTH_REQUIRED')
       const source = downloadUrl(response.web_content_link)
-      return source ? { ...success(file, source), mirror: xunleiMirrors(source) } : failure(file, 'NOT_FOUND')
+      return source ? resolved(file, source) : failure(file, 'NOT_FOUND')
     })
   },
 }

@@ -24,9 +24,14 @@ describe('MV3 permission profiles', () => {
     expect(new Set(live.host_permissions)).toEqual(new Set(hosts.map((host) => `https://${host}/*`)));
     expect(live.content_scripts.flatMap((script) => script.matches).every((origin) =>
       /^https:\/\/[a-z0-9.-]+\//.test(origin))).toBe(true);
-    expect(live.optional_host_permissions).toEqual(classroom.host_permissions);
+    expect(live.optional_host_permissions).toEqual(['http://127.0.0.1/*', 'http://*/*', 'https://*/*']);
+    expect(classroom).not.toHaveProperty('optional_host_permissions');
     for (const manifest of [classroom, live]) {
-      expect(manifest.permissions).toContain('downloads');
+      expect(manifest.permissions).toEqual([
+        'nativeMessaging', 'downloads', 'clipboardWrite', 'cookies', 'storage', 'sidePanel', 'scripting',
+        'declarativeNetRequestWithHostAccess',
+      ]);
+      expect(manifest.optional_permissions).toEqual(['notifications']);
       expect(manifest.background.service_worker).toBe('worker.js');
       expect(manifest.action.default_popup).toBe('popup.html');
       expect(manifest.side_panel.default_path).toBe('sidepanel.html');

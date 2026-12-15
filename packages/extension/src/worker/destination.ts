@@ -1,4 +1,6 @@
 import { isPortableBasename, isRelativePath } from '@linkswift/protocol';
+import type { Provider } from '@linkswift/protocol';
+import type { SubdirTemplate } from './settings';
 import type { Selection } from '../adapters';
 
 const encoder = new TextEncoder();
@@ -35,10 +37,14 @@ function portable(raw: string, first: boolean) {
   return first && value?.toLowerCase() === '.linkswift-parts' ? '_' + value : value;
 }
 
-export function directory(file: Selection) {
+export function selectionDate(now = new Date()) {
+  return [now.getFullYear(), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0')].join('-');
+}
+
+export function directory(file: Selection, prefix: string[] = []) {
   const parts = file.relativePath?.split(/[/\\]/).map((part, i) => portable(part, i === 0));
   if (parts?.some((part) => !part)) return null;
-  const relativePath = parts?.join('/');
+  const relativePath = prefix.length ? [...prefix, ...(parts ?? [])].join('/') : parts?.join('/');
   return relativePath === undefined || isRelativePath(relativePath) ? relativePath : null;
 }
 
@@ -48,6 +54,22 @@ export class Destinations {
   private used = new Set<string>();
   private next = new Map<string, number>();
   private directories = new Map<string, string>();
+
+  private readonly prefix: string[];
+
+  constructor(template: SubdirTemplate = 'none', provider?: Provider, date = selectionDate()) {
+    const parts = template === 'none' ? [] : template === 'date' ? [date] :
+      template === 'provider' ? [provider] : [provider, date];
+    this.prefix = parts.map((part, index) => {
+      const safe = part && portable(part, index === 0);
+      if (!safe) throw new Error('Invalid archive directory');
+      return safe;
+    });
+  }
+
+  directory(file: Selection) {
+    return directory(file, this.prefix);
+  }
 
   private reserve(parent: string, base: string) {
     const key = (value: string) => parent + '/' + value.normalize('NFC').toLowerCase();
@@ -64,7 +86,7 @@ export class Destinations {
     return name;
   }
 
-  allocate(file: Selection, relativePath = directory(file)) {
+  allocate(file: Selection, relativePath = this.directory(file)) {
     const base = portable(file.name, !relativePath);
     if (!base || relativePath === null) return;
     let parent = '';

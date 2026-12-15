@@ -36,7 +36,7 @@ export function projected(route: Route, projection: Projection, file: Selection)
   return withIdentity({ ...file, meta });
 }
 
-async function matchFiles(route: Route, projection: Projection, files: Selection[]) {
+export async function matchFiles(route: Route, projection: Projection, files: Selection[]) {
   const byKey = new Map<string, Selection | null>();
   const listed = new Set<string>();
   const candidates = await Promise.all(selections(projection.files).map(file => projected(route, projection, file)));
@@ -87,6 +87,7 @@ export async function refreshFiles(route: Route, tab: number, document: string |
   return files.map((file, index) => {
     const match = matched[index];
     const result = match && byKey.get(key(match))?.shift();
-    return result && match ? { ...result, file: match } : { file, source: null, error: 'INVALID_SELECTION' };
+    if (!result || !match) return { file, source: null, error: 'INVALID_SELECTION' };
+    return { ...result, file: { ...match, expectedHash: match.expectedHash ?? result.file.expectedHash } };
   });
 }

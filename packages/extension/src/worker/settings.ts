@@ -1,5 +1,6 @@
-import { isSaveDir } from '@linkswift/protocol';
-import { loopback } from '../shared/routes';
+import { isProxyUrl, isSaveDir, providers } from '@linkswift/protocol';
+import type { ConcurrencyPreset, ConflictPolicy, Provider } from '@linkswift/protocol';
+import { loopback, profile, rpcAddress } from '../shared/routes';
 
 export const rpcExporters = ['aria2', 'motrix', 'abdm', 'idm', 'bitcomet'] as const;
 export type RpcExporter = typeof rpcExporters[number];
@@ -8,29 +9,34 @@ export type DownloadMode = 'auto' | 'engine' | 'browser';
 export type CredentialMode = 'minimum' | 'always' | 'never';
 export type DirectoryTarget = 'engine' | `rpc.${Exclude<RpcExporter, 'idm'>}`;
 export type RpcProfile = { endpoint: string; directory: string; username: string };
+export type ProviderRoute = 'default' | 'engine' | 'browser' | RpcExporter;
+export type SubdirTemplate = 'none' | 'provider' | 'date' | 'provider_date';
 export type Settings = {
   version: 2;
   downloadMode: DownloadMode;
   externalDownloader: ExternalDownloader;
   forwardCredentials: CredentialMode;
   persistRpcSecrets: boolean;
-  engine: { downloadDir: string };
+  engine: { downloadDir: string; maxBytesPerSec: number; concurrencyPreset: ConcurrencyPreset; proxyUrl: string };
+  conflictPolicy: ConflictPolicy;
+  subdirTemplate: SubdirTemplate;
+  autoFailoverToEngine: boolean;
+  providerRoutes: Partial<Record<Provider, ProviderRoute>>;
+  notifications: { onComplete: boolean; onError: boolean };
+  locale: 'zh-CN' | 'en';
   recentDirs: string[];
   rpc: Record<RpcExporter, RpcProfile>;
   cli: { shell: 'bash' | 'powershell'; tool: 'curl' | 'aria2c' };
   debug: { enabled: boolean; origin: string };
   baiduClientId: string;
 };
-export type SettingsPatch = {
-  downloadMode?: DownloadMode;
-  externalDownloader?: ExternalDownloader;
-  forwardCredentials?: CredentialMode;
-  persistRpcSecrets?: boolean;
+export type SettingsPatch = Partial<Omit<Settings,
+  'version' | 'recentDirs' | 'engine' | 'rpc' | 'cli' | 'debug' | 'notifications'>> & {
+  notifications?: Partial<Settings['notifications']>;
   engine?: Partial<Settings['engine']>;
   rpc?: Partial<Record<RpcExporter, Partial<RpcProfile>>>;
   cli?: Partial<Settings['cli']>;
   debug?: Partial<Settings['debug']>;
-  baiduClientId?: string;
 };
 type Area = {
   get(key: string): Promise<Record<string, unknown>>;
@@ -46,7 +52,13 @@ const defaults: Settings = {
   externalDownloader: 'none',
   forwardCredentials: 'minimum',
   persistRpcSecrets: true,
-  engine: { downloadDir: '' },
+  engine: { downloadDir: '', maxBytesPerSec: 0, concurrencyPreset: 'balanced', proxyUrl: '' },
+  conflictPolicy: 'rename',
+  subdirTemplate: 'none',
+  autoFailoverToEngine: false,
+  providerRoutes: {},
+  notifications: { onComplete: false, onError: false },
+  locale: 'zh-CN',
   recentDirs: [],
   rpc: {
     aria2: { endpoint: 'http://127.0.0.1:16800/jsonrpc', directory: '', username: '' },
@@ -109,21 +121,26 @@ export type SecretUpdate = { key: RpcExporter | 'debug'; value: string };
 
 export class InvalidRpcEndpoint extends Error {
   constructor() {
-    super('请输入有效的本地 RPC 接口地址（http://127.0.0.1）。');
+    super('请输入有效的 RPC 接口地址。');
   }
 }
 
-export function rpcEndpoint(value: unknown) {
-  const address = clean(value);
-  if (!/^http:\/\/127\.0\.0\.1(?::\d{1,5})?(?:\/[^\s\\?#]*)?$/i.test(address) ||
-      /%(?![\da-f]{2})/i.test(address)) return null;
-  const url = loopback(address);
-  return url && url.port !== '0' ? url.href : null;
+export function rpcEndpoint(value: unknown, target?: RpcExporter) {
+  const remote = profile === 'live' && (target === 'aria2' || target === 'motrix');
+  return rpcAddress(clean(value), remote)?.href ?? null;
+}
+
+export function validSpeed(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function validProxy(value: unknown): value is string {
+  return isProxyUrl(value) && !/[?#]/.test(value);
 }
 
 export function probeProfile(target: RpcExporter, saved: RpcProfile, value: unknown): RpcProfile | null {
   const draft = object(value);
-  const endpoint = rpcEndpoint(draft.endpoint === undefined ? saved.endpoint : draft.endpoint);
+  const endpoint = rpcEndpoint(draft.endpoint === undefined ? saved.endpoint : draft.endpoint, target);
   return endpoint ? { ...saved, endpoint, username: clean(draft.username ?? saved.username) } : null;
 }
 
@@ -152,10 +169,17 @@ export function migrateSettings(value: unknown): Settings {
     const entry = object(object(old.rpc)[key]);
     const legacy = object(old)[`setting_${key}_rpc`];
     rpc[key] = {
-      endpoint: rpcEndpoint(entry.endpoint) ?? legacyEndpoint(legacy, rpc[key].endpoint),
+      endpoint: rpcEndpoint(entry.endpoint, key) ?? legacyEndpoint(legacy, rpc[key].endpoint),
       directory: key !== 'idm' && isSaveDir(entry.directory) ? entry.directory : '',
       username: clean(entry.username),
     };
+  }
+  const engine = object(old.engine);
+  const notifications = object(old.notifications);
+  const providerRoutes: Settings['providerRoutes'] = {};
+  for (const provider of providers) {
+    const route = object(old.providerRoutes)[provider];
+    if (route === 'default' || route === 'engine' || route === 'browser' || rpcExporter(route)) providerRoutes[provider] = route;
   }
   const cli = object(old.cli);
   const debug = object(old.debug);
@@ -167,7 +191,20 @@ export function migrateSettings(value: unknown): Settings {
     forwardCredentials: old.forwardCredentials === true || old.forwardCredentials === 'always' ? 'always' :
       old.forwardCredentials === 'never' ? 'never' : 'minimum',
     persistRpcSecrets: old.persistRpcSecrets !== false,
-    engine: { downloadDir: isSaveDir(object(old.engine).downloadDir) ? object(old.engine).downloadDir as string : '' },
+    engine: {
+      downloadDir: isSaveDir(engine.downloadDir) ? engine.downloadDir : '',
+      maxBytesPerSec: validSpeed(engine.maxBytesPerSec) ? engine.maxBytesPerSec : 0,
+      concurrencyPreset: engine.concurrencyPreset === 'conservative' || engine.concurrencyPreset === 'aggressive'
+        ? engine.concurrencyPreset : 'balanced',
+      proxyUrl: validProxy(engine.proxyUrl) ? engine.proxyUrl : '',
+    },
+    conflictPolicy: old.conflictPolicy === 'skip' || old.conflictPolicy === 'overwrite' ? old.conflictPolicy : 'rename',
+    subdirTemplate: old.subdirTemplate === 'provider' || old.subdirTemplate === 'date' || old.subdirTemplate === 'provider_date'
+      ? old.subdirTemplate : 'none',
+    autoFailoverToEngine: old.autoFailoverToEngine === true,
+    providerRoutes,
+    notifications: { onComplete: notifications.onComplete === true, onError: notifications.onError === true },
+    locale: old.locale === 'en' ? 'en' : 'zh-CN',
     recentDirs: recentDirectories(Array.isArray(old.recentDirs) ? old.recentDirs : []),
     rpc,
     cli: { shell: cli.shell === 'powershell' ? 'powershell' : 'bash', tool: cli.tool === 'aria2c' ? 'aria2c' : 'curl' },
@@ -175,6 +212,25 @@ export function migrateSettings(value: unknown): Settings {
     baiduClientId: clean(old.baiduClientId).trim(),
   };
 }
+
+export class InvalidSettings extends Error {
+  constructor() { super('设置格式或字段值无效。'); }
+}
+
+// Compare only supplied fields to their validated form. Unknown fields, scalar
+// coercion, unsafe paths and nested credential fields cannot survive migration.
+function validPatch(raw: unknown, normalized: unknown, path = ''): boolean {
+  if (path === 'recentDirs') return Array.isArray(raw) && raw.length <= 8 && raw.every(isSaveDir);
+  if (path === 'baiduClientId') return typeof raw === 'string' && clean(raw) === raw;
+  if (path === 'debug.origin') return typeof raw === 'string' && rpcEndpoint(raw) === normalized + '/';
+  if (path.endsWith('.endpoint')) return rpcEndpoint(raw, path.split('.')[1] as RpcExporter) === normalized;
+  if (typeof normalized !== 'object') return raw === normalized;
+  if (raw !== object(raw)) return false;
+  return Object.entries(object(raw)).every(([key, value]) =>
+    Object.hasOwn(object(normalized), key) && validPatch(value, object(normalized)[key], path ? path + '.' + key : key));
+}
+
+export type SettingsBackup = Settings & { secrets?: SecretUpdate[] };
 
 export class SettingsStore {
   private cached?: Settings;
@@ -206,18 +262,25 @@ export class SettingsStore {
     return this.serialize(() => this.read());
   }
 
-  downloadSettings() {
+  downloadSettings(provider?: Provider) {
     return this.serialize(async () => {
       const settings = await this.read();
-      const target = settings.externalDownloader;
-      const secret = settings.downloadMode === 'auto' && target !== 'none'
+      const route = provider && settings.providerRoutes[provider];
+      const target = route && route !== 'default' ? (rpcExporter(route) ? route : 'none') :
+        settings.downloadMode === 'auto' ? settings.externalDownloader : 'none';
+      const secret = target !== 'none'
         ? await this.readSecret(target, settings.persistRpcSecrets) : undefined;
       return { settings, secret };
     });
   }
 
-  getSecret(key: RpcExporter | 'debug'): Promise<string | undefined> {
-    return this.serialize(async () => this.readSecret(key, (await this.read()).persistRpcSecrets));
+  getSecret(key: RpcExporter | 'debug', endpoint?: string): Promise<string | undefined> {
+    return this.serialize(async () => {
+      const settings = await this.read();
+      const saved = key === 'debug' ? settings.debug.origin : settings.rpc[key].endpoint;
+      if (endpoint && new URL(saved).origin !== new URL(endpoint).origin) return;
+      return this.readSecret(key, settings.persistRpcSecrets);
+    });
   }
 
   private async readSecret(key: RpcExporter | 'debug', persist: boolean) {
@@ -235,6 +298,35 @@ export class SettingsStore {
     }
   }
 
+  export(includeSecrets = false): Promise<SettingsBackup> {
+    return this.serialize(async () => {
+      const settings = structuredClone(await this.read());
+      if (!includeSecrets) return settings;
+      const secrets: SecretUpdate[] = [];
+      for (const key of [...rpcExporters, 'debug'] as const) {
+        const value = await this.readSecret(key, settings.persistRpcSecrets);
+        if (value) secrets.push({ key, value });
+      }
+      return { ...settings, secrets };
+    });
+  }
+
+  async import(input: unknown) {
+    const data = typeof input === 'string' ? JSON.parse(input) : input;
+    if (object(data) !== data) throw new InvalidSettings();
+    const { secrets = [], ...patch } = object(data);
+    if (!Array.isArray(secrets) || !Object.keys(patch).length) throw new InvalidSettings();
+    const updates: SecretUpdate[] = [];
+    for (const raw of secrets) {
+      const { key, value } = object(raw);
+      if (Object.keys(object(raw)).length !== 2 || (!rpcExporter(key) && key !== 'debug') ||
+          !validSecret(value) || updates.some(item => item.key === key) ||
+          (key === 'idm' && value && !validIdmClientId(value))) throw new InvalidSettings();
+      updates.push({ key, value });
+    }
+    return this.update(patch, updates);
+  }
+
   setDirectory(target: DirectoryTarget, path: string): Promise<Settings> {
     const rpc = rpcExporters.find((key) => target === 'rpc.' + key);
     return this.update(rpc ? { rpc: { [rpc]: { directory: path } } } : { engine: { downloadDir: path } });
@@ -245,14 +337,19 @@ export class SettingsStore {
     return this.serialize(async () => {
       const current = await this.read();
       const patch = object(value);
-      const secrets = Array.isArray(updates) ? updates : [updates];
-      const idm = secrets.find(({ key }) => key === 'idm');
+      const secrets = Array.isArray(updates) ? [...updates] : [updates];
       for (const target of rpcExporters) {
         const draft = object(object(patch.rpc)[target]);
-        if ('endpoint' in draft && !rpcEndpoint(draft.endpoint)) throw new InvalidRpcEndpoint();
+        if ('endpoint' in draft && !rpcEndpoint(draft.endpoint, target)) throw new InvalidRpcEndpoint();
       }
       const engine = object(patch.engine);
       const merged = {
+        conflictPolicy: patch.conflictPolicy ?? current.conflictPolicy,
+        subdirTemplate: patch.subdirTemplate ?? current.subdirTemplate,
+        autoFailoverToEngine: patch.autoFailoverToEngine ?? current.autoFailoverToEngine,
+        providerRoutes: { ...current.providerRoutes, ...object(patch.providerRoutes) },
+        notifications: { ...current.notifications, ...object(patch.notifications) },
+        locale: patch.locale ?? current.locale,
         downloadMode: patch.downloadMode ?? current.downloadMode,
         externalDownloader: patch.externalDownloader ?? current.externalDownloader,
         forwardCredentials: patch.forwardCredentials ?? current.forwardCredentials,
@@ -261,7 +358,7 @@ export class SettingsStore {
         recentDirs: [
           engine.downloadDir,
           ...rpcExporters.filter((key) => key !== 'idm').map((key) => object(object(patch.rpc)[key]).directory),
-          ...current.recentDirs,
+          ...(Array.isArray(patch.recentDirs) ? patch.recentDirs : []), ...current.recentDirs,
         ],
         baiduClientId: patch.baiduClientId ?? current.baiduClientId,
         cli: { ...current.cli, ...object(patch.cli) },
@@ -271,7 +368,15 @@ export class SettingsStore {
         )),
       };
       const next = migrateSettings(merged);
-      if (next.externalDownloader === 'idm' && (patch.externalDownloader !== undefined || idm)) {
+      if (!validPatch(value, next)) throw new InvalidSettings();
+      // Never redirect a previously saved credential to a newly configured host.
+      for (const key of [...rpcExporters, 'debug'] as const) {
+        const origin = (settings: Settings) => key === 'debug' ? settings.debug.origin : new URL(settings.rpc[key].endpoint).origin;
+        if (origin(current) !== origin(next) && !secrets.some(item => item.key === key)) secrets.push({ key, value: '' });
+      }
+      const idm = secrets.find(({ key }) => key === 'idm');
+      if ((next.externalDownloader === 'idm' || Object.values(next.providerRoutes).includes('idm')) &&
+          (patch.externalDownloader !== undefined || patch.providerRoutes !== undefined || idm)) {
         const clientId = idm ? idm.value : await this.readSecret('idm', current.persistRpcSecrets);
         if (!validIdmClientId(clientId)) throw new InvalidIdmClientId();
       }

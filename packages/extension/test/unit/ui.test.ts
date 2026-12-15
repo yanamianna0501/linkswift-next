@@ -635,7 +635,7 @@ describe('settings', () => {
         return {
           ok: true,
           directory: { path: '/tmp/picked-engine', cancelled: false },
-          settings: { ...initial, engine: { downloadDir: '/tmp/picked-engine' }, recentDirs: ['/tmp/picked-engine'] },
+          settings: { ...initial, engine: { ...initial.engine, downloadDir: '/tmp/picked-engine' }, recentDirs: ['/tmp/picked-engine'] },
         };
       }
       if (message.type === 'rpc.test') return { ok: true, connection: 'Aria2 1.37.0' };

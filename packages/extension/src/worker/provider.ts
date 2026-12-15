@@ -1,12 +1,12 @@
 import type { SelectionError } from '../shared/messages';
-import { isSha256, isSource, isUInt } from '@linkswift/protocol';
+import { isExpectedHash, isSha256, isSource, isUInt } from '@linkswift/protocol';
 import type { Provider } from '@linkswift/protocol';
 import { adapters } from '../adapters';
 import type { Projection } from '../bridge/project';
 import { projectPage } from '../bridge/project';
 import type { Route } from '../shared/routes';
 import { profile, safeUrl } from '../shared/routes';
-import type { AdapterContext, Resolution, ResolveOptions, Selection, TempSaved } from '../adapters';
+import type { AdapterContext, ExpansionCursor, Resolution, ResolveOptions, Selection, TempSaved } from '../adapters';
 import { cookieDiscovery, requestDestination, scopedCookies } from './cookies';
 import { object } from './settings';
 
@@ -46,9 +46,13 @@ export function selections(value: unknown, errors: SelectionError[] = []): Selec
         typeof field === 'number' && Number.isFinite(field) || typeof field === 'boolean'
         ? [[key, field]] : [];
     }));
+    const hash = row.expectedHash;
+    const sha256 = isSha256(row.sha256) ? row.sha256 : null;
     return [{
       id: row.id, name: row.name, size: isUInt(row.size) ? row.size : null,
-      sha256: isSha256(row.sha256) ? row.sha256 : null, folder: row.folder === true, meta: allowed,
+      sha256,
+      ...(isExpectedHash(hash) && (hash.algorithm !== 'sha256' || !sha256 || hash.value === sha256) && { expectedHash: hash }),
+      folder: row.folder === true, meta: allowed,
     }];
   });
 }
@@ -122,9 +126,12 @@ async function providerContext(
   };
 }
 
-// Expand once so folder budgets and relative paths span the entire selection.
-export async function expandSelection(route: Route, tab: number, projection: Projection, files: Selection[], fetcher: typeof fetch) {
-  const expand = adapters[route.provider].expand;
+export async function expandSelection(route: Route, tab: number, projection: Projection, files: Selection[],
+  fetcher: typeof fetch, cursor?: ExpansionCursor) {
+  const { expand, expandPage } = adapters[route.provider];
+  if (expandPage && (cursor || files.some(file => file.folder))) {
+    return expandPage(files, await providerContext(route, tab, projection, fetcher, {}), cursor);
+  }
   if (!expand || (route.provider !== 'aliyun' && !files.some((file) => file.folder))) return files;
   return expand(files, await providerContext(route, tab, projection, fetcher, {}));
 }
@@ -138,7 +145,15 @@ export async function resolveProvider(
   return data.map((row) => {
     if (!row.source) return row;
     const url = safeUrl(row.source.url);
-    return url && isDownload(route, url, profile === 'classroom') && isSource(row.source) ? row :
+    const candidates = row.mirrors ?? row.mirror ?? row.source.mirrors ?? [];
+    const mirrors = [...new Set(candidates)].filter(value => {
+      const mirror = safeUrl(value);
+      return mirror && mirror.href !== url?.href && isDownload(route, mirror, profile === 'classroom');
+    }).slice(0, 8);
+    const source = { ...row.source };
+    if (mirrors.length) source.mirrors = mirrors;
+    else delete source.mirrors;
+    return url && isDownload(route, url, profile === 'classroom') && isSource(source) ? { ...row, source } :
       { file: row.file, source: null, error: 'PROVIDER_ERROR' } satisfies Resolution;
   });
 }

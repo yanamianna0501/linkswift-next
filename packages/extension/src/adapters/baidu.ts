@@ -1,6 +1,8 @@
+import { expandFolders } from './folders'
+import type { Expansion, ExpansionCursor } from './types'
 import { owner } from '../shared/identity'
 import {
-  AdapterError, cookieHeader, downloadUrl, failAll, failure, hasAsciiWhitespaceOrControl, id, isShare, pathSegment,
+  AdapterError, cookieHeader, downloadUrl, expectedHash, failAll, failure, hasAsciiWhitespaceOrControl, id, isShare, pathSegment,
   readJsonResponse, record, records, resolveEach, str, success, uint, urlWith,
 } from './common'
 import type { Adapter, AdapterContext, Resolution, Selection } from './common'
@@ -73,67 +75,60 @@ async function baiduDownload(file: Selection, value: unknown, token: string, ctx
   return success(file, url, [['user-agent', userAgent]], cookies)
 }
 
-async function listFolder(file: Selection, token: string, ctx: AdapterContext, budget: { pages: number; entries: number }): Promise<Selection[]> {
-  const root = str(file.meta?.path)
-  if (!root?.startsWith('/')) throw new AdapterError('INVALID_SELECTION')
-  const visited = new Set([root])
-  const pending = [{ path: root, relativePath: pathSegment(file.name) }]
-  const seenFiles = new Set<string>()
-  const output: Selection[] = []
-  for (const { path, relativePath } of pending) {
-    for (let start = 0; ; start += 1000) {
-      if (++budget.pages > 256) throw new AdapterError('QUOTA')
+async function expandPage(files: Selection[], ctx: AdapterContext, cursor?: ExpansionCursor, limit?: number): Promise<Expansion> {
+  const token = str(ctx.storage?.baidu_access_token)
+  if (!token || isShare(ctx)) {
+    if (cursor) throw new AdapterError('AUTH_REQUIRED')
+    return { items: files }
+  }
+  return expandFolders(files, {
+    prepare: file => file,
+    root(file) {
+      const path = str(file.meta?.path)
+      if (!path?.startsWith('/')) throw new AdapterError('INVALID_SELECTION')
+      return path
+    },
+    async page(root, folder, state, seen) {
+      const { id: path, path: relativePath, start = 0 } = folder
       const response = await json(ctx, urlWith(base + '/rest/2.0/xpan/file', {
         method: 'list', showempty: '1', dir: path, access_token: token, start: String(start), limit: '1000',
       }), { headers: requestHeaders })
       if ((String(response.errno) !== '0' && response.errmsg !== 'succ') ||
         !Array.isArray(response.list)) throw providerError(response)
-      const previous = pending.length + output.length
-      budget.entries += response.list.length
-      if (budget.entries > 10_000) throw new AdapterError('QUOTA')
+      const previous = seen.size
+      state.entries += response.list.length
+      if (state.entries > 10_000) throw new AdapterError('QUOTA')
+      const files: Selection[] = []
       for (const item of records(response.list)) {
         const childPath = str(item.path)
         if (Number(item.isdir) === 1) {
           const prefix = path === '/' ? '/' : path + '/'
-          if (childPath?.startsWith(prefix) && !visited.has(childPath)) {
+          if (childPath?.startsWith(prefix) && !seen.has(childPath)) {
             const segment = childPath.slice(prefix.length)
             if (!segment || segment.includes('/')) throw new AdapterError('PROVIDER_ERROR')
-            visited.add(childPath)
-            pending.push({ path: childPath, relativePath: relativePath + '/' + pathSegment(segment) })
+            seen.add(childPath)
+            state.pending.push({ id: childPath, path: relativePath + '/' + pathSegment(segment), depth: folder.depth + 1 })
           }
           continue
         }
         const fileId = id(item.fs_id)
         const name = str(item.server_filename ?? item.filename)
-        if (fileId && name && !seenFiles.has(fileId)) {
-          seenFiles.add(fileId)
-          output.push({ id: fileId, name, size: uint(item.size), relativePath, meta: owner(file.meta) })
+        if (fileId && name && !seen.has('file:' + fileId)) {
+          seen.add('file:' + fileId)
+          files.push({ id: fileId, name, size: uint(item.size), relativePath, meta: owner(root.meta),
+            ...expectedHash('md5', item.md5) })
         }
       }
-      if (response.list.length < 1000) break
-      if (pending.length + output.length === previous) throw new AdapterError('PROVIDER_ERROR')
-    }
-  }
-  return output
+      const more = response.list.length >= 1000
+      if (more && seen.size === previous) throw new AdapterError('PROVIDER_ERROR')
+      folder.start = start + 1000
+      return { files, more }
+    },
+  }, cursor, limit)
 }
 
 async function expand(files: Selection[], ctx: AdapterContext) {
-  const token = str(ctx.storage?.baidu_access_token)
-  if (!token || isShare(ctx)) return files
-  const budget = { pages: 0, entries: 0 }
-  const queue: (Selection | Resolution)[] = []
-  for (const file of files) {
-    if (!file.folder) {
-      queue.push(file)
-      continue
-    }
-    try {
-      const children = await listFolder(file, token, ctx, budget)
-      queue.push(...(children.length ? children : [failure(file, 'NOT_FOUND')]))
-    } catch (error) { queue.push(failure(file, error)) }
-  }
-
-  return queue
+  return (await expandPage(files, ctx, undefined, 256)).items
 }
 
 async function home(files: Selection[], token: string, ctx: AdapterContext): Promise<Resolution[]> {
@@ -150,13 +145,20 @@ async function home(files: Selection[], token: string, ctx: AdapterContext): Pro
       if (String(response.errno) !== '0' || !Array.isArray(response.list)) throw providerError(response)
       const byId = new Map(records(response.list)
         .filter(item => id(item.fs_id) !== undefined)
-        .map(item => [String(item.fs_id), item.dlink]))
-      for (const file of batch) resolved.set(file.id, await baiduDownload(file, byId.get(file.id), token, ctx))
+        .map(item => [String(item.fs_id), item]))
+      for (const file of batch) {
+        const item = byId.get(file.id)
+        resolved.set(file.id, await baiduDownload({ ...file, ...expectedHash('md5', item?.md5) }, item?.dlink, token, ctx))
+      }
     } catch (error) {
       for (const file of batch) resolved.set(file.id, failure(file, error))
     }
   }
-  return queue.map(item => 'source' in item ? item : { ...resolved.get(item.id)!, file: item })
+  return queue.map(item => {
+    if ('source' in item) return item
+    const result = resolved.get(item.id)!
+    return { ...result, file: { ...item, expectedHash: result.file.expectedHash ?? item.expectedHash } }
+  })
 }
 
 async function share(files: Selection[], token: string, ctx: AdapterContext): Promise<Resolution[]> {
@@ -197,14 +199,14 @@ async function share(files: Selection[], token: string, ctx: AdapterContext): Pr
       const items = records(response.list)
       const item = items.find(value => id(value.fs_id) !== undefined && String(value.fs_id) === file.id) ??
         (items.length === 1 && items[0]?.fs_id === undefined ? items[0] : undefined)
-      return baiduDownload(file, item?.dlink, token, ctx)
+      return baiduDownload({ ...file, ...expectedHash('md5', item?.md5) }, item?.dlink, token, ctx)
     })
   } catch (error) { return files.map(file => failure(file, file.folder ? 'FOLDER' : error)) }
 }
 
 export const baidu: Adapter = {
   capabilities: { share: true, refresh: true },
-  expand,
+  expand, expandPage,
   async resolve(files, ctx) {
     if (!files.length) return []
     const token = str(ctx.storage?.baidu_access_token)
