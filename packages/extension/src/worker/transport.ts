@@ -33,17 +33,8 @@ class NativeHostError extends Error {
   }
 }
 
-// v1 identifies successful responses by payload shape, not by an echoed op.
 function expected(request: Request) {
-  const { id, op } = request;
-  const jobId = op === 'submit' ? request.spec.jobId : op === 'pick_directory' ? undefined : request.jobId;
-  return (reply: unknown): reply is Reply => {
-    if (!isReply(reply, request.op === 'chunks' ? request : undefined) || reply.id !== id) return false;
-    if (!reply.ok) return true;
-    if (op === 'chunks') return 'chunks' in reply;
-    if (op === 'pick_directory') return 'path' in reply;
-    return 'snapshot' in reply && reply.snapshot.jobId === jobId;
-  };
+  return (reply: unknown): reply is Reply => isReply(reply, request);
 }
 
 export async function probeEngine(transport: Transport, extensionId: string): Promise<EngineStatus> {
@@ -67,7 +58,7 @@ export async function pickDirectory(transport: Transport, initialDir: unknown) {
     v: 1, id: crypto.randomUUID(), op: 'pick_directory', title: '选择下载目录',
     ...(isSaveDir(initialDir) ? { initialDir } : {}),
   });
-  if (!reply.ok || !('path' in reply) || (!reply.cancelled && !isSaveDir(reply.path))) {
+  if (!reply.ok || !('cancelled' in reply) || (!reply.cancelled && !isSaveDir(reply.path))) {
     throw new Error('Native folder picker unavailable');
   }
   return reply.cancelled ? { path: null, cancelled: true } as const : { path: reply.path, cancelled: false } as const;

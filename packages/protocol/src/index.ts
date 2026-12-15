@@ -2,6 +2,36 @@ export type UUID = string
 export type UInt = string
 export type Sha256 = string
 
+const hashAlgorithms = ['sha256', 'md5', 'sha1'] as const
+export type HashAlgorithm = typeof hashAlgorithms[number]
+export type ExpectedHash = { algorithm: HashAlgorithm; value: string }
+
+const conflictPolicies = ['rename', 'skip', 'overwrite'] as const
+export type ConflictPolicy = typeof conflictPolicies[number]
+const jobPriorities = ['normal', 'high'] as const
+export type JobPriority = typeof jobPriorities[number]
+const concurrencyPresets = ['conservative', 'balanced', 'aggressive'] as const
+export type ConcurrencyPreset = typeof concurrencyPresets[number]
+
+export type EngineConfig = {
+  maxBytesPerSec: UInt
+  concurrencyPreset: ConcurrencyPreset
+  proxyUrl: string
+}
+
+export type EngineConfigPatch = {
+  [K in keyof EngineConfig]: Pick<EngineConfig, K> & Partial<EngineConfig>
+}[keyof EngineConfig]
+
+export type EngineInfo = {
+  engineVersion: string
+  protocolVersion: 1
+  platform: string
+  arch: string
+  capabilities: readonly string[]
+  config: EngineConfig
+}
+
 export const providers = [
   'baidu', 'aliyun', 'mcloud', 'tcloud', 'xunlei',
   'guangya', 'quark', 'uc', '123pan', 'mockdrive',
@@ -14,9 +44,11 @@ export type Header = [name: HeaderName, value: string]
 
 export type Source = {
   url: string
+  mirrors?: readonly string[]
   headers: Header[]
   cookies: { name: string; value: string }[]
 }
+export type DownloadSource = Source
 
 export type Spec = {
   jobId: UUID
@@ -25,9 +57,13 @@ export type Spec = {
   fileName: string
   expectedBytes: UInt | null
   expectedSha256: Sha256 | null
+  expectedHash?: ExpectedHash | null
+  conflictPolicy?: ConflictPolicy
+  priority?: JobPriority
   saveDir?: string
   relativePath?: string
 }
+export type JobSpec = Spec
 
 type Correlation = { v: 1; id: UUID }
 
@@ -38,6 +74,13 @@ export type Request = Correlation & (
   | { op: 'subscribe'; jobId: UUID; afterSeq: UInt }
   | { op: 'chunks'; jobId: UUID; from: number; limit: number }
   | { op: 'pick_directory'; initialDir?: string; title?: string }
+  | { op: 'get_info' }
+  | { op: 'get_config' }
+  | { op: 'set_config'; config: EngineConfigPatch }
+  | { op: 'reveal_in_folder'; jobId: UUID }
+  | { op: 'set_priority'; jobId: UUID; priority: JobPriority }
+  | { op: 'pause_all' }
+  | { op: 'clear_history' }
 )
 
 const phases = [
@@ -48,7 +91,7 @@ export type Phase = typeof phases[number]
 
 const errorCodes = [
   'INVALID', 'DENIED', 'NOT_FOUND', 'CONFLICT', 'AUTH_EXPIRED',
-  'SOURCE_CHANGED', 'RANGE_INVALID', 'RETRY_EXHAUSTED', 'IO', 'HASH_MISMATCH',
+  'SOURCE_CHANGED', 'RANGE_INVALID', 'RETRY_EXHAUSTED', 'IO', 'HASH_MISMATCH', 'DISK_FULL',
 ] as const
 export type ErrorCode = typeof errorCodes[number]
 
@@ -74,17 +117,32 @@ export type Snapshot = {
   chunkCounts: { pending: number; inFlight: number; committed: number }
   sha256: Sha256 | null
   error: ErrorCode | null
+  priority?: JobPriority
+  conflictPolicy?: ConflictPolicy
+  verifiedHash?: ExpectedHash | null
+  skippedExisting?: boolean
   saveDir?: string
   relativePath?: string
 }
+export type JobSnapshot = Snapshot
 
-export type Reply = Correlation & (
-  | { ok: true; snapshot: Snapshot }
-  | { ok: true; chunks: Chunk[]; next: number | null }
-  | { ok: true; path: string; cancelled: false }
-  | { ok: true; path: null; cancelled: true }
-  | { ok: false; error: ErrorCode; message?: string }
-)
+export type InfoReply = Correlation & { ok: true; info: EngineInfo }
+export type ConfigReply = Correlation & { ok: true; config: EngineConfig }
+export type RevealReply = Correlation & { ok: true; revealed: true; path: string }
+export type BulkControlReply = Correlation & { ok: true; affected: number }
+export type ClearHistoryReply = Correlation & { ok: true; cleared: number }
+
+export type Reply =
+  | InfoReply
+  | ConfigReply
+  | RevealReply
+  | BulkControlReply
+  | ClearHistoryReply
+  | (Correlation & { ok: true; snapshot: Snapshot })
+  | (Correlation & { ok: true; chunks: Chunk[]; next: number | null })
+  | (Correlation & { ok: true; path: string; cancelled: false })
+  | (Correlation & { ok: true; path: null; cancelled: true })
+  | (Correlation & { ok: false; error: ErrorCode; message?: string })
 
 export type Event = { v: 1; event: 'progress'; snapshot: Snapshot }
 export type Envelope = Request | Reply | Event
@@ -95,6 +153,11 @@ export const MAX_FRAME_BYTES = 1_048_576
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const uintPattern = /^(0|[1-9][0-9]*)$/
 const sha256Pattern = /^[0-9a-f]{64}$/
+const hashPatterns: Record<HashAlgorithm, RegExp> = {
+  sha256: sha256Pattern,
+  md5: /^[0-9a-f]{32}$/,
+  sha1: /^[0-9a-f]{40}$/,
+}
 // eslint-disable-next-line no-control-regex -- A source URL cannot contain literal ASCII controls.
 const hostUrlPattern = /^https?:\/\/(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?(?:[/?#][^\\\u0000-\u0020\u007f]*)?$/i
 // eslint-disable-next-line no-control-regex -- RFC 9110 permits HTAB but no other ASCII controls.
@@ -122,8 +185,12 @@ function optional(value: RecordValue, key: string, check: (field: unknown) => bo
   return !Object.hasOwn(value, key) || check(value[key])
 }
 
+function isText(value: unknown): value is string {
+  return typeof value === 'string' && value.isWellFormed()
+}
+
 function pickerText(value: unknown): boolean {
-  return typeof value === 'string' && value.isWellFormed() && !value.includes('\0')
+  return isText(value) && !value.includes('\0')
 }
 
 const pathSeparator = /[/\\]/
@@ -186,6 +253,20 @@ export function isSha256(value: unknown): value is Sha256 {
   return typeof value === 'string' && sha256Pattern.test(value)
 }
 
+export function isExpectedHash(value: unknown): value is ExpectedHash {
+  return isRecord(value) && hasFields(value, 'algorithm', 'value')
+    && isOneOf(value.algorithm, hashAlgorithms)
+    && typeof value.value === 'string' && hashPatterns[value.algorithm].test(value.value)
+}
+
+function isJobPriority(value: unknown): value is JobPriority {
+  return isOneOf(value, jobPriorities)
+}
+
+function isConflictPolicy(value: unknown): value is ConflictPolicy {
+  return isOneOf(value, conflictPolicies)
+}
+
 export function isProvider(value: unknown): value is Provider {
   return isOneOf(value, providers)
 }
@@ -205,6 +286,35 @@ function isSourceUrl(value: unknown): value is string {
   } catch {
     return false
   }
+}
+
+export function isProxyUrl(value: unknown): value is string {
+  if (value === '' || value === 'system') return true
+  if (typeof value !== 'string' || value.length > 1024 || Array.from(value).length > 512
+    || /[\s\p{Cc}]/u.test(value)) return false
+  // Parse SOCKS5 authorities with the same host and port rules as HTTP.
+  return isSourceUrl(value.replace(/^socks5:/i, 'http:'))
+}
+
+const configFields = ['maxBytesPerSec', 'concurrencyPreset', 'proxyUrl']
+
+export function isEngineConfigPatch(value: unknown): value is EngineConfigPatch {
+  return isRecord(value) && Object.keys(value).length > 0 && optionalFields(value, [], configFields)
+    && optional(value, 'maxBytesPerSec', isUInt)
+    && optional(value, 'concurrencyPreset', field => isOneOf(field, concurrencyPresets))
+    && optional(value, 'proxyUrl', isProxyUrl)
+}
+
+export function isEngineConfig(value: unknown): value is EngineConfig {
+  return isEngineConfigPatch(value) && hasFields(value, ...configFields)
+}
+
+export function isEngineInfo(value: unknown): value is EngineInfo {
+  return isRecord(value)
+    && hasFields(value, 'engineVersion', 'protocolVersion', 'platform', 'arch', 'capabilities', 'config')
+    && isText(value.engineVersion) && value.protocolVersion === 1
+    && isText(value.platform) && isText(value.arch)
+    && isList(value.capabilities, isText) && isEngineConfig(value.config)
 }
 
 function isHeader(value: unknown): value is Header {
@@ -227,8 +337,10 @@ function isCookie(value: unknown): value is Source['cookies'][number] {
 
 export function isSource(value: unknown): value is Source {
   return isRecord(value)
-    && hasFields(value, 'url', 'headers', 'cookies')
+    && optionalFields(value, ['url', 'headers', 'cookies'], ['mirrors'])
     && isSourceUrl(value.url)
+    && optional(value, 'mirrors', urls => Array.isArray(urls) && urls.length <= 8
+      && isList(urls, isSourceUrl) && new Set(urls).size === urls.length)
     && isList(value.headers, isHeader)
     && new Set(value.headers.map(([name]) => name)).size === value.headers.length
     && Array.isArray(value.cookies) && value.cookies.length <= 256 && isList(value.cookies, isCookie)
@@ -239,13 +351,16 @@ export function isSource(value: unknown): value is Source {
 export function isSpec(value: unknown): value is Spec {
   return isRecord(value)
     && optionalFields(value, ['jobId', 'provider', 'fileId', 'fileName', 'expectedBytes', 'expectedSha256'],
-      ['saveDir', 'relativePath'])
+      ['saveDir', 'relativePath', 'expectedHash', 'conflictPolicy', 'priority'])
     && isUUID(value.jobId)
     && isProvider(value.provider)
-    && typeof value.fileId === 'string' && value.fileId.isWellFormed()
-    && typeof value.fileName === 'string' && value.fileName.isWellFormed()
+    && isText(value.fileId) && isText(value.fileName)
     && (value.expectedBytes === null || isUInt(value.expectedBytes))
     && (value.expectedSha256 === null || isSha256(value.expectedSha256))
+    && optional(value, 'expectedHash', hash => hash === null || (isExpectedHash(hash)
+      && (hash.algorithm !== 'sha256' || value.expectedSha256 === null || hash.value === value.expectedSha256)))
+    && optional(value, 'conflictPolicy', isConflictPolicy)
+    && optional(value, 'priority', isJobPriority)
     && optional(value, 'saveDir', isSaveDir)
     && optional(value, 'relativePath', isRelativePath)
 }
@@ -253,12 +368,23 @@ export function isSpec(value: unknown): value is Spec {
 export function isRequest(value: unknown): value is Request {
   if (!isRecord(value) || value.v !== 1 || !isUUID(value.id)) return false
   switch (value.op) {
+    case 'get_info':
+    case 'get_config':
+    case 'pause_all':
+    case 'clear_history':
+      return hasFields(value, 'v', 'id', 'op')
+    case 'set_config':
+      return hasFields(value, 'v', 'id', 'op', 'config') && isEngineConfigPatch(value.config)
+    case 'set_priority':
+      return hasFields(value, 'v', 'id', 'op', 'jobId', 'priority')
+        && isUUID(value.jobId) && isJobPriority(value.priority)
     case 'submit':
       return hasFields(value, 'v', 'id', 'op', 'spec', 'source')
         && isSpec(value.spec) && isSource(value.source)
     case 'pause':
     case 'cancel':
     case 'get':
+    case 'reveal_in_folder':
       return hasFields(value, 'v', 'id', 'op', 'jobId') && isUUID(value.jobId)
     case 'resume':
       return hasFields(value, 'v', 'id', 'op', 'jobId', 'source')
@@ -299,7 +425,8 @@ function isChunkCounts(value: unknown): value is Snapshot['chunkCounts'] {
 export function isSnapshot(value: unknown): value is Snapshot {
   return isRecord(value)
     && optionalFields(value, ['jobId', 'seq', 'phase', 'mode', 'committedBytes', 'totalBytes',
-      'bytesPerSecond', 'etaSeconds', 'chunkCounts', 'sha256', 'error'], ['saveDir', 'relativePath'])
+      'bytesPerSecond', 'etaSeconds', 'chunkCounts', 'sha256', 'error'],
+      ['saveDir', 'relativePath', 'priority', 'conflictPolicy', 'verifiedHash', 'skippedExisting'])
     && isUUID(value.jobId)
     && isUInt(value.seq)
     && isOneOf(value.phase, phases)
@@ -311,6 +438,10 @@ export function isSnapshot(value: unknown): value is Snapshot {
     && isChunkCounts(value.chunkCounts)
     && (value.sha256 === null || isSha256(value.sha256))
     && (value.error === null || isOneOf(value.error, errorCodes))
+    && optional(value, 'priority', isJobPriority)
+    && optional(value, 'conflictPolicy', isConflictPolicy)
+    && optional(value, 'verifiedHash', hash => hash === null || isExpectedHash(hash))
+    && optional(value, 'skippedExisting', flag => typeof flag === 'boolean')
     && optional(value, 'saveDir', isSaveDir)
     && optional(value, 'relativePath', isRelativePath)
 }
@@ -322,23 +453,43 @@ export function isChunkPage(chunks: unknown, next: unknown, from = 0, limit = 25
     && (next === null || (isSafeCount(next) && chunks.length > 0 && next > chunks.at(-1)!.index))
 }
 
-export function isReply(value: unknown, request?: Extract<Request, { op: 'chunks' }>): value is Reply {
-  if (request && (!isRecord(value) || value.id !== request.id)) return false
+function isReplyShape(value: unknown, page?: Extract<Request, { op: 'chunks' }>): value is Reply {
   if (!isRecord(value) || value.v !== 1 || !isUUID(value.id)) return false
   if (value.ok === false) {
     return optionalFields(value, ['v', 'id', 'ok', 'error'], ['message']) && isOneOf(value.error, errorCodes)
       && optional(value, 'message', field => typeof field === 'string' && field.length > 0 && field.isWellFormed())
   }
   if (value.ok !== true) return false
-  if (request) {
-    return hasFields(value, 'v', 'id', 'ok', 'chunks', 'next')
-      && isChunkPage(value.chunks, value.next, request.from, request.limit)
-  }
   return (hasFields(value, 'v', 'id', 'ok', 'snapshot') && isSnapshot(value.snapshot))
-    || (hasFields(value, 'v', 'id', 'ok', 'chunks', 'next') && isChunkPage(value.chunks, value.next))
+    || (hasFields(value, 'v', 'id', 'ok', 'chunks', 'next') && isChunkPage(value.chunks, value.next, page?.from, page?.limit))
+    || (hasFields(value, 'v', 'id', 'ok', 'info') && isEngineInfo(value.info))
+    || (hasFields(value, 'v', 'id', 'ok', 'config') && isEngineConfig(value.config))
+    || (hasFields(value, 'v', 'id', 'ok', 'revealed', 'path') && value.revealed === true && isText(value.path))
+    || (hasFields(value, 'v', 'id', 'ok', 'affected') && isSafeCount(value.affected))
+    || (hasFields(value, 'v', 'id', 'ok', 'cleared') && isSafeCount(value.cleared))
     || (hasFields(value, 'v', 'id', 'ok', 'path', 'cancelled')
       && ((value.cancelled === true && value.path === null)
         || (value.cancelled === false && isSaveDir(value.path))))
+}
+
+// Successful replies identify their operation by payload shape, without an echoed op.
+export function isReply(value: unknown, request?: Request): value is Reply {
+  if (!isReplyShape(value, request?.op === 'chunks' ? request : undefined)) return false
+  if (!request) return true
+  if (value.id !== request.id) return false
+  if (!value.ok) return true
+  switch (request.op) {
+    case 'get_info': return 'info' in value
+    case 'get_config':
+    case 'set_config': return 'config' in value
+    case 'reveal_in_folder': return 'revealed' in value
+    case 'pause_all': return 'affected' in value
+    case 'clear_history': return 'cleared' in value
+    case 'pick_directory': return 'cancelled' in value
+    case 'chunks': return 'chunks' in value
+    case 'submit': return 'snapshot' in value && value.snapshot.jobId === request.spec.jobId
+    default: return 'snapshot' in value && value.snapshot.jobId === request.jobId
+  }
 }
 
 export function isEvent(value: unknown): value is Event {

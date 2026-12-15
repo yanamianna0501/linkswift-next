@@ -121,3 +121,103 @@ describe('native messaging frames', () => {
     expect(() => encodeFrame({ v: 1, op: 'get' })).toThrow(TypeError)
   })
 })
+
+describe('v1 extensions on the wire', () => {
+  const submit = envelopes.find(item => item.name === 'submit')?.value
+  const progress = envelopes.find(item => item.name === 'progress')?.value
+  if (!isRequest(submit) || submit.op !== 'submit' || !isEvent(progress)) throw new Error('Missing v1 fixtures')
+  const { id, source, spec } = submit
+  const { jobId } = spec
+  const { snapshot } = progress
+  const base = { v: 1, id } as const
+  const success = { ...base, ok: true } as const
+  const config = { maxBytesPerSec: MAX_UINT, concurrencyPreset: 'aggressive', proxyUrl: 'socks5://[::1]:1080' }
+  const info = { engineVersion: '1.2.3', protocolVersion: 1, platform: 'darwin', arch: 'arm64', capabilities: [], config }
+
+  function checkWire(value: unknown, valid: boolean) {
+    expect(validate(value), JSON.stringify(value)).toBe(valid)
+    expect(isEnvelope(value), JSON.stringify(value)).toBe(valid)
+    if (valid) expect(decodeFrame(encodeFrame(value))).toEqual(value)
+    else expect(() => encodeFrame(value)).toThrow(TypeError)
+  }
+
+  it('round-trips strict requests and rejects extraneous or missing fields', () => {
+    for (const fields of [
+      { op: 'get_info' }, { op: 'get_config' }, { op: 'pause_all' }, { op: 'clear_history' },
+      { op: 'reveal_in_folder', jobId }, { op: 'set_priority', jobId, priority: 'normal' },
+      { op: 'set_config', config }, { op: 'set_config', config: { proxyUrl: 'system' } },
+    ]) {
+      checkWire({ ...base, ...fields }, true)
+      checkWire({ ...base, ...fields, path: '/tmp' }, false)
+    }
+    for (const fields of [
+      { op: 'get_info', jobId }, { op: 'get_config', config }, { op: 'set_config', config: {} },
+      { op: 'reveal_in_folder', jobId: 'invalid' }, { op: 'set_priority', jobId, priority: 'low' },
+      { op: 'set_priority', jobId }, { op: 'pause_all', jobId }, { op: 'clear_history', cleared: 0 },
+    ]) checkWire({ ...base, ...fields }, false)
+  })
+
+  it('keeps new success replies distinct from each other and existing replies', () => {
+    const payloads = [
+      { info }, { config }, { revealed: true, path: '/tmp/test.bin' }, { affected: 3 }, { cleared: 0 },
+      { path: '/tmp', cancelled: false }, { snapshot }, { chunks: [], next: null },
+    ]
+    for (const payload of payloads) {
+      checkWire({ ...success, ...payload }, true)
+      for (const other of payloads) {
+        if (payload !== other) checkWire({ ...success, ...payload, ...other }, false)
+      }
+    }
+    for (const payload of [
+      { info: { ...info, protocolVersion: '1' } }, { info: { ...info, capabilities: [1] } },
+      { config: { proxyUrl: '' } }, { config: { ...config, extra: 1 } },
+      { affected: -1 }, { cleared: 0.1 }, { affected: Number.MAX_SAFE_INTEGER + 1 },
+      { revealed: false, path: '/tmp' }, { revealed: true, path: null },
+    ]) checkWire({ ...success, ...payload }, false)
+    checkWire({ ...base, ok: false, error: 'DISK_FULL' }, true)
+    checkWire({ ...base, ok: false, error: 'disk_full' }, false)
+  })
+
+  it('checks proxy, concurrency and bandwidth constraints in both patches and full replies', () => {
+    const prefix = 'https://proxy.example/'
+    const boundary = prefix + 'a'.repeat(512 - prefix.length)
+    for (const proxyUrl of ['', 'system', 'http://localhost:3128', boundary, config.proxyUrl]) {
+      checkWire({ ...base, op: 'set_config', config: { proxyUrl } }, true)
+    }
+    for (const patch of [
+      { proxyUrl: boundary + 'a' }, { proxyUrl: 'http://user:pass@localhost' }, { proxyUrl: 'socks5://user@localhost' },
+      { proxyUrl: 'ftp://localhost' }, { proxyUrl: 'https://host:65536' }, { proxyUrl: prefix + '\u00a0' },
+      { proxyUrl: prefix + '\u0080' }, { proxyUrl: prefix + '\n' }, { concurrencyPreset: 'auto' },
+      { maxBytesPerSec: '9223372036854775808' }, { maxBytesPerSec: 1 },
+    ]) {
+      checkWire({ ...base, op: 'set_config', config: patch }, false)
+      checkWire({ ...success, config: { ...config, ...patch } }, false)
+    }
+  })
+
+  it('extends the original submit and progress fixtures without relaxing their field checks', () => {
+    for (const [algorithm, size] of [['sha256', 64], ['sha1', 40], ['md5', 32]] as const) {
+      const hash = { algorithm, value: 'a'.repeat(size) }
+      const policy = { priority: 'high', conflictPolicy: 'skip' }
+      checkWire({ ...submit, spec: { ...spec, ...policy, expectedHash: hash } }, true)
+      checkWire({ ...progress, snapshot: { ...snapshot, ...policy, verifiedHash: hash, skippedExisting: true } }, true)
+      for (const invalid of [{ algorithm, value: 'A'.repeat(size) }, { algorithm, value: hash.value + '0' }, { ...hash, extra: 0 }]) {
+        checkWire({ ...submit, spec: { ...spec, expectedHash: invalid } }, false)
+        checkWire({ ...progress, snapshot: { ...snapshot, verifiedHash: invalid } }, false)
+      }
+    }
+    const mismatch = { algorithm: 'sha256', value: 'b'.repeat(64) }
+    expect(() => encodeFrame({ ...submit, spec: { ...spec, expectedHash: mismatch } })).toThrow(TypeError)
+    checkWire({ ...progress, snapshot: { ...snapshot, verifiedHash: null, skippedExisting: false, error: 'DISK_FULL' } }, true)
+    checkWire({ ...progress, snapshot: { ...snapshot, skippedExisting: 1 } }, false)
+    for (const fields of [{ priority: 'urgent' }, { conflictPolicy: 'ask' }]) {
+      checkWire({ ...submit, spec: { ...spec, ...fields } }, false)
+      checkWire({ ...progress, snapshot: { ...snapshot, ...fields } }, false)
+    }
+    const eight = Array.from({ length: 8 }, (_, index) => 'https://mirror.example/' + index)
+    checkWire({ ...submit, source: { ...source, mirrors: eight } }, true)
+    for (const mirrors of [[...eight, 'http://ninth'], [eight[1], eight[1]], ['socks5://host'], ['https://host/%zz']]) {
+      checkWire({ ...submit, source: { ...source, mirrors } }, false)
+    }
+  })
+})

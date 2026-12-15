@@ -4,8 +4,8 @@ import { isEnvelope, isReply, type Envelope, type Request } from '../src/index'
 
 const validateShape = new Ajv2020({ strict: true }).compile(schema)
 
-// Draft 2020-12 has no aggregate byte count or cross-field comparisons.
-// Apply the same semantic checks as the wire codec after schema validation.
-export function validateV1(value: unknown, page?: Extract<Request, { op: 'chunks' }>): value is Envelope {
-  return validateShape(value) && (page ? isReply(value, page) : isEnvelope(value))
+// The codec also checks byte limits, agreement of both SHA-256 fields and,
+// when a request is supplied, the reply shape, correlation ID and page bounds.
+export function validateV1(value: unknown, request?: Request): value is Envelope {
+  return validateShape(value) && (request ? isReply(value, request) : isEnvelope(value))
 }

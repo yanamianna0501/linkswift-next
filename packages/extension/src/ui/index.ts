@@ -38,6 +38,7 @@ const engineErrors: Record<ErrorCode, string> = {
   RANGE_INVALID: '分片范围异常',
   RETRY_EXHAUSTED: '重试次数已用尽',
   IO: '磁盘读写或状态异常',
+  DISK_FULL: '磁盘空间不足',
   HASH_MISMATCH: '文件校验失败（SHA-256 不一致）',
 };
 const app = document.querySelector<HTMLElement>('#app')!;
