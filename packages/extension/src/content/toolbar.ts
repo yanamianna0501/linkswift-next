@@ -561,14 +561,21 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   trigger.className = 'primary';
   const svgNamespace = 'http://www.w3.org/2000/svg';
   const icon = doc.createElementNS(svgNamespace, 'svg');
-  icon.setAttribute('width', '20');
-  icon.setAttribute('height', '20');
-  icon.setAttribute('viewBox', '0 0 20 20');
-  icon.setAttribute('fill', 'currentColor');
+  icon.setAttribute('width', '16');
+  icon.setAttribute('height', '16');
+  icon.setAttribute('viewBox', '0 0 24 24');
   icon.setAttribute('aria-hidden', 'true');
   const path = doc.createElementNS(svgNamespace, 'path');
-  path.setAttribute('d', 'M5 13.6C2.6 13.6 .8 11.8 .8 9.45C.8 7.21 2.56 5.38 4.8 5.3C5.72 3.13 7.75 1.75 10.24 1.75C13.04 1.75 15.32 3.58 15.96 6.05C17.86 6.43 19.2 7.92 19.2 9.82C19.2 11.94 17.48 13.6 15.36 13.6H13.08L14.66 11.4H15.36A1.65 1.65 0 0 0 15.36 8.15H14.15L14 7.15A3.8 3.8 0 0 0 6.6 6.74L6.38 7.5H5A1.95 1.95 0 1 0 5 11.4C8.7 11.4 9.35 7.53 12 6L10.67 10.32H13.42L7.4 18.6L8.91 12.65Q7.15 13.6 5 13.6Z');
-  icon.append(path);
+  path.setAttribute('d', 'M15.6 14.6h2.3a4 4 0 1 0-.4-8 4.8 4.8 0 0 0-8.7-2.2 3.4 3.4 0 0 0-4 2.7 3.9 3.9 0 0 0 .7 7.5c4.6 0 6.3-7.9 12.4-8');
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.95');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  const bolt = doc.createElementNS(svgNamespace, 'path');
+  bolt.setAttribute('d', 'm13.8 12-6 6.4h3.4l-1.1 4.1 5.7-6.3h-3.2z');
+  bolt.setAttribute('fill', 'currentColor');
+  icon.append(path, bolt);
   trigger.prepend(icon);
 
   const feedback = doc.createElement('div');
