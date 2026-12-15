@@ -2,26 +2,38 @@ package verify
 
 import (
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"hash"
 	"io"
 
 	"github.com/linkswift/linkswift-next/engine/internal/fetch"
+	"github.com/linkswift/linkswift-next/engine/internal/ipc"
 )
 
 // Pipeline has one producer. Only advertise bytes that will not be rewritten.
 // On retry or cancellation, Close joins the reader before truncation or reuse.
 type Pipeline struct {
-	cancel context.CancelFunc
-	prefix chan int64
-	done   chan struct{}
-	digest string
-	err    error
+	expected *ipc.ExpectedHash
+	cancel   context.CancelFunc
+	prefix   chan int64
+	done     chan struct{}
+	digest   string
+	err      error
 }
 
 func Start(ctx context.Context, file io.ReaderAt) *Pipeline {
+	return StartHash(ctx, file, nil)
+}
+
+var ErrMismatch = errors.New("hash mismatch")
+
+func StartHash(ctx context.Context, file io.ReaderAt, expected *ipc.ExpectedHash) *Pipeline {
 	ctx, cancel := context.WithCancel(ctx)
-	p := &Pipeline{cancel: cancel, prefix: make(chan int64, 1), done: make(chan struct{})}
+	p := &Pipeline{expected: expected, cancel: cancel, prefix: make(chan int64, 1), done: make(chan struct{})}
 	go p.run(ctx, file)
 	return p
 }
@@ -29,6 +41,24 @@ func Start(ctx context.Context, file io.ReaderAt) *Pipeline {
 func (p *Pipeline) run(ctx context.Context, file io.ReaderAt) {
 	defer close(p.done)
 	h := sha256.New()
+	var writer io.Writer = h
+	var extra hash.Hash
+	if p.expected != nil {
+		switch p.expected.Algorithm {
+		case "md5":
+			extra = md5.New()
+		case "sha1":
+			extra = sha1.New()
+		case "sha256":
+			extra = h
+		default:
+			p.err = ErrMismatch
+			return
+		}
+		if extra != h {
+			writer = io.MultiWriter(h, extra)
+		}
+	}
 	buf := make([]byte, fetch.BufferSize)
 	var offset int64
 	for {
@@ -39,9 +69,12 @@ func (p *Pipeline) run(ctx context.Context, file io.ReaderAt) {
 		case end, ok := <-p.prefix:
 			if !ok {
 				p.digest = hex.EncodeToString(h.Sum(nil))
+				if extra != nil && hex.EncodeToString(extra.Sum(nil)) != p.expected.Value {
+					p.err = ErrMismatch
+				}
 				return
 			}
-			if p.err = readPrefix(ctx, file, h, buf, offset, end); p.err != nil {
+			if p.err = readPrefix(ctx, file, writer, buf, offset, end); p.err != nil {
 				return
 			}
 			offset = end

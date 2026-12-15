@@ -129,32 +129,92 @@ func ClientWithIdleTimeout(idle time.Duration) *http.Client {
 	if idle <= 0 {
 		idle = 30 * time.Second
 	}
-	base := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		ForceAttemptHTTP2:     true,
-		DisableCompression:    true,
-		MaxIdleConns:          32,
-		MaxIdleConnsPerHost:   PerOrigin,
-		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-	}
-	return &http.Client{Transport: &originTransport{base: base, idle: idle, gates: make(map[string]*gate)}, CheckRedirect: redirect}
+	t := &originTransport{base: newTransport(""), idle: idle, limit: PerOrigin, gates: make(map[string]int), changed: make(chan struct{})}
+	return &http.Client{Transport: t, CheckRedirect: redirect}
 }
 
-type gate struct {
-	slots chan struct{}
-	users int
+func newTransport(proxy string) *http.Transport {
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	base := &http.Transport{
+		DialContext:       dialer.DialContext,
+		ForceAttemptHTTP2: true, DisableCompression: true, MaxIdleConns: 32, MaxIdleConnsPerHost: 12,
+		IdleConnTimeout: 60 * time.Second, TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 30 * time.Second,
+	}
+	switch proxy {
+	case "":
+	case "system":
+		base.Proxy = http.ProxyFromEnvironment
+	default:
+		u, _ := url.Parse(proxy) // validated by Configure
+		if u.Scheme == "socks5" {
+			port := u.Port()
+			if port == "" {
+				port = "1080"
+			}
+			base.DialContext = socksDialer(dialer, net.JoinHostPort(u.Hostname(), port))
+		} else {
+			base.Proxy = http.ProxyURL(u)
+		}
+	}
+	return base
 }
 
 type originTransport struct {
-	base  *http.Transport
-	idle  time.Duration
-	mu    sync.Mutex
-	gates map[string]*gate
+	base      *http.Transport
+	idle      time.Duration
+	mu        sync.Mutex
+	gates     map[string]int
+	changed   chan struct{}
+	limit     int
+	proxy     string
+	bandwidth bucket
 }
 
-func (t *originTransport) CloseIdleConnections() { t.base.CloseIdleConnections() }
+type Limits struct{ Global, Job, Origin int }
+
+func Preset(p ipc.ConcurrencyPreset) Limits {
+	switch p {
+	case ipc.Conservative:
+		return Limits{8, 2, 4}
+	case ipc.Aggressive:
+		return Limits{24, 6, 12}
+	default:
+		return Limits{16, 4, PerOrigin}
+	}
+}
+
+// Configure retains the origin counters and bandwidth bucket across transport
+// swaps. In-flight requests keep their original connections until drained.
+func Configure(c *http.Client, config ipc.EngineConfig) error {
+	t, ok := c.Transport.(*originTransport)
+	if !ok || !config.Valid() {
+		return ErrDenied
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.proxy != config.ProxyURL {
+		old := t.base
+		t.base = newTransport(config.ProxyURL)
+		t.proxy = config.ProxyURL
+		old.CloseIdleConnections()
+	}
+	t.bandwidth.set(int64(config.MaxBytesPerSec))
+	t.limit = Preset(config.ConcurrencyPreset).Origin
+	t.wake()
+	return nil
+}
+
+func (t *originTransport) wake() {
+	close(t.changed)
+	t.changed = make(chan struct{})
+}
+
+func (t *originTransport) CloseIdleConnections() {
+	t.mu.Lock()
+	base := t.base
+	t.mu.Unlock()
+	base.CloseIdleConnections()
+}
 
 func (t *originTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	origin, err := Origin(req.URL)
@@ -162,47 +222,49 @@ func (t *originTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	t.mu.Lock()
-	g := t.gates[origin]
-	if g == nil {
-		g = &gate{slots: make(chan struct{}, PerOrigin)}
-		t.gates[origin] = g
-	}
-	g.users++
-	t.mu.Unlock()
-
-	forget := func() {
+	for t.gates[origin] >= t.limit {
+		changed := t.changed
+		t.mu.Unlock()
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-changed:
+		}
 		t.mu.Lock()
-		defer t.mu.Unlock()
-		g.users--
-		if g.users == 0 {
+	}
+	base := t.base
+	t.gates[origin]++
+	t.mu.Unlock()
+	release := func() {
+		t.mu.Lock()
+		t.gates[origin]--
+		if t.gates[origin] == 0 {
 			delete(t.gates, origin)
 		}
-	}
-	select {
-	case g.slots <- struct{}{}:
-	case <-req.Context().Done():
-		forget()
-		return nil, req.Context().Err()
-	}
-	release := func() {
-		<-g.slots
-		forget()
+		if t.gates[origin] == t.limit-1 {
+			t.wake()
+		}
+		retired := base != t.base
+		t.mu.Unlock()
+		if retired {
+			base.CloseIdleConnections()
+		}
 	}
 	ctx, cancel := context.WithCancel(req.Context())
-	res, err := t.base.RoundTrip(req.WithContext(ctx))
+	res, err := base.RoundTrip(req.WithContext(ctx))
 	if err != nil {
 		cancel()
 		release()
 		return nil, err
 	}
-	body := &heldBody{ReadCloser: res.Body, idle: t.idle, release: release, cancel: cancel}
-
-	res.Body = body
+	res.Body = &heldBody{ReadCloser: res.Body, idle: t.idle, release: release, cancel: cancel, ctx: ctx, bandwidth: &t.bandwidth}
 	return res, nil
 }
 
 type heldBody struct {
 	io.ReadCloser
+	ctx        context.Context
+	bandwidth  *bucket
 	once       sync.Once
 	release    func()
 	cancel     context.CancelFunc
@@ -219,6 +281,9 @@ func (b *heldBody) Read(p []byte) (int, error) {
 		b.mu.Unlock()
 		return 0, io.ErrClosedPipe
 	}
+	if b.bandwidth != nil {
+		p = b.bandwidth.block(p)
+	}
 	b.generation++
 	generation := b.generation
 	timer := time.AfterFunc(b.idle, func() {
@@ -234,6 +299,12 @@ func (b *heldBody) Read(p []byte) (int, error) {
 	b.generation++
 	timer.Stop()
 	b.mu.Unlock()
+	// Time deliberately spent throttling is not a stalled network read.
+	if b.bandwidth != nil && n > 0 {
+		if waitErr := b.bandwidth.wait(b.ctx, n); waitErr != nil {
+			return 0, waitErr
+		}
+	}
 	return n, err
 }
 
@@ -247,4 +318,30 @@ func (b *heldBody) Close() error {
 		b.release()
 	})
 	return b.err
+}
+
+// Mirror rebuilds a cross-origin source from an allowlist so even a cached
+// Cookie header from the decoded primary cannot follow it.
+func Mirror(primary ipc.Source, raw string) (ipc.Source, string, error) {
+	original, err := Parse(primary.URL)
+	if err != nil {
+		return ipc.Source{}, "", err
+	}
+	origin, _ := Origin(original)
+	u, err := Parse(raw)
+	if err != nil {
+		return ipc.Source{}, "", err
+	}
+	next, _ := Origin(u)
+	if next == origin {
+		primary.URL = raw
+		return primary, next, nil
+	}
+	clean := ipc.Source{URL: raw, Mirrors: primary.Mirrors}
+	for _, h := range primary.Headers {
+		if h[0] == "user-agent" {
+			clean.Headers = append(clean.Headers, h)
+		}
+	}
+	return clean, next, nil
 }

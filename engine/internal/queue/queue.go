@@ -18,6 +18,7 @@ import (
 	"github.com/linkswift/linkswift-next/engine/internal/fetch"
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
 	"github.com/linkswift/linkswift-next/engine/internal/policy"
+	"github.com/linkswift/linkswift-next/engine/internal/reveal"
 )
 
 const (
@@ -43,6 +44,10 @@ type Engine struct {
 	cancel          context.CancelFunc
 	wg              sync.WaitGroup
 	client          *http.Client
+	configMu        sync.Mutex
+	config          ipc.EngineConfig
+	version         string
+	revealRunner    reveal.Runner
 	slots           *scheduler
 	store           *checkpoint.Store
 	output          string
@@ -63,6 +68,7 @@ type job struct {
 	result      *runResult
 	unreserved  bool
 	discardPart bool
+	finishing   bool
 	lazySeq     bool
 	// A single writer owns the checkpoint until it installs the result.
 	// Readers keep using the previous durable state while the channel is open.
@@ -86,6 +92,10 @@ func Open(stateDir, downloadDir string) (*Engine, error) {
 }
 
 func OpenContext(parent context.Context, stateDir, downloadDir string) (*Engine, error) {
+	return OpenVersion(parent, stateDir, downloadDir, "0.1.2")
+}
+
+func OpenVersion(parent context.Context, stateDir, downloadDir, version string) (*Engine, error) {
 	store, err := checkpoint.Open(stateDir)
 	if err != nil {
 		return nil, err
@@ -93,6 +103,8 @@ func OpenContext(parent context.Context, stateDir, downloadDir string) (*Engine,
 	e, err := open(parent, store, stateDir, downloadDir)
 	if err != nil {
 		store.Close()
+	} else {
+		e.version = version
 	}
 	return e, err
 }
@@ -122,11 +134,19 @@ func open(parent context.Context, store *checkpoint.Store, state, output string)
 		return nil, err
 	}
 	e := &Engine{
-		unavailable: unavailable, pending: make(map[string]chan struct{}), files: make(chan struct{}, globalLimit),
+		unavailable: unavailable, pending: make(map[string]chan struct{}), files: make(chan struct{}, maxGlobalLimit),
 		syncPublication: syncPublication, save: store.Save,
 		client: policy.Client(), slots: newScheduler(), store: store, output: output,
 		stateKey: hex.EncodeToString(key[:16]), jobs: make(map[string]*job), sessions: make(map[*Session]struct{}),
 	}
+	e.config, err = store.LoadConfig()
+	if err != nil {
+		return nil, err
+	}
+	if err = policy.Configure(e.client, e.config); err != nil {
+		return nil, err
+	}
+	e.slots.configure(policy.Preset(e.config.ConcurrencyPreset))
 	if _, err := e.stagingDir(output, true); err != nil {
 		return nil, err
 	}
@@ -261,6 +281,10 @@ func (j *job) snapshot() ipc.Snapshot {
 	s := ipc.Snapshot{
 		JobID: r.Spec.JobID, Seq: j.seq, Phase: r.Phase, Mode: r.Mode, CommittedBytes: ipc.UInt(j.bytes),
 		SaveDir: r.SaveDir, RelativePath: r.Spec.RelativePath,
+		Priority: r.Priority, ConflictPolicy: r.Spec.ConflictPolicy, SkippedExisting: r.SkippedExisting,
+	}
+	if s.Priority == "" {
+		s.Priority = r.Spec.Priority
 	}
 	if r.Size >= 0 {
 		total := ipc.UInt(r.Size)
@@ -275,6 +299,7 @@ func (j *job) snapshot() ipc.Snapshot {
 	if r.Digest != "" && r.Phase == "completed" {
 		digest := r.Digest
 		s.SHA256 = &digest
+		s.VerifiedHash = r.Spec.ExpectedHash
 	}
 	if r.Error != "" {
 		code := r.Error
@@ -324,8 +349,13 @@ func reserve(r *checkpoint.Record) error {
 	return nil
 }
 
-// waitWriter is used by competing mutations of inactive jobs and pruning.
-// While running, only the run coordinator writes. Controls signal it directly.
+// Serialize coordinator writes with live priority changes. Pause and cancel
+// still signal the coordinator without waiting on checkpoint I/O.
+func (j *job) lockWriter() {
+	j.mu.Lock()
+	j.waitWriter()
+}
+
 func (j *job) waitWriter() {
 	for j.writing != nil {
 		done := j.writing
@@ -411,7 +441,7 @@ func (e *Engine) phase(j *job, next, code string) error {
 }
 
 // transition installs metadata, counters and sequence together only after
-// the private snapshot is durable. The run coordinator owns the writer.
+// the private snapshot is durable.
 func (e *Engine) transition(j *job, r checkpoint.Record, reset bool) error {
 	if err := e.persist(j, &r, nil); err != nil {
 		j.unreserved = j.seq == j.record.SequenceEnd
@@ -468,19 +498,22 @@ func (s *Session) HandleContext(ctx context.Context, req ipc.Request) {
 	unavailable := e.unavailable[req.JobID]
 	e.mu.Unlock()
 
+	reply := ipc.Reply{V: 1, ID: req.ID}
 	var code string
-	if req.Op == "submit" {
+	handled := e.command(ctx, req, &reply)
+	if handled {
+		code = reply.Error
+	} else if req.Op == "submit" {
 		j, code = e.submit(*req.Spec, *req.Source)
 	} else if unavailable != nil {
 		code = "IO"
 	} else if j == nil {
 		code = "NOT_FOUND"
 	}
-	reply := ipc.Reply{V: 1, ID: req.ID}
-	if code == "" {
+	if !handled && code == "" {
 		j.mu.Lock()
 		defer j.mu.Unlock()
-		if j.unreserved || j.lazySeq || j.result == nil && (req.Op == "resume" || req.Op == "pause" || req.Op == "cancel") {
+		if req.Op == "set_priority" || j.unreserved || j.lazySeq || j.result == nil && (req.Op == "resume" || req.Op == "pause" || req.Op == "cancel") {
 			j.waitWriter()
 		}
 		switch {
@@ -488,6 +521,10 @@ func (s *Session) HandleContext(ctx context.Context, req ipc.Request) {
 			code = "NOT_FOUND"
 		case j.unreserved && e.observe(j) != nil:
 			code = "IO"
+		case req.Op == "set_priority":
+			code = e.setPriority(j, req.Priority)
+		case req.Op == "reveal_in_folder":
+			reply.Revealed, code = e.reveal(ctx, j)
 		case req.Op == "chunks":
 			if req.From < 0 || req.Limit < 1 || req.Limit > 256 {
 				code = "INVALID"
@@ -505,7 +542,7 @@ func (s *Session) HandleContext(ctx context.Context, req ipc.Request) {
 		default:
 			code = "INVALID"
 		}
-		if code == "" && reply.Snapshot == nil && req.Op != "chunks" {
+		if code == "" && reply.Snapshot == nil && req.Op != "chunks" && req.Op != "reveal_in_folder" {
 			// A mutation already reserved its sequence with the transition.
 			// Pure reads reserve once, immediately before exposing the snapshot.
 			if j.lazySeq && e.observe(j) != nil {
@@ -537,6 +574,9 @@ func (e *Engine) resumeContext(ctx context.Context, j *job, source ipc.Source) s
 	phase := j.record.Phase
 	if j.result != nil || (phase != "paused" && phase != "needs_source" && phase != "failed") {
 		return "CONFLICT"
+	}
+	if !ipc.ValidMirrors(source.Mirrors) {
+		return "INVALID"
 	}
 	if _, err := policy.Parse(source.URL); err != nil {
 		return "DENIED"
@@ -580,7 +620,7 @@ func (e *Engine) resumeContext(ctx context.Context, j *job, source ipc.Source) s
 }
 
 func (e *Engine) submit(spec ipc.Spec, source ipc.Source) (*job, string) {
-	if !ipc.ValidBasename(spec.FileName) ||
+	if !ipc.ValidMirrors(source.Mirrors) || !spec.ValidOptions() || !ipc.ValidBasename(spec.FileName) ||
 		(spec.SaveDir != "" && (!ipc.ValidSaveDir(spec.SaveDir) || !filepath.IsAbs(spec.SaveDir))) ||
 		(spec.RelativePath != "" && !ipc.ValidRelativePath(spec.RelativePath)) {
 		return nil, "INVALID"
@@ -639,7 +679,7 @@ func (e *Engine) submit(spec ipc.Spec, source ipc.Source) (*job, string) {
 		size = int64(*spec.ExpectedBytes)
 	}
 	j := newJob(checkpoint.Record{
-		Spec: spec, SaveDir: saveDir, Phase: "queued", Mode: "unknown", Size: size, SequenceEnd: sequenceBlock,
+		Spec: spec, Priority: spec.Priority, SaveDir: saveDir, Phase: "queued", Mode: "unknown", Size: size, SequenceEnd: sequenceBlock,
 	}, 1)
 	if err := e.save(&j.record, nil); err != nil {
 		return nil, "IO"
@@ -661,7 +701,7 @@ func (e *Engine) control(j *job, operation string) (*ipc.Snapshot, string) {
 	if j.record.Phase == next {
 		return nil, ""
 	}
-	if j.record.Phase == "completed" || j.record.Phase == "canceled" || j.record.PublishName != "" {
+	if j.finishing || j.record.Phase == "completed" || j.record.Phase == "canceled" || j.record.PublishName != "" {
 		return nil, "CONFLICT"
 	}
 	run := j.result

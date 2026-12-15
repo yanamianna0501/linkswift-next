@@ -72,10 +72,10 @@ func certificateError[T error, P interface {
 }
 
 func Status(res *http.Response) *Failure {
-	switch res.StatusCode {
-	case 401, 403:
+	switch code := res.StatusCode; {
+	case code == 401 || code == 403:
 		return Fault("AUTH_EXPIRED")
-	case 408, 429, 500, 502, 503, 504:
+	case code == 408 || code == 429 || code >= 500 && code < 600:
 		return &Failure{Code: "RETRY_EXHAUSTED", Retry: true, After: retryAfter(res.Header.Get("Retry-After")),
 			RateLimited: res.StatusCode == http.StatusTooManyRequests}
 	default:

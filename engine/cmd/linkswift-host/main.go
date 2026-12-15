@@ -19,6 +19,9 @@ import (
 	"github.com/linkswift/linkswift-next/engine/internal/queue"
 )
 
+// Version can be overridden at build time with -ldflags "-X main.Version=...".
+var Version = "0.1.2"
+
 type origins []string
 
 func (o *origins) String() string { return fmt.Sprint([]string(*o)) }
@@ -36,6 +39,15 @@ func run() int {
 	// Native Messaging can pass the caller's extension origin as a positional
 	// argument. Browser registration controls which extensions can start us.
 	var allow origins
+	version := flags.Bool("version", false, "print engine version and exit")
+	var proxy *string
+	flags.Func("proxy", "direct (empty), system, or HTTP(S)/SOCKS5 proxy URL", func(value string) error {
+		if !ipc.ValidProxyURL(value) {
+			return ipc.ErrInvalidEnvelope
+		}
+		proxy = &value
+		return nil
+	})
 	debug := flags.String("debug-http", "", "enable debug HTTP/WS on 127.0.0.1:port")
 	flags.Var(&allow, "debug-origin", "allow a debug client Origin (repeatable)")
 	state := flags.String("state-dir", "", "checkpoint directory")
@@ -49,6 +61,10 @@ func run() int {
 		}
 		fmt.Fprintln(os.Stderr, "linkswift: invalid command line")
 		return 2
+	}
+	if *version {
+		fmt.Fprintln(os.Stdout, Version)
+		return 0
 	}
 	if *state == "" {
 		dir, err := os.UserCacheDir()
@@ -69,12 +85,18 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	engine, err := queue.OpenContext(ctx, *state, *download)
+	engine, err := queue.OpenVersion(ctx, *state, *download, Version)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "linkswift: could not open engine state")
 		return 1
 	}
 	defer engine.Close()
+	if proxy != nil {
+		if _, err := engine.SetConfig(ipc.EngineConfigPatch{ProxyURL: proxy}); err != nil {
+			fmt.Fprintln(os.Stderr, "linkswift: could not configure proxy")
+			return 1
+		}
+	}
 	host := &host{engine: engine, picker: picker.System{}}
 	if *debug != "" {
 		server, err := httpdbg.Listen(*debug, allow, host.newSession)

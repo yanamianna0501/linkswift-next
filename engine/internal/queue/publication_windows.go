@@ -31,12 +31,14 @@ func safeDir(info os.FileInfo) bool {
 }
 
 // The native rename is relative to the pinned destination directory and
-// addresses the source by handle. ReplaceIfExists remains false.
+// addresses the source by handle. ReplaceIfExists is opt-in.
 func (p *publication) link(string) error { return errors.ErrUnsupported }
 
 var setFileInfo = syscall.NewLazyDLL("ntdll.dll").NewProc("NtSetInformationFile")
 
-func (p *publication) move(name string) error {
+func (p *publication) move(name string) error    { return p.rename(name, false) }
+func (p *publication) replace(name string) error { return p.rename(name, true) }
+func (p *publication) rename(name string, replace bool) error {
 	path, err := syscall.UTF16PtrFromString(p.part)
 	if err != nil {
 		return err
@@ -60,6 +62,9 @@ func (p *publication) move(name string) error {
 		root    syscall.Handle
 		size    uint32
 		name    [256]uint16
+	}
+	if replace {
+		rename.replace = 1
 	}
 	rename.root = syscall.Handle(p.dst.Fd())
 	rename.size = uint32(len(target)-1) * 2

@@ -94,7 +94,7 @@ func (e *Engine) rollback(j *job, b *rangeBatch, units []int64) error {
 	if len(b.indices) == 0 {
 		b.deadline = time.Time{}
 	}
-	j.mu.Lock()
+	j.lockWriter()
 	defer j.mu.Unlock()
 	r := j.record
 	r.Bitmap = slices.Clone(r.Bitmap)

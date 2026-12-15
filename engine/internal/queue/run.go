@@ -29,12 +29,13 @@ func (e *Engine) start(j *job, source ipc.Source) {
 	ctx, cancel := context.WithCancel(e.ctx)
 	run := &runResult{done: make(chan struct{})}
 	j.cancel, j.result, j.stop = cancel, run, ""
+	e.slots.priority(j.record.Spec.JobID, j.snapshot().Priority == ipc.High)
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
 		failure := e.run(ctx, j, source)
 		cancel()
-		j.mu.Lock()
+		j.lockWriter()
 		defer j.mu.Unlock()
 		var err error
 		if j.discardPart {
@@ -67,6 +68,7 @@ func (e *Engine) start(j *job, source ipc.Source) {
 		}
 		run.snapshot = j.snapshot()
 		j.result, j.cancel, j.stop = nil, nil, ""
+		e.slots.priority(j.record.Spec.JobID, false)
 		e.remember(j)
 		close(run.done)
 	}()
@@ -78,8 +80,12 @@ func (e *Engine) run(ctx context.Context, j *job, source ipc.Source) *fetch.Fail
 		return fetch.Fault("DENIED")
 	}
 	origin, _ := policy.Origin(dest)
-	for generation := 0; generation < maxGenerations; generation++ {
-		j.mu.Lock()
+	primary := source
+	firstOrigin := origin
+	endpoints := 1 + len(primary.Mirrors)
+	rotations := 0
+	for generation := 0; generation < maxGenerations; {
+		j.lockWriter()
 		if ctx.Err() != nil {
 			j.mu.Unlock()
 			return nil
@@ -94,10 +100,30 @@ func (e *Engine) run(ctx context.Context, j *job, source ipc.Source) *fetch.Fail
 		}
 
 		failure := e.probeAndTransfer(ctx, j, source, origin)
+		if failure != nil && failure.Retry && endpoints > 1 && ctx.Err() == nil {
+			rotations++
+			if rotations >= max(fetch.Attempts, endpoints) {
+				return failure
+			}
+			// Drain all workers, then probe the replacement before reusing any
+			// committed ranges. Validators and the resource key still apply.
+			index := rotations % endpoints
+			source, origin = primary, firstOrigin
+			if index != 0 {
+				source, origin, err = policy.Mirror(primary, primary.Mirrors[index-1])
+				if err != nil {
+					return fetch.Fault("DENIED")
+				}
+			} else if !sleepUntil(ctx, time.Now().Add(fetch.Backoff(rotations/endpoints, failure.After))) {
+				return nil
+			}
+			continue
+		}
 		if failure == nil || failure.Code != "SOURCE_CHANGED" {
 			return failure
 		}
-		j.mu.Lock()
+		generation++
+		j.lockWriter()
 		err := e.invalidatePart(j)
 		j.mu.Unlock()
 		if err != nil {
@@ -113,7 +139,19 @@ func (e *Engine) probeAndTransfer(ctx context.Context, j *job, source ipc.Source
 		if release == nil {
 			return nil
 		}
-		result, f := probe.Get(ctx, e.client, source, j.record.Spec.ExpectedBytes)
+		spec := j.record.Spec
+		if spec.ConflictPolicy == ipc.Skip && (spec.ExpectedBytes != nil || spec.ExpectedHash != nil || spec.ExpectedSHA256 != nil) {
+			size := int64(-1)
+			if spec.ExpectedBytes != nil {
+				size = int64(*spec.ExpectedBytes)
+			}
+			if done, f := e.skipExisting(ctx, j, size); done {
+				release()
+				e.slots.releaseFile(e.files, origin)
+				return f
+			}
+		}
+		result, f := probe.Get(ctx, e.client, source, spec.ExpectedBytes)
 		until := e.slots.retryAt(origin, f, attempt)
 		if result.Body == nil {
 			release()
@@ -132,7 +170,7 @@ func (e *Engine) probeAndTransfer(ctx context.Context, j *job, source ipc.Source
 			return e.transferReserved(ctx, j, source, origin, result)
 		}
 		e.slots.releaseFile(e.files, origin)
-		if !f.Retry || attempt == fetch.Attempts || !sleepUntil(ctx, until) {
+		if len(source.Mirrors) > 0 || !f.Retry || attempt == fetch.Attempts || !sleepUntil(ctx, until) {
 			return f
 		}
 	}
@@ -172,7 +210,7 @@ func (e *Engine) retryStream(ctx context.Context, id, origin string, part *partL
 		} else {
 			e.slots.do(ctx, id, origin, try)
 		}
-		if f == nil || !f.Retry || ctx.Err() != nil || attempt == fetch.Attempts {
+		if f == nil || !f.Retry || ctx.Err() != nil || part != nil && part.rotate || attempt == fetch.Attempts {
 			return f
 		}
 		if err := e.backoff(ctx, part, until); err != nil {
@@ -190,6 +228,7 @@ type partLease struct {
 	pipeline   *verify.Pipeline
 	held       bool
 	changed    bool
+	rotate     bool
 }
 
 // Only the coordinator calls backoff, after every writer has drained.
@@ -318,12 +357,12 @@ func (e *Engine) prepare(ctx context.Context, j *job, file *os.File, result prob
 	if err != nil {
 		return fetch.Fault("IO")
 	}
-	j.mu.Lock()
+	j.lockWriter()
 	defer j.mu.Unlock()
 	if ctx.Err() != nil {
 		return fetch.Fault("IO")
 	}
-	sameResource := j.record.Spec.ExpectedSHA256 != nil || (key != "" && key == j.record.ResourceKey)
+	sameResource := j.record.Spec.ExpectedSHA256 != nil || j.record.Spec.ExpectedHash != nil || (key != "" && key == j.record.ResourceKey)
 	sameDate := j.record.LastModified == "" || result.LastModified == "" || j.record.LastModified == result.LastModified
 	resume := !j.discardPart && sameResource && sameDate && j.record.Mode == "range" && result.Mode == "range" &&
 		fetch.EntityTag(result.ETag) && result.ETag == j.record.ETag &&
@@ -388,10 +427,10 @@ func (e *Engine) prepare(ctx context.Context, j *job, file *os.File, result prob
 }
 
 func (e *Engine) transferReserved(ctx context.Context, j *job, source ipc.Source, origin string, result probe.Result) *fetch.Failure {
-	lease := &partLease{id: j.record.Spec.JobID, origin: origin, dir: j.record.SaveDir, held: true}
+	lease := &partLease{id: j.record.Spec.JobID, origin: origin, dir: j.record.SaveDir, held: true, rotate: len(source.Mirrors) > 0}
 	defer func() {
 		if lease.changed {
-			j.mu.Lock()
+			j.lockWriter()
 			j.discardPart = true
 			j.mu.Unlock()
 		}
@@ -408,13 +447,22 @@ func (e *Engine) transferReserved(ctx context.Context, j *job, source ipc.Source
 	if ctx.Err() != nil {
 		return nil
 	}
+	spec := j.record.Spec
+	if spec.ConflictPolicy == ipc.Skip && spec.ExpectedBytes == nil && spec.ExpectedSHA256 == nil && spec.ExpectedHash == nil && result.Size >= 0 {
+		if done, f := e.skipExisting(ctx, j, result.Size); done {
+			return f
+		}
+	}
 	part, err := e.partPath(&j.record, true)
 	if err != nil {
 		return fetch.Fault("IO")
 	}
+	if failure := checkSpace(part, result.Size); failure != nil {
+		return failure
+	}
 	file, err := openPart(j.record.SaveDir, part, len(j.record.Bitmap) > 0)
 	if errors.Is(err, errSharedPart) || errors.Is(err, fs.ErrNotExist) {
-		j.mu.Lock()
+		j.lockWriter()
 		err = e.invalidatePart(j)
 		j.mu.Unlock()
 		if err == nil {
@@ -443,7 +491,7 @@ func (e *Engine) transferReserved(ctx context.Context, j *job, source ipc.Source
 	if result.Mode == "range" {
 		// A resumed probe may omit a previously observed validator.
 		result.LastModified = j.record.LastModified
-		lease.pipeline = verify.Start(ctx, file)
+		lease.pipeline = verify.StartHash(ctx, file, j.record.Spec.ExpectedHash)
 		failure = e.ranges(ctx, j, source, origin, lease, result, rangeWindow{limit: jobLimit})
 	} else {
 		size, lease.pipeline, failure = e.stream(ctx, j, source, origin, lease, size, result.Body)
@@ -462,7 +510,7 @@ func (e *Engine) transferReserved(ctx context.Context, j *job, source ipc.Source
 	if err != nil || before.Size() != size {
 		return fetch.Fault("IO")
 	}
-	j.mu.Lock()
+	j.lockWriter()
 	r := j.record
 	r.Size, r.Phase = size, "verifying"
 	phaseErr := e.transition(j, r, false)
@@ -475,6 +523,9 @@ func (e *Engine) transferReserved(ctx context.Context, j *job, source ipc.Source
 	digest, err := lease.pipeline.Finish(size)
 	if ctx.Err() != nil {
 		return nil
+	}
+	if errors.Is(err, verify.ErrMismatch) {
+		return fetch.Fault("HASH_MISMATCH")
 	}
 	if err != nil {
 		return fetch.Fault("IO")
@@ -495,7 +546,7 @@ func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin s
 	failure := e.retryStream(ctx, j.record.Spec.JobID, origin, part, body != nil, func() *fetch.Failure {
 		file := part.file
 		now := time.Now()
-		j.mu.Lock()
+		j.lockWriter()
 		j.bytes, j.baseline, j.began = 0, 0, now
 		j.mu.Unlock()
 		tick := now
@@ -503,7 +554,7 @@ func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin s
 		attempt, cancel := context.WithCancel(ctx)
 		defer cancel()
 		var emitErr error
-		pipeline = verify.Start(ctx, file)
+		pipeline = verify.StartHash(ctx, file, j.record.Spec.ExpectedHash)
 		var prefix int64
 		progress := func(bytes int64) {
 			if bytes-prefix >= fetch.ChunkSize {
@@ -515,7 +566,7 @@ func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin s
 				return
 			}
 			tick = now
-			j.mu.Lock()
+			j.lockWriter()
 			j.bytes = bytes
 			if emitErr = e.emit(j, false); emitErr != nil {
 				cancel()
@@ -540,7 +591,7 @@ func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin s
 		return failure
 	})
 	if failure == nil && ctx.Err() == nil {
-		j.mu.Lock()
+		j.lockWriter()
 		j.bytes = received
 		j.mu.Unlock()
 	}
@@ -572,7 +623,7 @@ func (e *Engine) publishVerified(ctx context.Context, j *job, digest string, fil
 	if runtime.GOOS == "windows" && file.Close() != nil {
 		return fetch.Fault("IO")
 	}
-	j.mu.Lock()
+	j.lockWriter()
 	defer j.mu.Unlock()
 	for collision := 0; collision < 10000; {
 		intent := j.record
@@ -583,12 +634,17 @@ func (e *Engine) publishVerified(ctx context.Context, j *job, digest string, fil
 				}
 				name := verify.Candidate(intent.Spec.FileName, collision)
 				collision++
-				if _, err := pins.root.Lstat(filepath.Join(pins.to, name)); err == nil {
-					continue
+				if entry, err := pins.root.Lstat(filepath.Join(pins.to, name)); err == nil {
+					if intent.Spec.ConflictPolicy != ipc.Overwrite {
+						continue
+					}
+					if !entry.Mode().IsRegular() {
+						return fs.ErrExist
+					}
 				} else if !errors.Is(err, fs.ErrNotExist) {
 					return err
 				}
-				intent.Digest, intent.PublishName, intent.MovePending = digest, name, false
+				intent.Digest, intent.PublishName, intent.MovePending = digest, name, intent.Spec.ConflictPolicy == ipc.Overwrite
 				return nil
 			}
 			return fs.ErrExist
@@ -620,7 +676,7 @@ func (e *Engine) publishVerified(ctx context.Context, j *job, digest string, fil
 			return pins.checkTarget(intent.PublishName)
 		})
 		j.record = intent
-		if errors.Is(err, fs.ErrExist) {
+		if errors.Is(err, fs.ErrExist) && intent.Spec.ConflictPolicy != ipc.Overwrite {
 			cleared := intent
 			cleared.Digest, cleared.PublishName, cleared.MovePending = "", "", false
 			if e.persist(j, &cleared, nil) != nil {

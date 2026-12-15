@@ -59,13 +59,19 @@ func (e *Engine) PruneHistory(keep int) error {
 }
 
 func (e *Engine) prune(keep int) error {
+	_, err := e.pruneCount(keep)
+	return err
+}
+
+func (e *Engine) pruneCount(keep int) (int64, error) {
+	var count int64
 	e.pruneMu.Lock()
 	defer e.pruneMu.Unlock()
 	for {
 		e.mu.Lock()
 		if len(e.history) <= keep {
 			e.mu.Unlock()
-			return nil
+			return count, nil
 		}
 		id := e.history[0]
 		j := e.jobs[id]
@@ -75,9 +81,10 @@ func (e *Engine) prune(keep int) error {
 		// wait on the same writer token and cannot resurrect a deleted record.
 		if err := j.disk(func() error { return e.store.Delete(id) }); err != nil {
 			j.mu.Unlock()
-			return err
+			return count, err
 		}
 		j.pruned = true
+		count++
 		e.mu.Lock()
 		e.history = e.history[1:]
 		delete(e.jobs, id)

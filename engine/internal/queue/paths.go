@@ -185,7 +185,7 @@ func (e *Engine) checkPublication(ctx context.Context, record *checkpoint.Record
 	}
 	dst := filepath.Join(dir, record.PublishName)
 	if record.MovePending {
-		// If the source still exists, the exclusive move never happened.
+		// If the source still exists, the move never happened.
 		if _, err := os.Lstat(part); !errors.Is(err, fs.ErrNotExist) {
 			return false, err
 		}

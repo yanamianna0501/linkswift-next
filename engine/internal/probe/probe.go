@@ -23,6 +23,16 @@ type Result struct {
 }
 
 func Get(ctx context.Context, client *http.Client, source ipc.Source, expected *ipc.UInt) (Result, *fetch.Failure) {
+	result, failure := get(ctx, client, source, expected)
+	// A missing resource or unusable probe describes this endpoint only.
+	// Never bypass authorization, TLS, or redirect policy failures.
+	if failure != nil && len(source.Mirrors) > 0 && (failure.Code == "RANGE_INVALID" || failure.Code == "IO") {
+		failure.Retry = true
+	}
+	return result, failure
+}
+
+func get(ctx context.Context, client *http.Client, source ipc.Source, expected *ipc.UInt) (Result, *fetch.Failure) {
 	req, err := policy.Request(ctx, source)
 	if err != nil {
 		return Result{}, fetch.RequestError(err)

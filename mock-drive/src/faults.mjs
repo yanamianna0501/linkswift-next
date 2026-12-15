@@ -141,6 +141,11 @@ export async function handleFile(request, response, url, context, cross) {
     return send(response, 403, 'Fixture source expired');
   }
 
+  // A persistent outage at a selected stage lets tests distinguish a mirror
+  // handoff from an ordinary retry of the same URL.
+  const stage = request.headers['if-range'] === undefined && rangeHeader === 'bytes=0-0' ? 'probe' : 'transfer';
+  if (url.searchParams.get('outage') === stage) return send(response, 503, 'Fixture offline');
+
   const size = Number(file.size);
   const { probe, changed, retryAfter, outage } = context.faults.request(url, request, mode);
   if (outage) return send(response, 503, 'Simulated outage');

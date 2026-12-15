@@ -2,10 +2,15 @@ package queue
 
 import (
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
 const linkTrap = 471 // linkat
+
+func (p *publication) replace(name string) error {
+	return relativeOp(488, p.src.Fd(), p.dst.Fd(), 0, filepath.Base(p.part), name)
+}
 
 func moveExclusive(src, dst string) error {
 	cwd := -2

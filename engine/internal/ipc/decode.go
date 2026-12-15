@@ -24,7 +24,7 @@ var (
 	phases             = []string{"queued", "probing", "downloading", "paused", "needs_source", "verifying", "completed", "failed", "canceled"}
 	modes              = []string{"unknown", "range", "stream"}
 	chunkStates        = []string{"pending", "in_flight", "committed"}
-	errorCodes         = []string{"INVALID", "DENIED", "NOT_FOUND", "CONFLICT", "AUTH_EXPIRED", "SOURCE_CHANGED", "RANGE_INVALID", "RETRY_EXHAUSTED", "IO", "HASH_MISMATCH"}
+	errorCodes         = []string{"INVALID", "DENIED", "NOT_FOUND", "CONFLICT", "AUTH_EXPIRED", "SOURCE_CHANGED", "RANGE_INVALID", "RETRY_EXHAUSTED", "IO", "HASH_MISMATCH", "DISK_FULL"}
 	allowedHeaderNames = []string{"user-agent", "referer", "authorization"}
 	cookieNamePattern  = regexp.MustCompile("^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$")
 	cookieValuePattern = regexp.MustCompile(`^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*$`)
@@ -90,7 +90,7 @@ func decodeRequest(fields *wireObject) (Request, error) {
 	request := Request{V: Version}
 	fields.match("id", &request.ID, uuidPattern)
 	fields.read("op", &request.Op)
-	if request.Op != "submit" && request.Op != "pick_directory" {
+	if needsJobID(request.Op) {
 		fields.match("jobId", &request.JobID, uuidPattern)
 	}
 	switch request.Op {
@@ -105,7 +105,18 @@ func decodeRequest(fields *wireObject) (Request, error) {
 			return Request{}, err
 		}
 		request.Source = &source
-	case "pause", "cancel", "get":
+	case "pause", "cancel", "get", "reveal_in_folder", "get_info", "get_config", "pause_all", "clear_history":
+	case "set_priority":
+		fields.read("priority", &request.Priority)
+		if !request.Priority.Valid() {
+			return Request{}, ErrInvalidEnvelope
+		}
+	case "set_config":
+		p, err := decodePatch(readFields(fields.take("config")))
+		if err != nil {
+			return Request{}, err
+		}
+		request.Config = &p
 	case "resume":
 		source, err := decodeSource(fields.take("source"))
 		if err != nil {
@@ -151,6 +162,11 @@ func decodeSpec(body []byte) (Spec, error) {
 	fields.readNullable("expectedBytes", &spec.ExpectedBytes)
 	fields.readNullable("expectedSha256", &spec.ExpectedSHA256)
 	fields.readPaths(&spec.SaveDir, &spec.RelativePath)
+	fields.options(&spec.Priority, &spec.ConflictPolicy)
+	spec.ExpectedHash = fields.hash("expectedHash")
+	if !spec.ValidOptions() {
+		return Spec{}, ErrInvalidEnvelope
+	}
 	if !slices.Contains(providers, spec.Provider) || (spec.ExpectedSHA256 != nil && !digestPattern.MatchString(*spec.ExpectedSHA256)) {
 		return Spec{}, ErrInvalidEnvelope
 	}
@@ -170,6 +186,15 @@ func decodeSource(body []byte) (Source, error) {
 	var headers [][]*string
 	var cookies []json.RawMessage
 	fields.read("url", &source.URL)
+	if fields.has("mirrors") {
+		fields.read("mirrors", &source.Mirrors)
+		if !ValidMirrors(source.Mirrors) {
+			return Source{}, ErrInvalidEnvelope
+		}
+		if len(source.Mirrors) == 0 {
+			source.Mirrors = nil
+		}
+	}
 	fields.read("headers", &headers)
 	fields.read("cookies", &cookies)
 	if fields.finish() != nil || !validSourceURL(source.URL) || len(headers) > len(allowedHeaderNames) || len(cookies) > MaxCookies {
@@ -222,6 +247,50 @@ func decodeReply(fields *wireObject) (Reply, error) {
 			return Reply{}, err
 		}
 		reply.Snapshot = &snapshot
+	case fields.has("config"):
+		c, err := DecodeConfig(fields.take("config"))
+		if err != nil {
+			return Reply{}, err
+		}
+		reply.Config = &c
+	case fields.has("info"):
+		info := readFields(fields.take("info"))
+		var i EngineInfo
+		info.read("engineVersion", &i.EngineVersion)
+		if info.count("protocolVersion") != Version {
+			return Reply{}, ErrInvalidEnvelope
+		}
+		i.ProtocolVersion = Version
+		info.read("platform", &i.Platform)
+		info.read("arch", &i.Arch)
+		var caps []*string
+		info.read("capabilities", &caps)
+		i.Capabilities = make([]string, len(caps))
+		for k, c := range caps {
+			if c == nil {
+				return Reply{}, ErrInvalidEnvelope
+			}
+			i.Capabilities[k] = *c
+		}
+		c, err := DecodeConfig(info.take("config"))
+		if err != nil || info.finish() != nil {
+			return Reply{}, ErrInvalidEnvelope
+		}
+		i.Config = c
+		reply.Info = &i
+	case fields.has("revealed"):
+		var revealed bool
+		fields.read("revealed", &revealed)
+		if !revealed {
+			return Reply{}, ErrInvalidEnvelope
+		}
+		fields.read("path", &reply.Revealed)
+	case fields.has("affected"):
+		n := fields.count("affected")
+		reply.Affected = &n
+	case fields.has("cleared"):
+		n := fields.count("cleared")
+		reply.Cleared = &n
 	case fields.has("path"):
 		var directory DirectorySelection
 		fields.readNullable("path", &directory.Path)
@@ -296,6 +365,11 @@ func decodeSnapshot(body []byte) (Snapshot, error) {
 	fields.readNullable("sha256", &snapshot.SHA256)
 	fields.readNullable("error", &snapshot.Error)
 	fields.readPaths(&snapshot.SaveDir, &snapshot.RelativePath)
+	fields.options(&snapshot.Priority, &snapshot.ConflictPolicy)
+	snapshot.VerifiedHash = fields.hash("verifiedHash")
+	if fields.has("skippedExisting") {
+		fields.read("skippedExisting", &snapshot.SkippedExisting)
+	}
 	counts := readFields(fields.take("chunkCounts"))
 	snapshot.ChunkCounts = ChunkCounts{
 		Pending: counts.count("pending"), InFlight: counts.count("inFlight"), Committed: counts.count("committed"),

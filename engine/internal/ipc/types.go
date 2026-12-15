@@ -61,20 +61,24 @@ const MaxCookieBytes = 32 << 10
 // Sources are immutable after decoding. Keep the derived header off the wire.
 type Source struct {
 	cookieHeader string
+	Mirrors      []string `json:"mirrors,omitempty"`
 	URL          string   `json:"url"`
 	Headers      []Header `json:"headers"`
 	Cookies      []Cookie `json:"cookies"`
 }
 
 type Spec struct {
-	JobID          string  `json:"jobId"`
-	Provider       string  `json:"provider"`
-	FileID         string  `json:"fileId"`
-	FileName       string  `json:"fileName"`
-	ExpectedBytes  *UInt   `json:"expectedBytes"`
-	ExpectedSHA256 *string `json:"expectedSha256"`
-	SaveDir        string  `json:"saveDir,omitempty"`
-	RelativePath   string  `json:"relativePath,omitempty"`
+	JobID          string         `json:"jobId"`
+	Provider       string         `json:"provider"`
+	FileID         string         `json:"fileId"`
+	FileName       string         `json:"fileName"`
+	ExpectedBytes  *UInt          `json:"expectedBytes"`
+	ExpectedSHA256 *string        `json:"expectedSha256"`
+	ExpectedHash   *ExpectedHash  `json:"expectedHash,omitempty"`
+	ConflictPolicy ConflictPolicy `json:"conflictPolicy,omitempty"`
+	Priority       JobPriority    `json:"priority,omitempty"`
+	SaveDir        string         `json:"saveDir,omitempty"`
+	RelativePath   string         `json:"relativePath,omitempty"`
 }
 
 type Chunk struct {
@@ -92,20 +96,28 @@ type ChunkCounts struct {
 }
 
 type Snapshot struct {
-	JobID          string      `json:"jobId"`
-	Seq            UInt        `json:"seq"`
-	Phase          string      `json:"phase"`
-	Mode           string      `json:"mode"`
-	CommittedBytes UInt        `json:"committedBytes"`
-	TotalBytes     *UInt       `json:"totalBytes"`
-	BytesPerSecond float64     `json:"bytesPerSecond"`
-	ETASeconds     *float64    `json:"etaSeconds"`
-	ChunkCounts    ChunkCounts `json:"chunkCounts"`
-	SHA256         *string     `json:"sha256"`
-	Error          *string     `json:"error"`
-	SaveDir        string      `json:"saveDir,omitempty"`
-	RelativePath   string      `json:"relativePath,omitempty"`
+	JobID           string         `json:"jobId"`
+	Seq             UInt           `json:"seq"`
+	Phase           string         `json:"phase"`
+	Mode            string         `json:"mode"`
+	CommittedBytes  UInt           `json:"committedBytes"`
+	TotalBytes      *UInt          `json:"totalBytes"`
+	BytesPerSecond  float64        `json:"bytesPerSecond"`
+	ETASeconds      *float64       `json:"etaSeconds"`
+	ChunkCounts     ChunkCounts    `json:"chunkCounts"`
+	SHA256          *string        `json:"sha256"`
+	Error           *string        `json:"error"`
+	Priority        JobPriority    `json:"priority,omitempty"`
+	ConflictPolicy  ConflictPolicy `json:"conflictPolicy,omitempty"`
+	VerifiedHash    *ExpectedHash  `json:"verifiedHash,omitempty"`
+	SkippedExisting bool           `json:"skippedExisting,omitempty"`
+	SaveDir         string         `json:"saveDir,omitempty"`
+	RelativePath    string         `json:"relativePath,omitempty"`
 }
+
+type DownloadSource = Source
+type JobSpec = Spec
+type JobSnapshot = Snapshot
 
 type Envelope interface{ isEnvelope() }
 
@@ -121,6 +133,8 @@ type Request struct {
 	Limit      int
 	InitialDir *string
 	Title      *string
+	Config     *EngineConfigPatch
+	Priority   JobPriority
 }
 
 func (Request) isEnvelope() {}
@@ -134,6 +148,11 @@ type Reply struct {
 	Chunks    []Chunk
 	Next      *int64
 	Directory *DirectorySelection
+	Info      *EngineInfo
+	Config    *EngineConfig
+	Revealed  *string // the path, present only for successful reveal replies
+	Affected  *int64
+	Cleared   *int64
 	Error     string
 	Message   string
 }
