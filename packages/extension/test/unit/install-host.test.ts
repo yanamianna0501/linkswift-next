@@ -65,13 +65,28 @@ it.skipIf(process.platform === 'win32').each(['Darwin', 'Linux'])('registers the
         expect(xattrArgs.slice(offset, offset + 2)).toEqual(['-d', 'com.apple.quarantine']);
         expect(xattrArgs[offset + 2]).toMatch(/\/LinkSwift\/bin\/\.linkswift-host\.[^/]+$/);
       }
+    }
 
-      const classroomId = createHash('sha256').update(Buffer.from(classroom.key, 'base64'))
-        .digest('hex').slice(0, 32).replace(/./g, (hex) => String.fromCharCode(97 + parseInt(hex, 16)));
+    const config = platform === 'Darwin' ? support : join(root, 'browser config');
+    const edge = platform === 'Darwin' ? 'Microsoft Edge' : 'microsoft-edge';
+    const browsers = [
+      ['edge', join(config, edge, 'NativeMessagingHosts', manifest)],
+      ['brave', join(config, 'BraveSoftware', 'Brave-Browser', 'NativeMessagingHosts', manifest)],
+    ];
+    const classroomId = createHash('sha256').update(Buffer.from(classroom.key, 'base64'))
+      .digest('hex').slice(0, 32).replace(/./g, (hex) => String.fromCharCode(97 + parseInt(hex, 16)));
+    const origins = (file: string) => JSON.parse(readFileSync(file, 'utf8')).allowed_origins;
+    const liveOrigin = `chrome-extension://${extensionId}/`;
+    const classroomOrigin = `chrome-extension://${classroomId}/`;
+    for (const [browser, file] of browsers) {
+      expect(register('--browser', browser)).toBe(file + '\n');
+      expect(readFileSync(file, 'utf8')).toBe(readFileSync(profileManifest, 'utf8'));
+      expect(registerId(classroomId, '--browser', browser)).toBe(file + '\n');
+      expect(origins(file)).toEqual([liveOrigin, classroomOrigin]);
+    }
+
+    if (platform === 'Darwin') {
       const egoManifest = join(support, 'Citro Labs', 'ego lite', 'NativeMessagingHosts', manifest);
-      const origins = (file: string) => JSON.parse(readFileSync(file, 'utf8')).allowed_origins;
-      const liveOrigin = `chrome-extension://${extensionId}/`;
-      const classroomOrigin = `chrome-extension://${classroomId}/`;
       for (const browser of ['ego', 'all']) {
         const hint = registerId(classroomId, '--browser', browser);
         expect(hint).toContain('/packages/extension/dist-classroom\n');
@@ -81,7 +96,15 @@ it.skipIf(process.platform === 'win32').each(['Darwin', 'Linux'])('registers the
       expect(register('--browser', 'ego')).toContain('/packages/extension/dist-live\n');
       expect(origins(chromeManifest)).toEqual([liveOrigin, classroomOrigin]);
       expect(origins(egoManifest)).toEqual([classroomOrigin, liveOrigin]);
+    }
 
+    const all = register().split('\n');
+    for (const [, file] of browsers) {
+      expect(all).toContain(file);
+      expect(origins(file)).toEqual([liveOrigin, classroomOrigin]);
+    }
+
+    if (platform === 'Darwin') {
       for (const invalid of ['{', '{"allowed_origins":["*"]}']) {
         writeFileSync(chromeManifest, invalid);
         expect(() => register('--browser', 'ego')).toThrow(/Cannot preserve allowed_origins/);

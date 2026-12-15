@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s [--browser all|ego|chrome|chromium | --user-data-dir <directory>] <extension-id>\n' "${0##*/}"
+  printf 'Usage: %s [--browser all|ego|chrome|chromium|edge|brave | --user-data-dir <directory>] <extension-id>\n' "${0##*/}"
 }
 
 browser=
@@ -39,7 +39,7 @@ done
 if [[ -n "$browser" && -n "$user_data_dir" ]]; then usage >&2; exit 2; fi
 browser=${browser:-all}
 case "$browser" in
-  all|ego|chrome|chromium) ;;
+  all|ego|chrome|chromium|edge|brave) ;;
   *) usage >&2; exit 2 ;;
 esac
 if [[ ! "$extension_id" =~ ^[a-p]{32}$ ]]; then
@@ -73,12 +73,16 @@ case "$(uname -s)" in
     ego_dir="$support_dir/Citro Labs/ego lite/NativeMessagingHosts"
     chrome_dir="$support_dir/Google/Chrome/NativeMessagingHosts"
     chromium_dir="$support_dir/Chromium/NativeMessagingHosts"
+    edge_dir="$support_dir/Microsoft Edge/NativeMessagingHosts"
+    brave_dir="$support_dir/BraveSoftware/Brave-Browser/NativeMessagingHosts"
     ;;
   Linux)
     config_dir=${CHROME_CONFIG_HOME:-${XDG_CONFIG_HOME:-"$HOME/.config"}}
     ego_dir=
     chrome_dir="$config_dir/google-chrome/NativeMessagingHosts"
     chromium_dir="$config_dir/chromium/NativeMessagingHosts"
+    edge_dir="$config_dir/microsoft-edge/NativeMessagingHosts"
+    brave_dir="$config_dir/BraveSoftware/Brave-Browser/NativeMessagingHosts"
     ;;
   *)
     printf 'This installer supports macOS and Linux. Use install-host.ps1 on Windows.\n' >&2
@@ -165,10 +169,20 @@ fi
 if [[ "$browser" == all || "$browser" == chromium ]]; then
   write_manifest "$chromium_dir"
 fi
+if [[ "$browser" == all || "$browser" == edge ]]; then
+  write_manifest "$edge_dir" merge
+fi
+if [[ "$browser" == all || "$browser" == brave ]]; then
+  write_manifest "$brave_dir" merge
+fi
 if [[ "$browser" == ego || ( "$browser" == all && -n "$ego_dir" ) ]]; then
   # The classroom manifest pins its ID with a public key. Live unpacked IDs depend on the path.
   profile=live
   if [[ "$extension_id" == lakgfcambkjdcmijdbbphbnjicfcgpfo ]]; then profile=classroom; fi
+  extension_dir="${engine_dir%/*}/packages/extension/dist-$profile"
+  if [[ "$profile" == live && -f "${engine_dir%/*}/extension/manifest.json" ]]; then
+    extension_dir="${engine_dir%/*}/extension"
+  fi
   printf '\nego lite: open chrome://extensions, enable Developer mode, then click Load unpacked and select:\n%s\n' \
-    "${engine_dir%/*}/packages/extension/dist-$profile"
+    "$extension_dir"
 fi
