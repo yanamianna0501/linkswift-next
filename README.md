@@ -98,7 +98,10 @@ flowchart LR
 - **最小权限隔离**：取消 `unsafeWindow.SL` 全局暴露与 `@connect *` 宽泛声明，提供 `classroom`（严格限定 `127.0.0.1/*`）与 `live`（仅列出 9 家目标网盘精确域名，并将 `http://127.0.0.1/*` 设为可选权限，在保存或测试本地 RPC / 调试通道时按需授权）双构建配置。
 - **DOM XSS 防护**：注入界面采用 **Closed Shadow DOM** 与纯 DOM API（`textContent` / `URL` 协议白名单校验），移除 `new Function` 动态执行与第三方外部 CDN 运行时依赖。
 - **凭证安全与日志脱敏**：后台 Service Worker 通过 `chrome.cookies` 安全提取包括 `HttpOnly` 在内的受控会话凭证，日志模块自动脱敏 `Cookie`、`Authorization` 与签名参数。
-- **流式体验闭环**：默认采用**自动模式**——优先推送至已配置的外部下载器，其次使用已连接的 Go 下载引擎，若均不可用则自动复制普通直链至剪贴板（写入受限时展示手动复制框）；亦可在设置中显式切换为 Go 引擎或浏览器下载，并可在页内按行点击「复制命令」生成 `curl` / `aria2c` CLI 命令。
+- **流式体验闭环**：默认采用**自动模式**——优先推送至已配置的外部下载器（支持开启**外部下载器离线时自动降级到 Go 引擎**，并可按网盘独立覆盖路由），其次使用已连接的 Go 下载引擎，若均不可用则自动复制普通直链至剪贴板（写入受限时展示手动复制框）；亦可在设置中显式切换为 Go 引擎或浏览器下载，并支持在页内单条复制或一键导出整批 `aria2c -i` / Bash / PowerShell 脚本。
+- **队列与通知体验**：侧边栏/弹窗支持按文件名搜索、按网盘与状态筛选、快捷限速切换、全部暂停/继续、清空历史、任务置顶优先、传输模式与校验哈希徽章展示（支持一键复制哈希）、完成后受限「定位文件」及按需授权的可选桌面通知（`optional_permissions: ["notifications"]`）。
+- **页内批量筛选与归档**：批量弹窗支持关键词搜索、自动提取扩展名快捷筛选、反选与文件大小展示；支持按网盘/日期自动归档子目录模板与文件冲突策略（自动重命名 / 跳过已存在且匹配的文件 / 覆盖已有文件）。
+- **远程 Aria2、诊断排错与双语界面**：`live` 构建在保持默认最小权限的前提下，支持按需授权局域网或 HTTPS 远程 Aria2 / Motrix；内置 `zh-CN` / `en` 动态切换、配置导入导出（默认脱敏不含密钥）、引擎版本与能力握手（`get_info`）以及一键导出脱敏诊断包。
 
 #### 批量解析、复制与恢复下载
 
@@ -112,9 +115,9 @@ flowchart LR
 ### 2. Go 高并发流式本地下载引擎（替代浏览器内存 Blob 拼装）
 - **按需拉起、零常驻端口**：默认经 **Chrome Native Messaging**（`stdin`/`stdout` 4 字节小端长度前缀 + JSON）通信；仅在手动传入 `--debug-http` 时启用受限回环调试通道（`127.0.0.1` 绑定 + 启动随机 Bearer Secret + `Origin`/`Host` 校验）。
 - **自适应分片**。引擎通过 `GET Range: bytes=0-0` 探测文件长度和强 `ETag`，不满足分片条件时使用单流下载。分片请求从 4 MiB 起步，根据文件大小和实测吞吐量合并相邻缺失区间，每次最多 64 MiB。数据按最多 256 KiB 聚合后通过 `WriteAt` 写入。侧边栏和断点位图继续按 4 MiB 计数，兼容旧断点，一个 HTTP 请求可以对应多个分片。
-- **自适应并发**。全局最多 16 个请求，每个来源最多 8 个，单任务在 1–4 个请求之间调整。遇到可重试错误、持续高延迟或延迟上升伴随吞吐下降时降低并发，连续成功后逐步恢复。退避期间释放调度槽位，遇到 `429` 或有效的 `Retry-After` 时也暂停为该任务分派新分片。重定向最多 5 跳，跨 Origin 自动剥离 `Cookie`、`Authorization` 和 `Referer`。
-- **批量断点**。同一请求内每完成一个 4 MiB 分片即可加入断点批次。每批最多 64 MiB，从首个分片入批起计时 150 ms，达到任一阈值即提交。暂停和传输结束也会提交剩余批次。引擎先同步 `.part`，再原子替换断点并报告已提交进度。异常退出后，未提交的部分需要重新下载。续传时检查资源身份与强 `ETag`。
-- **有序校验**。下载期间从临时文件开头按顺序计算 SHA-256。分片乱序到达时只读取已提交的连续区间，续传会重新校验已有数据，单流重试会重置校验。完成时等待读完剩余部分，若提供了预期摘要，还须比对通过。最后通过同卷硬链接或独占重命名发布文件，避免覆盖已有文件。
+- **自适应并发与限速代理**：默认均衡档位为全局 16 / 单源 8 / 单任务 1–4 并发，并支持通过 `set_config` 在运行时热切换**保守 / 均衡 / 激进**三档并发、开启全局令牌桶带宽限速、配置任务高优先级调度，以及配置直连 / 系统代理 / 自定义 HTTP(S) 与纯标准库 SOCKS5 代理。遇到可重试错误、持续高延迟或延迟上升伴随吞吐下降时降低并发，连续成功后逐步恢复。退避期间释放调度槽位，遇到 `429` 或有效的 `Retry-After` 时也暂停为该任务分派新分片。支持多镜像源（`mirrors[]`）自动故障转移，重定向最多 5 跳，跨 Origin 自动剥离 `Cookie`、`Authorization` 和 `Referer`。
+- **空间预检与批量断点**：启动下载前先检测目标卷可用空间（不足时返回 `DISK_FULL`）。同一请求内每完成一个 4 MiB 分片即可加入断点批次。每批最多 64 MiB，从首个分片入批起计时 150 ms，达到任一阈值即提交。暂停和传输结束也会提交剩余批次。引擎先同步 `.part`，再原子替换断点并报告已提交进度。异常退出后，未提交的部分需要重新下载。续传时检查资源身份与强 `ETag`。
+- **多算法有序校验与冲突策略**：下载期间从临时文件开头按顺序计算 SHA-256，并在提供显式 `expectedHash`（支持 `sha256` / `md5` / `sha1`）时于同一次流式读取中完成摘要校验。分片乱序到达时只读取已提交的连续区间，续传会重新校验已有数据，单流重试会重置校验。最后按任务冲突策略（`rename` 默认同卷独占重命名 / `skip` 校验命中跳过 / `overwrite` 原子覆盖）发布文件，并仅允许对引擎自身已发布完成的任务执行安全的跨平台 `reveal_in_folder`。
 
 <details>
 <summary><strong>查看原仓库历史缺陷修复清单（7 项）</strong></summary>
@@ -158,7 +161,7 @@ flowchart LR
 3. 双击 `install-host.bat` 并粘贴扩展 ID 完成本地下载引擎注册。
 4. 打开扩展「设置」→ 展开「安装下载引擎」→ 点击「重新检测连接」，确认显示**下载引擎已连接**即可使用。
 
-> 维护者可运行 `npm run build:windows-bundle` 重新生成解压目录与 ZIP 发布包，需安装 `zip` 和 `unzip`、Windows PowerShell 或 `python3` 其中一组工具。
+> 维护者可运行 `npm run build:windows-bundle` 重新生成 Windows x64 解压目录与 ZIP 发布包，或使用 `npm run build:release-bundle -- --target=<darwin-arm64|darwin-amd64|linux-amd64|linux-arm64|windows-amd64>` 构建跨平台预编译分发包（仓库同时内置 `.github/workflows/ci.yml` 与 `release.yml` 自动化校验及多端发布流水线）。
 
 ### 方式 B：从源码构建与本地体验（Node.js ≥ 26 & Go ≥ 1.24）
 
@@ -203,13 +206,13 @@ npm run verify
    - 加载后复制生成的 **32 位扩展 ID**。
 3. 注册 Native Messaging Host：
    ```sh
-   # macOS（--browser ego 与 --browser all 会合并保留已有 Chrome/ego 授权）
+   # macOS（支持 chrome / chromium / edge / brave / ego / all，--browser ego 与 all 合并保留已有授权）
    ./engine/scripts/install-host.sh --browser ego <扩展ID>
 
-   # Linux（Chrome / Chromium，或指定 --user-data-dir <目录>）
+   # Linux（支持 chrome / chromium / edge / brave / all，或指定 --user-data-dir <目录>）
    ./engine/scripts/install-host.sh --browser chrome <扩展ID>
 
-   # Windows PowerShell
+   # Windows PowerShell（支持 chrome / chromium / edge / brave / all）
    ./engine/scripts/install-host.ps1 <扩展ID> -Browser all
    ```
    > - macOS 上脚本会将 `linkswift-host` 复制至 `~/Library/Application Support/LinkSwift/bin/`，重新编译引擎后请再次执行注册脚本更新副本。
@@ -241,7 +244,7 @@ LINKSWIFT_E2E_BROWSER=ego npm run test:e2e
 
 ## 六、引擎调试模式参数
 
-默认情况下 `engine/bin/linkswift-host` 以 Native Messaging `stdio` 模式运行。若需脱离浏览器调试本地接口，可手动启用受限回环调试模式（默认关闭）：
+默认情况下 `engine/bin/linkswift-host` 以 Native Messaging `stdio` 模式运行（可用 `--version` 查看版本，或传入 `--proxy <system|http://...|https://...|socks5://...>` 指定默认代理）。若需脱离浏览器调试本地接口，可手动启用受限回环调试模式（默认关闭）：
 
 ```sh
 ./engine/bin/linkswift-host --debug-http 127.0.0.1:8765 \
