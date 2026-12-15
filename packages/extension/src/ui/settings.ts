@@ -1,9 +1,18 @@
-import { credentialLabels, directoryControl, idmDirectoryNotice, rpcNames } from '../shared/download-controls';
+import { providers } from '@linkswift/protocol';
+import { ui } from '../shared/i18n';
+import { megabyte } from '../shared/format';
+import { credentialLabels, directoryControl, downloadText, idmDirectoryNotice, providerNames, rpcNames } from '../shared/download-controls';
 import type { engineInstallGuide } from '../shared/engine-install';
 import type { ReplyData, SettingsDirectoryUpdate, UIMessage } from '../shared/messages';
 import { profile } from '../shared/routes';
-import { invalidDirectoryPatch, rpcEndpoint, rpcExporter, rpcExporters, validIdmClientId } from '../worker/settings';
-import type { CredentialMode, DirectoryTarget, DownloadMode, ExternalDownloader, SecretUpdate, Settings, SettingsPatch } from '../worker/settings';
+import { invalidDirectoryPatch, rpcEndpoint, rpcExporters, validIdmClientId, validProxy, validSpeed } from '../worker/settings';
+import type { CredentialMode, DirectoryTarget, DownloadMode, ExternalDownloader, ProviderRoute, SecretUpdate, Settings, SettingsPatch } from '../worker/settings';
+
+const loopbackOrigin = 'http://127.0.0.1/*';
+function rpcOrigin(endpoint: string) {
+  const { origin, hostname, protocol } = new URL(endpoint);
+  return protocol === 'http:' && hostname === '127.0.0.1' ? loopbackOrigin : origin + '/*';
+}
 
 const modeLabels: Record<DownloadMode, string> = { auto: '自动', engine: 'Go 下载引擎', browser: '浏览器' };
 const externalLabels: Record<ExternalDownloader, string> = { none: '不使用外部下载器', ...rpcNames };
@@ -48,7 +57,11 @@ function checkbox(label: string, checked: boolean) {
 
 function select(label: string, options: Record<string, string>, value: string) {
   const node = document.createElement('select');
-  for (const [key, text] of Object.entries(options)) node.add(new Option(text, key));
+  for (const [key, text] of Object.entries(options)) {
+    const option = new Option(text, key);
+    ui.label(option, text);
+    node.add(option);
+  }
   node.value = value;
   return labeled(label, node);
 }
@@ -56,7 +69,7 @@ function select(label: string, options: Record<string, string>, value: string) {
 function labeled<T extends HTMLInputElement | HTMLSelectElement>(text: string, node: T) {
   const wrapper = document.createElement('label');
   const name = document.createElement('span');
-  name.textContent = text;
+  ui.label(name, text);
   wrapper.append(name, node);
   return { node, wrapper };
 }
@@ -66,6 +79,7 @@ function group(title: string, iconPaths: string[]) {
   section.className = 'settings-group';
   const heading = document.createElement('h2');
   heading.append(groupIcon(iconPaths), title);
+  ui.label(heading.lastChild!, title);
   section.append(heading);
   return section;
 }
@@ -73,22 +87,23 @@ function group(title: string, iconPaths: string[]) {
 function note(text: string, callout = false) {
   const node = document.createElement('p');
   node.className = callout ? 'settings-note settings-callout' : 'settings-note';
-  node.textContent = text;
+  ui.label(node, text);
   return node;
 }
 
-export async function loadSettings(panel: SettingsPanel, send: Send, guide: EngineGuide) {
+export async function loadSettings(panel: SettingsPanel, send: Send, guide: EngineGuide, applyPreferences: (settings: Settings) => void) {
   panel.setAttribute('aria-busy', 'true');
   const state = document.createElement('p');
   state.className = 'panel-state';
   state.setAttribute('role', 'status');
-  state.textContent = '正在加载设置…';
+  ui.label(state, '正在加载设置…');
   panel.replaceChildren(state);
   let error: string;
   try {
     const result = await send({ type: 'settings' });
     if (result.ok && result.settings) {
-      renderSettings(panel, result.settings, send, state, guide);
+      renderSettings(panel, result.settings, send, state, guide, applyPreferences);
+      applyPreferences(result.settings);
       return;
     }
     error = result.ok ? '未收到设置。' : result.error;
@@ -98,15 +113,15 @@ export async function loadSettings(panel: SettingsPanel, send: Send, guide: Engi
     panel.removeAttribute('aria-busy');
   }
   state.dataset.tone = 'error';
-  state.textContent = '无法加载设置。' + error;
+  ui.bind(state, () => { state.textContent = ui.t('无法加载设置。') + ui.t(error); });
   const retry = document.createElement('button');
   retry.type = 'button';
-  retry.textContent = '重试';
-  retry.onclick = () => void loadSettings(panel, send, guide);
+  ui.label(retry, '重试');
+  retry.onclick = () => void loadSettings(panel, send, guide, applyPreferences);
   panel.append(retry);
 }
 
-function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, state: HTMLElement, guide: EngineGuide) {
+function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, state: HTMLElement, guide: EngineGuide, applyPreferences: (settings: Settings) => void) {
   let settings = structuredClone(initial);
   const form = document.createElement('form');
   const scroll = document.createElement('div');
@@ -131,8 +146,68 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   }
   const engine = group('Go 下载引擎', ['M13 2L4 14h7l-1 8 10-12h-7l0-8z']);
   const engineDir = directory('默认下载目录', settings.engine.downloadDir, 'engine');
-  engineDir.input.placeholder = '留空使用宿主默认目录';
-  engine.append(guide.status, guide.panel, engineDir.wrapper);
+  ui.bind(engineDir.input, () => { engineDir.input.placeholder = ui.t('留空使用宿主默认目录'); });
+  engine.append(guide.status, guide.info, guide.warning, guide.panel, engineDir.wrapper);
+
+  const network = group('引擎性能与网络', ['M3 18h18', 'M5 14v-3M12 14V4M19 14V8']);
+  const speed = field('下载限速（MB/s，0 为不限速）', String(settings.engine.maxBytesPerSec / megabyte), 'number');
+  speed.node.min = '0';
+  speed.node.step = 'any';
+  const preset = select('并发预设', { conservative: '保守', balanced: '均衡', aggressive: '激进' }, settings.engine.concurrencyPreset);
+  const proxyMode = (url: string) => !url ? 'direct' : url === 'system' ? 'system' : 'custom';
+  const customUrl = (url: string) => proxyMode(url) === 'custom' ? url : '';
+  const proxy = select('代理模式', { direct: '直连', system: '系统代理', custom: '自定义' }, proxyMode(settings.engine.proxyUrl));
+  const proxyUrl = field('代理地址', customUrl(settings.engine.proxyUrl));
+  proxyUrl.node.placeholder = 'socks5://127.0.0.1:1080';
+  proxyUrl.node.spellcheck = false;
+  function showProxy() {
+    proxyUrl.wrapper.hidden = proxyUrl.node.disabled = proxy.node.value !== 'custom';
+  }
+  proxy.node.onchange = showProxy;
+  showProxy();
+  network.append(speed.wrapper, preset.wrapper, proxy.wrapper, proxyUrl.wrapper);
+
+  const files = group('文件与路由', ['M3 6h7l2 2h9v11H3z']);
+  const conflict = select('同名文件处理', { rename: '重命名', skip: '跳过', overwrite: '覆盖' }, settings.conflictPolicy);
+  const subdir = select('子目录归档模板', { none: '无', provider: '网盘', date: '日期', provider_date: '网盘 / 日期' }, settings.subdirTemplate);
+  const failover = checkbox('外部下载器失败时自动切换到引擎', settings.autoFailoverToEngine);
+  const routes = document.createElement('details');
+  routes.className = 'engine-guide routes';
+  const summary = document.createElement('summary');
+  ui.label(summary, '按网盘指定下载方式');
+  routes.append(summary);
+  const overrides = providers.map(provider => {
+    const route = select(providerNames[provider], { default: '跟随默认设置', engine: 'Go 下载引擎', browser: '浏览器', ...rpcNames },
+      settings.providerRoutes[provider] ?? 'default');
+    route.node.dataset.provider = provider;
+    routes.append(route.wrapper);
+    return { provider, node: route.node };
+  });
+  files.append(conflict.wrapper, subdir.wrapper, failover.wrapper, routes);
+
+  const preferences = group('通知与语言', ['M4 17h16l-2-3V9a6 6 0 0 0-12 0v5z', 'M10 20h4']);
+  const locale = select('语言', { 'zh-CN': '简体中文', en: 'English' }, settings.locale);
+  const notifications = (['onComplete', 'onError'] as const).map(key => {
+    const toggle = checkbox(key === 'onComplete' ? '下载完成时通知' : '下载失败时通知', settings.notifications[key]);
+    const { node } = toggle;
+    node.onchange = async () => {
+      if (!node.checked) return;
+      node.disabled = save.disabled = true;
+      let granted = false;
+      try {
+        granted = await chrome.permissions.request({ permissions: ['notifications'] });
+      } catch { /* Treat a dismissed or unavailable permission prompt as denial. */ }
+      node.checked = granted;
+      if (granted) report('');
+      else report('未获通知权限，已关闭此项。', 'error');
+      node.disabled = false;
+      save.disabled = controls.disabled || notifications.some(toggle => toggle.node.disabled);
+      syncDirty();
+    };
+    preferences.append(toggle.wrapper);
+    return { key, node };
+  });
+  preferences.append(locale.wrapper);
 
   const rpc = group('外部下载器 RPC', ['M12 22v-5', 'M9 8V2', 'M15 8V2', 'M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z']);
   const rpcTarget = select('RPC 下载器', rpcNames,
@@ -140,6 +215,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   rpc.append(rpcTarget.wrapper);
   const drafts = rpcExporters.map((target) => {
     const current = settings.rpc[target];
+    const remote = profile === 'live' && (target === 'aria2' || target === 'motrix');
     const endpoint = field('本地 RPC 接口地址', current.endpoint);
     endpoint.node.className = 'technical-value';
     endpoint.node.spellcheck = false;
@@ -150,6 +226,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     const region = document.createElement('div');
     region.className = 'settings-fields';
     region.append(endpoint.wrapper, dir?.wrapper ?? note(idmDirectoryNotice, true), secret.wrapper);
+    if (remote) region.append(note('支持远程或局域网 HTTP / HTTPS 地址。'));
     if (target === 'bitcomet') region.append(username.wrapper);
     if (target === 'motrix') {
       region.append(note('Motrix 默认监听 16800 端口，RPC 密钥可在 Motrix 设置中查看；测试连接或推送前请先启动 Motrix。', true));
@@ -158,35 +235,38 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     testRow.className = 'rpc-test-row';
     const test = document.createElement('button');
     test.type = 'button';
-    test.textContent = '测试连接';
+    ui.label(test, '测试连接');
     const connection = document.createElement('p');
     connection.className = 'connection-status';
     connection.setAttribute('role', 'status');
     test.onclick = async () => {
-      if (!rpcEndpoint(endpoint.node.value)) {
-        connection.textContent = '请输入有效的本地 RPC 接口地址。';
+      const url = rpcEndpoint(endpoint.node.value, target);
+      if (!url) {
+        ui.label(connection, remote ? '请输入有效的 RPC 接口地址。' : '请输入有效的本地 RPC 接口地址。');
         connection.dataset.tone = 'error';
         focusInvalid(endpoint.node, target);
         return;
       }
       test.disabled = true;
-      connection.textContent = '检测中…';
+      ui.label(connection, '检测中…');
       connection.dataset.tone = 'loading';
+      const draft = { endpoint: endpoint.node.value, username: username.node.value,
+        ...(secret.node.value ? { secret: secret.node.value } : {}) };
       try {
-        if (profile === 'live' && !await chrome.permissions.request({ origins: ['http://127.0.0.1/*'] })) {
-          connection.textContent = '请授予本地回环地址（127.0.0.1）访问权限。';
+        if (profile === 'live' && !await chrome.permissions.request({ origins: [rpcOrigin(url)] })) {
+          ui.label(connection, rpcOrigin(url) === loopbackOrigin ? '请授予本地回环地址（127.0.0.1）访问权限。' :
+            '请先在扩展设置中授予该 RPC 地址访问权限。');
           connection.dataset.tone = 'error';
           return;
         }
-        const result = await send({ type: 'rpc.test', target, draft: {
-          endpoint: endpoint.node.value, username: username.node.value,
-          ...(secret.node.value ? { secret: secret.node.value } : {}),
-        } });
-        connection.textContent = result.ok ? `已连接${result.connection ? ' · ' + result.connection : ''}` :
-          '未连接 · ' + result.error;
+        const result = await send({ type: 'rpc.test', target, draft });
+        ui.bind(connection, () => {
+          connection.textContent = result.ok ? ui.t('已连接') + (result.connection ? ' · ' + ui.t(result.connection) : '') :
+            ui.t('未连接') + ' · ' + ui.t(result.error);
+        });
         connection.dataset.tone = result.ok ? 'success' : 'error';
       } catch {
-        connection.textContent = '未连接 · LinkSwift 暂不可用。';
+        ui.bind(connection, () => { connection.textContent = ui.t('未连接') + ' · ' + ui.t('LinkSwift 暂不可用。'); });
         connection.dataset.tone = 'error';
       } finally {
         test.disabled = false;
@@ -268,7 +348,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   showDebugFields();
   advanced.append(forward.wrapper, debug.wrapper, debugFields);
   const baiduId = field('自定义百度网盘 Client ID（可选）', settings.baiduClientId);
-  baiduId.node.placeholder = '留空使用内置默认值';
+  ui.bind(baiduId.node, () => { baiduId.node.placeholder = ui.t('留空使用内置默认值'); });
   baiduId.node.spellcheck = false;
   if (profile === 'live') advanced.append(baiduId.wrapper);
 
@@ -277,16 +357,72 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   const save = document.createElement('button');
   save.className = 'accent-button';
   save.type = 'submit';
-  save.textContent = '保存设置';
+  ui.label(save, '保存设置');
   const dirtyBadge = document.createElement('span');
   dirtyBadge.className = 'dirty-badge';
-  dirtyBadge.textContent = '未保存更改';
+  ui.label(dirtyBadge, '未保存更改');
   dirtyBadge.hidden = true;
   const feedback = document.createElement('p');
   feedback.className = 'save-feedback';
   feedback.setAttribute('role', 'status');
   footer.append(save, dirtyBadge, feedback);
-  controls.append(routing, rpc, engine, cli, advanced);
+  const backup = group('诊断与配置备份', ['M12 3v12m-4-4 4 4 4-4', 'M4 15v5h16v-5']);
+  const includeSecrets = checkbox('包含密钥（明文）', false);
+  const file = field('导入配置', '', 'file');
+  file.node.accept = '.json,application/json';
+  file.node.onchange = async () => {
+    const source = file.node.files?.[0];
+    if (!source) return;
+    controls.disabled = save.disabled = true;
+    try {
+      const data: unknown = JSON.parse(await source.text());
+      const result = await send({ type: 'settings.import', data });
+      if (!result.ok || !result.settings) {
+        report(result.ok ? '无法导入，请检查设置文件。' : result.error, 'error');
+        return;
+      }
+      for (const draft of drafts) draft.secret.value = '';
+      debugKey.node.value = '';
+      clearInvalid();
+      includeSecrets.node.checked = false;
+      syncSettings(result.settings, true);
+      if (settings.externalDownloader !== 'none') {
+        rpcTarget.node.value = settings.externalDownloader;
+        showRpcTarget();
+      }
+      report('配置已导入。', 'success');
+    } catch {
+      report('无法导入，请检查设置文件。', 'error');
+    } finally {
+      file.node.value = '';
+      controls.disabled = save.disabled = false;
+    }
+  };
+  function exportButton(type: 'diagnostics.export' | 'settings.export') {
+    const button = document.createElement('button');
+    const config = type === 'settings.export';
+    button.type = 'button';
+    ui.label(button, config ? '导出配置' : '导出脱敏诊断包');
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        const reply = await send(config ? { type, includeSecrets: includeSecrets.node.checked } : { type });
+        if (!reply.ok || !reply.json) {
+          report(reply.ok ? '导出失败。' : reply.error, 'error');
+          return;
+        }
+        downloadText(document, config ? 'linkswift-settings.json' : 'linkswift-diagnostics.json', reply.json, 'application/json');
+        report('已开始下载。', 'success');
+      } catch {
+        report('导出失败。', 'error');
+      } finally {
+        button.disabled = false;
+      }
+    };
+    return button;
+  }
+  backup.append(exportButton('diagnostics.export'), includeSecrets.wrapper, exportButton('settings.export'), file.wrapper);
+  controls.append(routing, rpc, engine, network, files, preferences, cli, advanced, backup);
   scroll.append(controls);
   form.append(scroll, footer);
   state.replaceWith(form);
@@ -315,6 +451,23 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     function update(node: HTMLInputElement | HTMLSelectElement, before: string, after: string) {
       if (saved || node.value === before) node.value = after;
     }
+    update(speed.node, String(settings.engine.maxBytesPerSec / megabyte), String(next.engine.maxBytesPerSec / megabyte));
+    update(preset.node, settings.engine.concurrencyPreset, next.engine.concurrencyPreset);
+    if (saved || (proxy.node.value === proxyMode(settings.engine.proxyUrl) && proxyUrl.node.value === customUrl(settings.engine.proxyUrl))) {
+      proxy.node.value = proxyMode(next.engine.proxyUrl);
+      proxyUrl.node.value = customUrl(next.engine.proxyUrl);
+      showProxy();
+    }
+    update(conflict.node, settings.conflictPolicy, next.conflictPolicy);
+    update(subdir.node, settings.subdirTemplate, next.subdirTemplate);
+    update(locale.node, settings.locale, next.locale);
+    if (saved || failover.node.checked === settings.autoFailoverToEngine) failover.node.checked = next.autoFailoverToEngine;
+    for (const { key, node } of notifications) {
+      if (saved || node.checked === settings.notifications[key]) node.checked = next.notifications[key];
+    }
+    for (const { provider, node } of overrides) {
+      update(node, settings.providerRoutes[provider] ?? 'default', next.providerRoutes[provider] ?? 'default');
+    }
     update(mode.node, settings.downloadMode, next.downloadMode);
     update(external.node, settings.externalDownloader, next.externalDownloader);
     update(forward.node, settings.forwardCredentials, next.forwardCredentials);
@@ -333,6 +486,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
       if (dir) update(dir.input, before.directory, after.directory);
     }
     settings = structuredClone(next);
+    applyPreferences(settings);
     updateRecent(settings.recentDirs);
     showDebugFields();
     syncDirty();
@@ -353,13 +507,13 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   });
 
   function report(text: string, tone = '') {
-    feedback.textContent = text;
+    ui.label(feedback, text);
     feedback.dataset.tone = tone;
   }
 
   form.onsubmit = (event) => {
     event.preventDefault();
-    if (!controls.disabled) void saveSettings();
+    if (!save.disabled) void saveSettings();
   };
 
   function changes() {
@@ -373,6 +527,25 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     if (debug.node.checked !== settings.debug.enabled) patch.debug = { enabled: debug.node.checked };
     if (debug.node.checked && debugOrigin.node.value !== settings.debug.origin) (patch.debug ??= {}).origin = debugOrigin.node.value;
     if (engineDir.input.value !== settings.engine.downloadDir) patch.engine = { downloadDir: engineDir.input.value };
+    const bytes = Math.round(speed.node.valueAsNumber * megabyte);
+    if (bytes !== settings.engine.maxBytesPerSec) (patch.engine ??= {}).maxBytesPerSec = bytes;
+    if (preset.node.value !== settings.engine.concurrencyPreset) {
+      (patch.engine ??= {}).concurrencyPreset = preset.node.value as Settings['engine']['concurrencyPreset'];
+    }
+    const url = proxy.node.value === 'direct' ? '' : proxy.node.value === 'system' ? 'system' : proxyUrl.node.value.trim();
+    if (url !== settings.engine.proxyUrl || proxyMode(url) !== proxy.node.value) (patch.engine ??= {}).proxyUrl = url;
+    if (conflict.node.value !== settings.conflictPolicy) patch.conflictPolicy = conflict.node.value as Settings['conflictPolicy'];
+    if (subdir.node.value !== settings.subdirTemplate) patch.subdirTemplate = subdir.node.value as Settings['subdirTemplate'];
+    if (failover.node.checked !== settings.autoFailoverToEngine) patch.autoFailoverToEngine = failover.node.checked;
+    if (locale.node.value !== settings.locale) patch.locale = locale.node.value as Settings['locale'];
+    for (const { key, node } of notifications) {
+      if (node.checked !== settings.notifications[key]) (patch.notifications ??= {})[key] = node.checked;
+    }
+    for (const { provider, node } of overrides) {
+      if (node.value !== (settings.providerRoutes[provider] ?? 'default')) {
+        (patch.providerRoutes ??= {})[provider] = node.value as ProviderRoute;
+      }
+    }
     if (profile === 'live' && baiduId.node.value.trim() !== settings.baiduClientId) patch.baiduClientId = baiduId.node.value.trim();
     const rpcPatch: NonNullable<SettingsPatch['rpc']> = {};
     for (const draft of drafts) {
@@ -400,17 +573,29 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     clearInvalid();
     const target = external.node.value as ExternalDownloader;
     const idmDraft = drafts.find(({ target }) => target === 'idm')!;
-    const idmSecret = target === 'idm' && idmDraft.secret.value ? idmDraft.secret.value : undefined;
-    if (idmSecret !== undefined && !validIdmClientId(idmSecret)) {
+    const idmSecret = idmDraft.secret.value;
+    if (idmSecret && !validIdmClientId(idmSecret)) {
       report('请输入有效的 IDM Client ID（仅限字母、数字、下划线和连字符）。', 'error');
       focusInvalid(idmDraft.secret, 'idm');
       return;
     }
     const patch = changes();
+    if (!validSpeed(patch.engine?.maxBytesPerSec ?? settings.engine.maxBytesPerSec) || speed.node.valueAsNumber < 0) {
+      report('下载限速无效。', 'error');
+      focusInvalid(speed.node);
+      return;
+    }
+    const url = proxyUrl.node.value.trim();
+    if (proxy.node.value === 'custom' && (!customUrl(url) || !validProxy(url))) {
+      report('请输入有效的 HTTP、HTTPS 或 SOCKS5 代理地址。', 'error');
+      focusInvalid(proxyUrl.node);
+      return;
+    }
     const rpcPatch = patch.rpc ?? {};
     for (const draft of drafts) {
-      if (!rpcEndpoint(draft.endpoint.value)) {
-        report('请输入有效的本地 RPC 接口地址。', 'error');
+      if (!rpcEndpoint(draft.endpoint.value, draft.target)) {
+        report(profile === 'live' && ['aria2', 'motrix'].includes(draft.target) ?
+          '请输入有效的 RPC 接口地址。' : '请输入有效的本地 RPC 接口地址。', 'error');
         focusInvalid(draft.endpoint, draft.target);
         return;
       }
@@ -437,10 +622,16 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     report('正在保存…');
     const secrets = secretUpdates();
     try {
-      if (profile === 'live' && (rpcExporter(target) || debug.node.checked || patch.rpc || drafts.some(({ secret }) => secret.value))) {
-        const granted = await chrome.permissions.request({ origins: ['http://127.0.0.1/*'] });
-        if (!granted) {
-          report('该连接需要授予本地回环地址（127.0.0.1）访问权限。', 'error');
+      if (profile === 'live') {
+        const origins = new Set<string>();
+        for (const draft of drafts) {
+          if (target === draft.target || rpcPatch[draft.target] || draft.secret.value ||
+              overrides.some(route => route.node.value === draft.target)) origins.add(rpcOrigin(draft.endpoint.value));
+        }
+        if (debug.node.checked) origins.add(loopbackOrigin);
+        if (origins.size && !await chrome.permissions.request({ origins: [...origins] })) {
+          report(origins.size === 1 && origins.has(loopbackOrigin) ? '该连接需要授予本地回环地址（127.0.0.1）访问权限。' :
+            '请先在扩展设置中授予该 RPC 地址访问权限。', 'error');
           return;
         }
       }
@@ -452,24 +643,15 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
         if (result.error.includes('IDM Client ID')) focusInvalid(idmDraft.secret, 'idm');
         return;
       }
-      if (result.settings) {
-        syncSettings(result.settings, true);
-      } else {
-        settings = {
-          ...settings,
-          downloadMode: patch.downloadMode ?? settings.downloadMode,
-          externalDownloader: patch.externalDownloader ?? settings.externalDownloader,
-          forwardCredentials: patch.forwardCredentials ?? settings.forwardCredentials,
-          persistRpcSecrets: patch.persistRpcSecrets ?? settings.persistRpcSecrets,
-          cli: { ...settings.cli, ...patch.cli },
-          debug: patch.debug ? { ...settings.debug, ...patch.debug } : settings.debug,
-          engine: patch.engine ? { ...settings.engine, ...patch.engine } : settings.engine,
-          baiduClientId: patch.baiduClientId ?? settings.baiduClientId,
-          rpc: Object.fromEntries(rpcExporters.map((key) => [
-            key, { ...settings.rpc[key], ...patch.rpc?.[key] },
-          ])) as Settings['rpc'],
-        };
-      }
+      syncSettings(result.settings ?? {
+        ...settings, ...patch,
+        notifications: { ...settings.notifications, ...patch.notifications },
+        providerRoutes: { ...settings.providerRoutes, ...patch.providerRoutes },
+        engine: { ...settings.engine, ...patch.engine },
+        cli: { ...settings.cli, ...patch.cli },
+        debug: { ...settings.debug, ...patch.debug },
+        rpc: Object.fromEntries(rpcExporters.map(key => [key, { ...settings.rpc[key], ...patch.rpc?.[key] }])) as Settings['rpc'],
+      }, true);
       for (const draft of drafts) draft.secret.value = '';
       if (debug.node.checked) debugKey.node.value = '';
       syncDirty();

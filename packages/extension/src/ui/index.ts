@@ -1,11 +1,17 @@
 import './style.css';
-import type { Chunk, ErrorCode, Phase } from '@linkswift/protocol';
+import { providerNames } from '../shared/download-controls';
+import { formatBytes, hashNames, megabyte, numberFormat } from '../shared/format';
+import { ui } from '../shared/i18n';
+import type { Settings } from '../worker/settings';
+
+import type { Chunk, ErrorCode, HashAlgorithm, Phase, Snapshot } from '@linkswift/protocol';
 import { engineInstallGuide } from '../shared/engine-install';
 import type { PublicJob, QueueUpdate, ReplyData, SettingsDirectoryUpdate, UIMessage } from '../shared/messages';
 import { migrateSettings, settingsKey } from '../worker/settings';
 import { loadSettings } from './settings';
 import type { SettingsPanel } from './settings';
 
+const { t } = ui;
 const phases: Record<Phase, string> = {
   queued: '排队中',
   probing: '探测中',
@@ -76,18 +82,6 @@ const action = (label: string, run: () => void) => {
   return node;
 };
 
-const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
-function formatBytes(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return '0 B';
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  let unit = 0;
-  let scaled = value;
-  while (scaled >= 1024 && unit < units.length - 1) {
-    scaled /= 1024;
-    unit++;
-  }
-  return `${unit === 0 ? Math.round(scaled) : numberFormat.format(scaled)} ${units[unit]}`;
-}
 function formatSpeed(bytesPerSecond: number): string {
   if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return '0 KiB/s';
   const kib = bytesPerSecond / 1024;
@@ -95,6 +89,11 @@ function formatSpeed(bytesPerSecond: number): string {
 }
 function formatEta(etaSeconds: number): string {
   const total = Math.max(1, Math.ceil(etaSeconds));
+  if (ui.en) {
+    const h = Math.floor(total / 3600);
+    const m = Math.floor(total / 60) % 60;
+    return (h ? h + 'h ' + m + 'm' : m ? m + 'm ' + total % 60 + 's' : total + 's') + ' left';
+  }
   if (total < 60) return `剩余 ${total} 秒`;
   const minutes = Math.floor(total / 60);
   const seconds = total % 60;
@@ -111,7 +110,7 @@ let restoreError = '';
 let pollError = '';
 let actionError = '';
 function syncBanner() {
-  const message = [restoreError, actionError || pollError].filter(Boolean).join(' ');
+  const message = [restoreError, actionError || pollError].filter(Boolean).map(t).join(' ');
   if (status.textContent !== message) status.textContent = message;
 }
 
@@ -135,6 +134,7 @@ if (document.body.classList.contains('popup')) {
       syncBanner();
     });
   });
+  ui.label(open.firstChild!, '打开侧边栏');
   open.prepend(svgIcon(['M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z', 'M14 3v18']));
   open.className = 'ghost-button';
   open.disabled = true;
@@ -156,6 +156,7 @@ const panels = [queue, settings];
 const tabs = ['下载队列', '设置'].map((label, index) => {
   const panel = panels[index];
   const tab = action(label, () => activateTab(index));
+  ui.label(tab.firstChild!, label);
   tab.id = index === 0 ? 'queue-tab' : 'settings-tab';
   panel.id = index === 0 ? 'queue-panel' : 'settings-panel';
   tab.setAttribute('role', 'tab');
@@ -236,14 +237,79 @@ const path = document.createElementNS(svgNamespace, 'path');
 path.setAttribute('d', 'M12 3v12m-4-4 4 4 4-4M5 15v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4');
 svg.append(path);
 empty.append(svg, element('h2', '当前队列为空'), element('p', '在网盘页面勾选文件，然后点击 LinkSwift 添加下载。'));
-queue.append(skeleton, jobList, empty);
+const toolbar = element('div');
+toolbar.className = 'queue-toolbar';
+const search = element('input');
+search.type = 'search';
+ui.bind(search, () => {
+  search.placeholder = t('搜索文件名或路径');
+  search.setAttribute('aria-label', search.placeholder);
+});
+function filter(options: Record<string, string>) {
+  const select = element('select');
+  for (const [value, label] of Object.entries(options)) {
+    const option = new Option(label, value);
+    ui.label(option, label);
+    select.add(option);
+  }
+  ui.bind(select, () => select.setAttribute('aria-label', t(options.all)));
+  select.onchange = filterChanged;
+  return select;
+}
+const provider = filter({ all: '全部网盘', ...providerNames });
+const phaseFilter = filter({ all: '全部状态', active: '进行中', paused: '已暂停', completed: '已完成', failed: '失败' });
+search.oninput = filterChanged;
+function filterChanged() {
+  visibleHistory = historyPage;
+  renderQueue();
+}
+let limit = 0;
+let lastLimit = 5 * megabyte;
+const speed = action('', async () => {
+  const maxBytesPerSec = limit ? 0 : lastLimit;
+  speed.disabled = true;
+  const reply = await request({ type: 'engine.setSpeedLimit', maxBytesPerSec });
+  if (reply?.ok) {
+    if (reply.settings) settings.onlinkswiftSettings?.(reply.settings);
+    else showLimit(maxBytesPerSec);
+  }
+  speed.disabled = false;
+});
+function showLimit(value: number) {
+  limit = value;
+  if (limit) lastLimit = limit;
+  speed.textContent = limit ? limit / megabyte + ' MB/s' : t('不限速');
+  speed.title = limit ? t('不限速') : lastLimit / megabyte + ' MB/s';
+  speed.setAttribute('aria-pressed', String(!!limit));
+}
+showLimit(0);
+const bulk = element('div');
+bulk.className = 'controls';
+const commands = [
+  ['queue.pauseAll', '全部暂停'], ['queue.resumeAll', '全部继续'], ['queue.clearHistory', '清除历史'],
+] as const;
+const bulkButtons = commands.map(([type, label]) => {
+  const button = action('', async () => {
+    for (const node of bulkButtons) node.disabled = true;
+    await request({ type });
+    for (const node of bulkButtons) node.disabled = false;
+  });
+  ui.bind(button, () => {
+    button.textContent = t(label);
+    if (type === 'queue.clearHistory') button.title = t('清除已完成和已取消的任务');
+  });
+  return button;
+});
+bulk.append(speed, ...bulkButtons);
+toolbar.append(search, provider, phaseFilter, bulk);
+queue.append(toolbar, skeleton, jobList, empty);
 app.append(header, nav, status, queue, settings);
 
 const history = new Map<string, ReturnType<typeof createJob>>();
 const terminal = new Set<Phase>(['completed', 'failed', 'canceled']);
 const pausable = new Set<Phase>(['queued', 'probing', 'downloading']);
 type Command = Extract<UIMessage, { type: 'control' }>['action'];
-type ControlKey = Command | 'details';
+type ControlKey = Command | 'details' | 'reveal' | 'priority';
 
 function setText(node: HTMLElement, text: string) {
   if (node.textContent !== text) node.textContent = text;
@@ -293,10 +359,12 @@ function createJob(job: PublicJob) {
   controls.className = 'controls';
   const directory = element('div');
   directory.className = 'job-directory';
-  const pending = new Set<Command>();
+  const badges = element('div');
+  badges.className = 'job-badges';
+  const pending = new Set<ControlKey>();
   const buttons = new Map<ControlKey, HTMLButtonElement>();
-  node.append(heading, directory, progress, metrics, controls);
-  return { node, job, title, controls, directory, metrics: createMetrics(metrics), progress, state, pending, buttons };
+  node.append(heading, directory, badges, progress, metrics, controls);
+  return { node, job, title, controls, directory, badges, metrics: createMetrics(metrics), progress, state, pending, buttons };
 }
 
 function renderControls(item: ReturnType<typeof createJob>) {
@@ -330,6 +398,14 @@ function renderControls(item: ReturnType<typeof createJob>) {
     if (!phase || phase === 'failed' || !terminal.has(phase)) command('cancel', '取消', '正在取消…', true);
   }
   if (job.snapshot && !job.missing) {
+    // v1 hosts keep the published name private and resolve it by job ID on reveal.
+    if (phase === 'completed' && (job.finalPath || job.snapshot.finalPath || job.snapshot.saveDir || job.saveDir)) {
+      desired.push({ key: 'reveal', label: '定位文件', disabled: !!pending.size, run: () => void control(item, 'reveal') });
+    }
+    if (phase && !terminal.has(phase) && !job.cancelRequested) {
+      desired.push({ key: 'priority', label: job.snapshot.priority === 'high' ? '取消置顶' : '置顶优先',
+        disabled: !!pending.size, run: () => void control(item, 'priority') });
+    }
     desired.push({
       key: 'details',
       label: '分片详情',
@@ -348,13 +424,14 @@ function renderControls(item: ReturnType<typeof createJob>) {
   }
 
   desired.forEach((spec, index) => {
+    const label = t(spec.label);
     let btn = buttons.get(spec.key);
     if (!btn) {
-      btn = action(spec.label, spec.run);
+      btn = action(label, spec.run);
       btn.dataset.control = spec.key;
       buttons.set(spec.key, btn);
     } else {
-      if (btn.textContent !== spec.label) btn.textContent = spec.label;
+      setText(btn, label);
       btn.onclick = spec.run;
     }
     btn.className = spec.className ?? '';
@@ -370,19 +447,31 @@ function renderControls(item: ReturnType<typeof createJob>) {
   }
 }
 
-async function control(item: ReturnType<typeof createJob>, command: Command) {
+async function request(message: UIMessage) {
+  try {
+    const result = await send(message);
+    if (!result.ok && result.restoreError) restoreError = result.restoreError;
+    actionError = result.ok || result.restoreError ? '' : result.error;
+    return result;
+  } catch {
+    actionError = 'LinkSwift 暂不可用。';
+  } finally {
+    syncBanner();
+  }
+}
+
+async function control(item: ReturnType<typeof createJob>, command: Exclude<ControlKey, 'details'>) {
   if (item.pending.size) return;
   const button = document.activeElement;
+  const jobId = item.job.id;
   item.pending.add(command);
   renderControls(item);
   try {
-    const result = await send({ type: 'control', jobId: item.job.id, action: command });
-    if (!result.ok && result.restoreError) restoreError = result.restoreError;
-    actionError = result.ok || result.restoreError ? '' : result.error;
-    syncBanner();
-  } catch {
-    actionError = 'LinkSwift 暂不可用。';
-    syncBanner();
+    if (command === 'priority') {
+      const priority = item.job.snapshot?.priority === 'high' ? 'normal' : 'high';
+      await request({ type: 'job.setPriority', jobId, priority });
+    } else if (command === 'reveal') await request({ type: 'job.reveal', jobId });
+    else await request({ type: 'control', jobId, action: command });
   } finally {
     item.pending.clear();
     renderControls(item);
@@ -425,6 +514,7 @@ const previous = action('上一页', () => undefined);
 const next = action('下一页', () => undefined);
 for (const button of [first, previous, next]) button.className = 'ghost-button';
 const close = action('关闭', () => chunkDialog.close());
+for (const node of [chunkTitle, chunkRetry, first, previous, next, close]) ui.label(node, node.textContent!);
 chunkFooter.append(chunkPage, chunkRetry, first, previous, next, close);
 chunkDialog.append(chunkHeader, chunkStatus, chunkOverview, chunkList, chunkFooter);
 document.body.append(chunkDialog);
@@ -446,20 +536,25 @@ function openChunks(job: PublicJob, opener: HTMLButtonElement | null) {
   void loadChunks(job.id, [0]);
 }
 
+function formatChunkCounts(counts: Snapshot['chunkCounts'], overview = false) {
+  const { committed, inFlight, pending } = counts;
+  if (ui.en) return `${committed} ${overview ? 'completed' : 'saved'} / ${inFlight} transferring / ${pending} pending`;
+  return `${committed} ${overview ? '已完成' : '已落盘'} / ${inFlight} 传输中 / ${pending} 等待`;
+}
+
 function updateChunkSummary(job: PublicJob) {
   const counts = job.snapshot?.chunkCounts;
-  const summary = counts ? ` · ${counts.committed} 已完成 / ${counts.inFlight} 传输中 / ${counts.pending} 等待` : '';
-  setText(chunkSubtitle, `${job.name}${summary}`);
+  setText(chunkSubtitle, job.name + (counts ? ' · ' + formatChunkCounts(counts, true) : ''));
 }
 
 async function loadChunks(jobId: string, pages: number[]) {
   const request = ++chunkRequest;
   const from = pages[pages.length - 1];
-  chunkPage.textContent = `第 ${pages.length} 页`;
+  ui.bind(chunkPage, () => { chunkPage.textContent = ui.en ? `Page ${pages.length}` : `第 ${pages.length} 页`; });
   chunkOverview.replaceChildren();
   chunkList.replaceChildren();
   chunkList.scrollTop = 0;
-  chunkStatus.textContent = '正在加载分片…';
+  ui.label(chunkStatus, '正在加载分片…');
   chunkStatus.dataset.tone = '';
   chunkRetry.hidden = true;
   chunkList.setAttribute('aria-busy', 'true');
@@ -477,7 +572,7 @@ async function loadChunks(jobId: string, pages: number[]) {
   if (request !== chunkRequest || !chunkDialog.open) return;
   chunkList.removeAttribute('aria-busy');
   const chunks = result.ok ? result.chunks ?? [] : [];
-  chunkStatus.textContent = !result.ok ? result.error : chunks.length ? '' : '暂无分片信息';
+  ui.label(chunkStatus, !result.ok ? result.error : chunks.length ? '' : '暂无分片信息');
   chunkStatus.dataset.tone = result.ok ? '' : 'error';
   chunkRetry.hidden = result.ok;
   chunkRetry.onclick = () => void loadChunks(jobId, pages);
@@ -505,10 +600,13 @@ function showChunk(chunk: Chunk) {
   index.className = 'chunk-index';
   const range = element('span', `${chunk.start}–${chunk.end}`);
   range.className = 'chunk-range';
-  const state = element('span', chunkStates[chunk.state]);
+  const state = element('span');
+  ui.label(state, chunkStates[chunk.state]);
   state.className = 'pill';
   state.dataset.phase = { pending: 'queued', in_flight: 'downloading', committed: 'completed' }[chunk.state];
-  const retries = element('span', `已重试 ${Math.max(0, chunk.attempts - 1)} 次`);
+  const retries = element('span');
+  const n = Math.max(0, chunk.attempts - 1);
+  ui.bind(retries, () => { retries.textContent = ui.en ? `Retries: ${n}` : `已重试 ${n} 次`; });
   retries.className = 'chunk-retries';
   node.append(index, separator(), range, separator(), state, separator(), retries);
   return node;
@@ -522,13 +620,15 @@ function showJobs(jobs: PublicJob[]) {
     item.node.remove();
     history.delete(key);
   }
-  const count = jobs.filter(({ snapshot, missing }) => !missing && (!snapshot || !terminal.has(snapshot.phase))).length;
+  const count = [...allJobs.values()].filter(({ snapshot, missing }) => !missing && (!snapshot || !terminal.has(snapshot.phase))).length;
   badge.hidden = count === 0;
-  badge.title = `${count} 个活动任务`;
+  badge.title = ui.en ? `${count} active` : `${count} 个活动任务`;
   badge.textContent = String(count);
-  if (count) tabs[0].setAttribute('aria-description', `${count} 个活动任务`);
+  if (count) tabs[0].setAttribute('aria-description', badge.title);
   else tabs[0].removeAttribute('aria-description');
   empty.hidden = jobs.length > 0;
+  setText(empty.querySelector('h2')!, t(allJobs.size ? '没有匹配的任务' : '当前队列为空'));
+  setText(empty.querySelector('p')!, allJobs.size ? '' : t('在网盘页面勾选文件，然后点击 LinkSwift 添加下载。'));
 
   for (const [index, job] of jobs.entries()) {
     if (history.get(job.id)?.job !== job) renderJob(job);
@@ -537,7 +637,44 @@ function showJobs(jobs: PublicJob[]) {
   }
 }
 
-function renderJob(job: PublicJob) {
+function renderBadges(item: ReturnType<typeof createJob>) {
+  const { badges, job: { snapshot } } = item;
+  badges.replaceChildren();
+  if (!snapshot) return;
+  function pill(text: string) {
+    const node = element('span', text);
+    node.className = 'pill';
+    badges.append(node);
+    return node;
+  }
+  if (snapshot.mode !== 'unknown') pill(snapshot.mode);
+  if (snapshot.skippedExisting) pill(t('已跳过已有文件'));
+  if (snapshot.priority === 'high') pill(t('高优先级')).dataset.phase = 'downloading';
+  const hashes = new Map<HashAlgorithm, string>();
+  if (snapshot.sha256) hashes.set('sha256', snapshot.sha256);
+  const verified = snapshot.verifiedHash;
+  if (verified) hashes.set(verified.algorithm, verified.value);
+  for (const [key, value] of hashes) {
+    const name = hashNames[key];
+    const hash = pill((verified?.algorithm === key ? t('已验证') + ' ' : '') + name + ' ' + value);
+    hash.classList.add('hash');
+    hash.title = value;
+    const copy = action(t('复制哈希'), async () => {
+      try {
+        await navigator.clipboard.writeText(value);
+        copy.textContent = t('已复制');
+        actionError = '';
+      } catch {
+        actionError = '复制哈希失败。';
+      }
+      syncBanner();
+    });
+    copy.title = name;
+    badges.append(copy);
+  }
+}
+
+function renderJob(job: PublicJob, refresh = false) {
   const old = history.get(job.id);
   const item = old ?? createJob(job);
   const snapshot = job.snapshot;
@@ -556,14 +693,16 @@ function renderJob(job: PublicJob) {
   if (item.node.dataset.phase !== effectivePhase) {
     item.node.dataset.phase = item.progress.dataset.phase = item.state.dataset.phase = effectivePhase;
   }
-  setText(item.state, label);
+  setText(item.state, t(label));
   setText(item.title, job.name);
-  if (!old || old.job.name !== job.name) item.progress.setAttribute('aria-label', `${job.name} 的下载进度`);
+  if (refresh || !old || old.job.name !== job.name) {
+    item.progress.setAttribute('aria-label', ui.en ? 'Download progress for ' + job.name : `${job.name} 的下载进度`);
+  }
   if (item.progress.hidden !== !!job.missing) item.progress.hidden = !!job.missing;
   const saveDir = job.saveDir ?? snapshot?.saveDir;
   const relativePath = job.relativePath ?? snapshot?.relativePath;
-  const allocated = job.allocatedName && job.allocatedName !== job.name ? '保存为 ' + job.allocatedName : '';
-  const directory = [allocated, saveDir && '保存目录 ' + saveDir, relativePath && '相对目录 ' + relativePath]
+  const allocated = job.allocatedName && job.allocatedName !== job.name ? t('保存为') + ' ' + job.allocatedName : '';
+  const directory = [allocated, saveDir && t('保存目录') + ' ' + saveDir, relativePath && t('相对目录') + ' ' + relativePath]
     .filter(Boolean).join(' · ');
   if (item.directory.textContent !== directory) {
     item.directory.textContent = directory;
@@ -574,21 +713,27 @@ function renderJob(job: PublicJob) {
   const { metrics } = item;
   const counts = snapshot?.chunkCounts;
   const downloading = effectivePhase === 'downloading';
-  setText(metrics.phase, label);
+  setText(metrics.phase, t(label));
   let problem = job.problem ? problems[job.problem] : '';
   if (job.missing && job.problem === 'engine') problem = '';
   if (job.missing && job.problem === 'source') problem = '请打开原网盘或分享页，登录后重新提交';
-  metrics.problem(problem);
-  metrics.error(snapshot?.error ? engineErrors[snapshot.error] : '');
+  metrics.problem(t(problem));
+  metrics.error(snapshot?.error ? t(engineErrors[snapshot.error]) : '');
   metrics.bytes(snapshot ? `${formatBytes(current)}${total === null ? '' : ' / ' + formatBytes(total)}` : '');
   metrics.percent(fraction === null ? '' : `${numberFormat.format(fraction * 100)}%`);
   metrics.speed(downloading && snapshot ? formatSpeed(snapshot.bytesPerSecond) : '');
   metrics.eta(downloading && snapshot?.etaSeconds != null ? formatEta(snapshot.etaSeconds) : '');
-  metrics.chunks(counts ? `${counts.committed} 已落盘 / ${counts.inFlight} 传输中 / ${counts.pending} 等待` : '');
+  metrics.chunks(counts ? formatChunkCounts(counts) : '');
 
-  const changed = !old || old.job.snapshot?.phase !== phase || old.job.missing !== job.missing ||
+  const prev = old?.job.snapshot;
+  const changed = refresh || !old || old.job.finalPath !== job.finalPath || old.job.saveDir !== job.saveDir ||
+    prev?.finalPath !== snapshot?.finalPath || prev?.saveDir !== snapshot?.saveDir || prev?.priority !== snapshot?.priority ||
+    prev?.phase !== phase || old.job.missing !== job.missing ||
     old.job.cancelRequested !== job.cancelRequested || (job.cancelRequested && old.job.problem !== job.problem);
   item.job = job;
+  if (changed || prev?.mode !== snapshot?.mode || prev?.skippedExisting !== snapshot?.skippedExisting ||
+      prev?.sha256 !== snapshot?.sha256 || prev?.verifiedHash?.value !== snapshot?.verifiedHash?.value ||
+      prev?.verifiedHash?.algorithm !== snapshot?.verifiedHash?.algorithm) renderBadges(item);
   if (changed) renderControls(item);
   history.set(job.id, item);
 }
@@ -604,9 +749,19 @@ function onStorageChange(changes: Record<string, chrome.storage.StorageChange>, 
   }
 }
 
-void loadSettings(settings, send, engine);
+function applyPreferences(prefs: Settings) {
+  const changed = ui.setLocale(prefs.locale, document.documentElement);
+  showLimit(prefs.engine.maxBytesPerSec);
+  if (!changed) return;
+  syncBanner();
+  for (const { job } of history.values()) renderJob(job, true);
+  if (skeleton.hidden) renderQueue();
+  const current = chunkJobId && allJobs.get(chunkJobId);
+  if (current) updateChunkSummary(current);
+}
+void loadSettings(settings, send, engine, applyPreferences);
 
-const jobs = new Map<string, PublicJob>();
+const allJobs = new Map<string, PublicJob>();
 const isHistory = (job: PublicJob) => job.snapshot?.phase === 'completed' || job.snapshot?.phase === 'canceled';
 const historyPage = 50;
 let visibleHistory = historyPage;
@@ -617,11 +772,25 @@ const more = action('显示更多历史任务', () => {
 more.hidden = true;
 queue.append(more);
 
+function matches(job: PublicJob, query: string) {
+  if (provider.value !== 'all' && job.provider !== provider.value) return false;
+  if (query && ![job.name, job.allocatedName, job.relativePath, job.snapshot?.relativePath]
+    .some(value => value?.toLowerCase().includes(query))) return false;
+  const phase = job.snapshot?.phase ?? 'queued';
+  const filter = phaseFilter.value;
+  if (filter === 'all') return true;
+  if (job.missing) return filter === 'failed';
+  if (filter === 'active') return pausable.has(phase) || phase === 'verifying';
+  return filter === phase || (filter === 'paused' && phase === 'needs_source');
+}
+
 function renderQueue() {
   let past = 0;
-  showJobs([...jobs.values()].reverse().filter((job) => !isHistory(job) || ++past <= visibleHistory));
+  const query = search.value.trim().toLowerCase();
+  showJobs([...allJobs.values()].reverse().filter(job => matches(job, query) && (!isHistory(job) || ++past <= visibleHistory)));
   more.hidden = past <= visibleHistory;
-  more.textContent = '显示更多历史任务（剩余 ' + Math.max(0, past - visibleHistory) + ' 个）';
+  const remaining = Math.max(0, past - visibleHistory);
+  more.textContent = ui.en ? `Show more history (${remaining} left)` : `显示更多历史任务（剩余 ${remaining} 个）`;
 }
 
 function updateQueue(update: QueueUpdate) {
@@ -631,15 +800,17 @@ function updateQueue(update: QueueUpdate) {
     syncBanner();
   }
   let layout = update.reset || update.removed.length > 0;
-  if (update.reset) jobs.clear();
-  for (const id of update.removed) jobs.delete(id);
+  if (update.reset) allJobs.clear();
+  for (const id of update.removed) allJobs.delete(id);
   for (const job of update.jobs) {
-    const old = jobs.get(job.id);
-    if (!old || old.snapshot?.phase !== job.snapshot?.phase || old.missing !== job.missing) layout = true;
-    jobs.set(job.id, job);
+    const old = allJobs.get(job.id);
+    if (!old || old.snapshot?.phase !== job.snapshot?.phase || old.missing !== job.missing || old.provider !== job.provider ||
+        (search.value && (old.name !== job.name || old.allocatedName !== job.allocatedName ||
+          old.relativePath !== job.relativePath || old.snapshot?.relativePath !== job.snapshot?.relativePath))) layout = true;
+    allJobs.set(job.id, job);
   }
   if (chunkDialog.open && chunkJobId) {
-    const job = jobs.get(chunkJobId);
+    const job = allJobs.get(chunkJobId);
     if (!job || job.missing) chunkDialog.close();
     else if (update.jobs.includes(job)) updateChunkSummary(job);
   }

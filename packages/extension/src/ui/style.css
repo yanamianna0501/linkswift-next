@@ -356,6 +356,32 @@ fieldset:disabled { opacity: 1; }
 #settings-panel > button { align-self: flex-start; margin-inline: var(--gutter); }
 
 /* Queue */
+.queue-toolbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 7px;
+  margin-bottom: 12px;
+}
+.queue-toolbar :is(input, .controls) { grid-column: 1 / -1; }
+.queue-toolbar .controls, .job-badges { gap: 5px; }
+.queue-toolbar button, .job-badges button { height: 28px; padding-inline: 8px; font-size: 12px; }
+.queue-toolbar [aria-pressed] { margin-inline-end: auto; color: var(--accent); }
+.queue-toolbar [aria-pressed="true"] { background: var(--tint); border-color: var(--tint-border); }
+.job-badges { display: flex; flex-wrap: wrap; align-items: center; grid-column: 1 / -1; }
+.job-badges:empty { display: none; }
+.job-badges .hash {
+  display: block;
+  max-width: min(100%, 26ch);
+  font-family: var(--mono);
+  color: var(--success);
+  background: var(--success-bg);
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+@media (min-width: 570px) {
+  .queue-toolbar { grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr)); }
+  .queue-toolbar input { grid-column: auto; }
+}
 .jobs, .queue-skeleton { display: grid; gap: 12px; }
 article, .skeleton-card, .settings-group, .chunk-dialog {
   min-width: 0;
@@ -635,6 +661,16 @@ progress:indeterminate { --sweep: 50%; animation: sweep 1.4s ease-in-out infinit
   gap: 11px;
 }
 .settings-group { padding: 14px; }
+.routes label { margin-top: 10px; }
+.engine-warning {
+  padding: 8px 10px;
+  font-size: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-bg);
+  color: var(--warning);
+  border: 1px solid var(--warning-border);
+}
+.settings-group input[type="file"] { height: auto; padding: 6px; }
 .settings-group h2 {
   display: flex;
   align-items: center;

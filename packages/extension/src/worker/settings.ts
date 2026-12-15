@@ -134,7 +134,7 @@ export function validSpeed(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-function validProxy(value: unknown): value is string {
+export function validProxy(value: unknown): value is string {
   return isProxyUrl(value) && !/[?#]/.test(value);
 }
 

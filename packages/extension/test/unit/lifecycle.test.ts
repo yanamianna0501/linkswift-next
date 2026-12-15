@@ -962,3 +962,191 @@ describe('mounted DOM budgets', () => {
     view.unmount();
   });
 });
+
+describe('localized batch tools', () => {
+  const files = [
+    { id: 'one', name: 'Alpha.MP4', size: '1536', sha256: 'a'.repeat(64), relativePath: 'Series' },
+    { id: 'two', name: 'second.mp4', size: '0', expectedHash: { algorithm: 'sha1', value: 'b'.repeat(40) } },
+    { id: 'three', name: 'third.zip', size: null },
+    { id: 'bad', name: 'missing.zip', error: 'NOT_FOUND' },
+  ] as const;
+
+  it('scopes selection, inversion and download to visible eligible rows and preserves hidden checks', async () => {
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: [...files] })
+      .mockResolvedValueOnce({ ok: true, download: { plan: { mode: 'engine', target: 'engine' }, failed: [] } });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    expect([...view.dialog.querySelectorAll('.extensions button')].map(n => n.textContent)).toEqual(['全部', '.mp4', '.zip']);
+    expect(view.dialog.querySelector('[data-row=one]')?.textContent).toContain('1.5 KiB');
+    expect(view.dialog.querySelector('[data-row=one] .hash')?.getAttribute('title')).toBe(files[0].sha256);
+    expect(view.dialog.querySelector('[data-row=two]')?.textContent).toContain('0 B');
+    expect(view.dialog.querySelector('[data-row=two] .hash')?.textContent).toContain('SHA-1');
+    const count = () => view.dialog.querySelector('.batch-count')?.textContent;
+    view.button('.mp4').click();
+    expect(count()).toBe('已选 2 / 2');
+    view.click('[data-row=one] input');
+    view.button('反选').click();
+    expect(count()).toBe('已选 1 / 2');
+    const search = view.dialog.querySelector<HTMLTextAreaElement>('[role=searchbox]')!;
+    function find(value: string) {
+      search.value = value;
+      search.dispatchEvent(new Event('input'));
+    }
+    find('seRIES');
+    expect(count()).toBe('已选 1 / 1');
+    view.click('[data-action=download-all]');
+    await flush();
+    expect(send).toHaveBeenLastCalledWith({ type: 'download', rowIds: ['one'], selectionId: expect.any(String) });
+    find('not found');
+    expect(view.button('反选').disabled).toBe(true);
+    expect(view.dialog.querySelector<HTMLElement>('.no-matches')?.hidden).toBe(false);
+    find('');
+    view.button('全部').click();
+    expect(count()).toBe('已选 1 / 2');
+    view.button('.zip').click();
+    view.click('.batch-bar input');
+    view.button('全部').click();
+    expect(count()).toBe('已选 0 / 2');
+    expect(view.dialog.querySelector('[data-row=bad] input')).toBeNull();
+    view.unmount();
+  });
+
+  it.each(['aria2c', 'bash', 'powershell'])('gates %s output on confirmation and preserves filtered IDs', async format => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const send = vi.fn(async (message: PageMessage): Promise<ReplyData> => {
+      if (message.type === 'resolve') return { ok: true, rows: [...files] };
+      if (message.type !== 'cli.batchExport') throw new Error('Unexpected request');
+      return message.confirmed ? { ok: true, copy: 'private script' } : { ok: true, sensitive: true };
+    });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    view.button('.zip').click();
+    view.click('.scripts summary');
+    const selector = '[data-format=' + format + ']';
+    view.click(selector);
+    await flush();
+    const request = { type: 'cli.batchExport', rowIds: ['three'], format };
+    expect(send).toHaveBeenLastCalledWith(request);
+    expect(view.status()).toContain('访问令牌');
+    view.button('取消').click();
+    expect(view.dialog.querySelector<HTMLTextAreaElement>('.feedback textarea')?.value).toBe('');
+    view.click(selector);
+    await flush();
+    expect(writeText).not.toHaveBeenCalled();
+    view.button('确认复制脚本').click();
+    await flush();
+    expect(send).toHaveBeenLastCalledWith({ ...request, confirmed: true });
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('private script');
+    expect(view.status()).toBe('已复制批量脚本。');
+    view.unmount();
+  });
+
+  it('creates the script file only after explicit confirmation and releases the object URL', async () => {
+    const writeText = vi.fn();
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const createObjectURL = vi.fn(() => 'blob:script');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = createObjectURL;
+      static revokeObjectURL = revokeObjectURL;
+    });
+    const downloads: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download);
+    });
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: [...files] })
+      .mockResolvedValueOnce({ ok: true, sensitive: true })
+      .mockResolvedValueOnce({ ok: true, copy: 'private script' });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    view.click('.scripts input');
+    view.button('PowerShell').click();
+    await flush();
+    expect(view.status()).toContain('明文保存');
+    expect(createObjectURL).not.toHaveBeenCalled();
+    vi.useFakeTimers();
+    try {
+      view.button('确认下载脚本').click();
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(downloads).toEqual(['linkswift.ps1']);
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:script');
+      expect(writeText).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+    }
+  });
+
+  it('uses a manual fallback for scripts and discards stale replies after close', async () => {
+    const late = Promise.withResolvers<ReplyData>();
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: [...files] })
+      .mockResolvedValueOnce({ ok: true, copy: 'safe command' })
+      .mockReturnValueOnce(late.promise);
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    view.button('Bash').click();
+    await flush();
+    const manual = view.dialog.querySelector<HTMLTextAreaElement>('.feedback textarea')!;
+    expect(manual.value).toBe('safe command');
+    expect(manual.hidden).toBe(false);
+    view.button('PowerShell').click();
+    view.dialog.close();
+    late.resolve({ ok: true, copy: 'stale command' });
+    await flush();
+    expect(manual.value).toBe('');
+    view.unmount();
+  });
+
+  it.each([{ listingDone: false }, { totalKnown: false }])('handles indeterminate listing %j then switches to exact totals', async flags => {
+    const progress = { id: 'cursor', delay: 0, offset: 0, total: 1 };
+    const page = Promise.withResolvers<ReplyData>();
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: [], progress: { ...progress, ...flags } })
+      .mockReturnValueOnce(page.promise)
+      .mockResolvedValue({ ok: true });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await vi.waitFor(() => expect(send).toHaveBeenCalledWith({ type: 'resolve.next', id: 'cursor', offset: 0 }));
+    const bar = view.dialog.querySelector('progress')!;
+    expect(bar.hasAttribute('value')).toBe(false);
+    const label = () => view.dialog.querySelector('.resolution span')?.textContent;
+    expect(label()).toBe('已解析 0 · 正在列出文件夹…');
+    page.resolve({ ok: true, rows: [files[0]], progress: { ...progress, total: 5, offset: 1, delay: 60000 } });
+    await flush();
+    expect(label()).toBe('已解析 1 / 5');
+    expect(bar.value).toBe(1);
+    expect(bar.max).toBe(5);
+    view.button('暂停解析').click();
+    expect(label()).toBe('已暂停 1 / 5');
+    view.unmount();
+  });
+
+  it('switches an open dialog between languages without losing selection or translating names', async () => {
+    const onChanged = { addListener: vi.fn(), removeListener: vi.fn() };
+    const get = vi.fn(async () => ({ 'linkswift.settings': { locale: 'en' } }));
+    vi.stubGlobal('chrome', { storage: { local: { get }, onChanged } });
+    const view = mountTestToolbar(async () => ({ ok: true, rows: [{ id: 'a', name: '下载队列' }, files[1], files[3]] }));
+    view.click('button.primary');
+    await flush();
+    expect(view.dialog.querySelector('h2')?.textContent).toBe('Batch download (3 files)');
+    expect(view.dialog.querySelector('.file-label')?.textContent).toBe('下载队列');
+    expect(view.dialog.querySelector('.scripts summary')?.textContent).toBe('Export batch script');
+    expect(view.dialog.querySelector('[data-row=bad] .row-result')?.textContent).toContain('File missing');
+    view.click('[data-row=a] input');
+    const update = onChanged.addListener.mock.lastCall![0];
+    update({ 'linkswift.settings': { newValue: { locale: 'zh-CN' } } }, 'local');
+    expect(view.dialog.querySelector('.batch-count')?.textContent).toBe('已选 1 / 2');
+    expect(view.dialog.querySelector('.scripts summary')?.textContent).toBe('导出批量脚本');
+    expect(view.dialog.querySelector('[data-row=bad] .row-result')?.textContent).toContain('未找到文件');
+    view.unmount();
+    expect(onChanged.removeListener).toHaveBeenCalledWith(update);
+  });
+});

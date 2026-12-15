@@ -78,7 +78,8 @@ export function firstGroup(route: Route, expanded: Item[] | Expansion) {
     items: items.slice(0, offset),
     async stage(page: PageBinding, version?: string, valid?: () => boolean): Promise<BatchProgress | undefined> {
       if (!expansion && items.length <= size) return;
-      const progress = { id: crypto.randomUUID(), total: Math.max(offset + 1, items.length), offset, delay };
+      const progress = { id: crypto.randomUUID(), total: Math.max(offset + 1, items.length), offset, delay,
+        ...(expansion && { listingDone: false, totalKnown: false }) };
       const cursor: Cursor = { ...page, ...progress, size, version, expansion,
         after: Date.now() + delay, discardAfter: Date.now() + 3_600_000 };
       const data = await stageDescriptors(cursor, items.slice(offset), offset);
@@ -156,7 +157,8 @@ export function nextGroup(
     const results = await resolve(items);
     if (!(await cursorFor(page, id))) return;
     const next = offset + items.length;
-    const progress = next < cursor.total ? { id, offset: next, total: cursor.total, delay: cursor.delay } : undefined;
+    const progress = next < cursor.total ? { id, offset: next, total: cursor.total, delay: cursor.delay,
+      ...(cursor.expansion && { listingDone: false, totalKnown: false }) } : undefined;
     // One session commit publishes the new row bindings and the replay cursor.
     const rows = await remember(results, cursor.version, (rows) => ({
       ...staged,

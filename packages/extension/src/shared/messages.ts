@@ -8,6 +8,9 @@ export type SelectionError = { index: number; field: 'id' | 'name' };
 export type PublicRow = {
   id: string;
   name: string;
+  size?: Selection['size'];
+  sha256?: Selection['sha256'];
+  expectedHash?: Selection['expectedHash'];
   error?: AdapterCode;
   relativePath?: string;
   requiredHeaders?: RequiredHeader[];
@@ -21,7 +24,8 @@ export type PublicJob = {
   allocatedName?: string;
   missing?: boolean;
   cancelRequested?: boolean;
-  snapshot: Snapshot | null;
+  finalPath?: string;
+  snapshot: (Snapshot & { finalPath?: string }) | null;
   saveDir?: string;
   relativePath?: string;
   problem?: 'offline' | 'source' | 'engine' | 'storage';
@@ -64,7 +68,10 @@ export type EngineStatus = {
   error?: string;
 };
 
-export type BatchProgress = { id: string; total: number; offset: number; delay: number };
+export type BatchProgress = {
+  id: string; total: number; offset: number; delay: number;
+  listingDone?: boolean; totalKnown?: boolean;
+};
 
 export type PageMessage =
   | { type: 'resolve'; files: Selection[] }

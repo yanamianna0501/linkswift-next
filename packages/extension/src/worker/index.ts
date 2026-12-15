@@ -60,7 +60,7 @@ const tempKey = (id: string) => 'linkswift.cleanup.' + id;
 
 function publicRow(id: string, { file, error, requiredHeaders }: Resolution): PublicRow {
   return {
-    id, name: file.name, error,
+    id, name: file.name, error, size: file.size, sha256: file.sha256, expectedHash: file.expectedHash,
     relativePath: file.relativePath, requiredHeaders, tempSaved: file.tempSaved,
   };
 }

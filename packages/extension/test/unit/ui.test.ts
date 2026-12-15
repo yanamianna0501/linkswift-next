@@ -702,3 +702,245 @@ describe('settings', () => {
     expect(dirty.hidden).toBe(true);
   });
 });
+
+describe('queue filters, engine actions and locale', () => {
+  it('combines filters before history pagination and updates membership on live changes', async () => {
+    const push = await mountQueue();
+    const past = Array.from({ length: 55 }, (_, i): PublicJob => ({
+      ...job, id: 'past' + i, provider: 'aliyun', name: i + '.MP4', relativePath: i ? 'clips' : 'Archive/old',
+      snapshot: { ...job.snapshot!, phase: 'completed' },
+    }));
+    push({ reset: true, jobs: [...past, job], removed: [] });
+    const search = get<HTMLInputElement>('.queue-toolbar input');
+    const [provider, status] = document.querySelectorAll<HTMLSelectElement>('.queue-toolbar select');
+    const find = (value: string) => {
+      search.value = value;
+      search.dispatchEvent(new Event('input'));
+    };
+    find('archive');
+    expect(get('article h3').textContent).toBe('0.MP4');
+    find('mp4');
+    change(provider, 'mockdrive');
+    expect(document.querySelector('article')).toBeNull();
+    expect(get('.empty h2').textContent).toBe('没有匹配的任务');
+    find('');
+    change(status, 'active');
+    expect(get('article h3').textContent).toBe(filename);
+    push({ jobs: [{ ...job, snapshot: { ...job.snapshot!, phase: 'paused' } }], removed: [] });
+    expect(document.querySelector('article')).toBeNull();
+    change(status, 'paused');
+    expect(get('article h3').textContent).toBe(filename);
+    change(status, 'failed');
+    push({ jobs: [{ ...job, snapshot: { ...job.snapshot!, phase: 'failed', error: 'DISK_FULL' } }], removed: [] });
+    expect(get('.metrics').textContent).toContain('磁盘空间不足');
+    change(status, 'completed');
+    change(provider, 'aliyun');
+    expect(document.querySelectorAll('article')).toHaveLength(50);
+    expect(get('.count').textContent).toBe('0');
+  });
+
+  it('updates priority in place and copies both digests while revealing only completed files', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const push = await mountQueue();
+    push({ reset: true, jobs: [job], removed: [] });
+    expect(get('.job-badges').textContent).toContain('range');
+    expect(document.querySelector('[data-control=reveal]')).toBeNull();
+    button('置顶优先').click();
+    expect(send).toHaveBeenCalledWith({ type: 'job.setPriority', jobId, priority: 'high' });
+    push({ jobs: [{ ...job, snapshot: { ...job.snapshot!, priority: 'high', mode: 'stream' } }], removed: [] });
+    expect(get('.job-badges').textContent).toContain('stream高优先级');
+    await vi.waitFor(() => expect(button('取消置顶').disabled).toBe(false));
+    button('取消置顶').click();
+    expect(send).toHaveBeenCalledWith({ type: 'job.setPriority', jobId, priority: 'normal' });
+    const sha256 = 'a'.repeat(64);
+    const verifiedHash = { algorithm: 'md5', value: 'b'.repeat(32) } as const;
+    const done: PublicJob = { ...job, snapshot: { ...job.snapshot!, phase: 'completed', sha256, verifiedHash, skippedExisting: true } };
+    push({ jobs: [done], removed: [] });
+    expect(document.querySelector('[data-control=priority], [data-control=reveal]')).toBeNull();
+    expect(get('.job-badges').textContent).toContain('已跳过已有文件');
+    expect(get('.job-badges').textContent).toContain('SHA-256 ' + sha256);
+    expect(get('.job-badges').textContent).toContain('已验证 MD5 ' + verifiedHash.value);
+    for (const copy of document.querySelectorAll<HTMLButtonElement>('.job-badges button')) copy.click();
+    expect(writeText.mock.calls).toEqual([[sha256], [verifiedHash.value]]);
+    push({ jobs: [{ ...done, finalPath: '/downloads/result.bin' }], removed: [] });
+    await vi.waitFor(() => expect(button('定位文件').disabled).toBe(false));
+    button('定位文件').click();
+    expect(send).toHaveBeenCalledWith({ type: 'job.reveal', jobId });
+  });
+
+  it('dispatches bulk actions, handles errors, and restores the last nonzero speed', async () => {
+    await mount(message => message.type === 'queue.clearHistory' ? { ok: false, error: '无法清除下载历史。' } : { ok: true });
+    await openSettings();
+    change(input('下载限速（MB/s，0 为不限速）'), '2.5');
+    submit();
+    await vi.waitFor(() => expect(button('2.5 MB/s').disabled).toBe(false));
+    button('2.5 MB/s').click();
+    expect(send).toHaveBeenCalledWith({ type: 'engine.setSpeedLimit', maxBytesPerSec: 0 });
+    await vi.waitFor(() => expect(button('不限速').disabled).toBe(false));
+    button('不限速').click();
+    expect(send).toHaveBeenCalledWith({ type: 'engine.setSpeedLimit', maxBytesPerSec: 2621440 });
+    for (const [label, type] of [['全部暂停', 'queue.pauseAll'], ['全部继续', 'queue.resumeAll'], ['清除历史', 'queue.clearHistory']]) {
+      button(label).click();
+      expect(send).toHaveBeenCalledWith({ type });
+      await vi.waitFor(() => expect(button(label).disabled).toBe(false));
+    }
+    expect(get('.banner').textContent).toBe('无法清除下载历史。');
+  });
+
+  it('translates initial and live UI, preserving literal filenames and draft values', async () => {
+    const storage = { addListener: vi.fn(), removeListener: vi.fn() };
+    vi.stubGlobal('chrome', { runtime: { sendMessage: send }, storage: { onChanged: storage } });
+    const english = migrateSettings({ locale: 'en' });
+    send.mockImplementation(async message => message.type === 'settings' ? { ok: true, settings: english } :
+      { ok: true, jobs: [{ ...job, name: '下载队列', snapshot: { ...job.snapshot!, phase: 'failed', error: 'DISK_FULL' } }] });
+    await import('../../src/ui/index');
+    await openSettings();
+    expect(document.documentElement.lang).toBe('en');
+    expect(get('#settings-tab').textContent).toBe('Settings');
+    expect(get('.engine-guide summary').textContent).toBe('Install download engine');
+    expect(get('.metrics').textContent).toContain('Disk full');
+    expect(get('article h3').textContent).toBe('下载队列');
+    change(input('Default download folder'), '/tmp/demo');
+    storage.addListener.mock.lastCall![0]({ 'linkswift.settings': { newValue: initial } }, 'local');
+    expect(input('默认下载目录').value).toBe('/tmp/demo');
+    expect(get('.metrics').textContent).toContain('磁盘空间不足');
+    expect(document.documentElement.lang).toBe('zh-CN');
+  });
+});
+
+describe('performance, routing and settings tools', () => {
+  it('shows engine details and clears the version warning after upgrading', async () => {
+    let versionMismatch = true;
+    await mount(message => message.type === 'engine.probe' ? { ok: true, engine: {
+      hostName: 'host', extensionId: 'id', connected: true, versionMismatch, engineInfo: {
+        engineVersion: '1.2.3', platform: 'linux', arch: 'arm64', protocolVersion: 1,
+        capabilities: ['reveal', 'priority'], config: { maxBytesPerSec: '0', proxyUrl: '', concurrencyPreset: 'balanced' },
+      },
+    } } : { ok: true });
+    await openSettings();
+    await vi.waitFor(() => expect(get('.engine-info').textContent).toContain('1.2.3 · linux/arm64 · 功能 · reveal, priority'));
+    expect(get<HTMLElement>('.engine-warning').hidden).toBe(false);
+    versionMismatch = false;
+    button('重新检测连接').click();
+    await vi.waitFor(() => expect(get<HTMLElement>('.engine-warning').hidden).toBe(true));
+  });
+
+  it('validates custom proxies and saves only edited network, routing and locale fields', async () => {
+    await mount();
+    await openSettings();
+    change(selectByLabel('代理模式'), 'custom');
+    change(input('代理地址'), 'ftp://proxy.local');
+    submit();
+    expect(input('代理地址').getAttribute('aria-invalid')).toBe('true');
+    expect(send.mock.calls.some(([m]) => m.type === 'settings.update')).toBe(false);
+    change(input('代理地址'), 'socks5://proxy.local:8080');
+    change(input('下载限速（MB/s，0 为不限速）'), '1.5');
+    change(selectByLabel('并发预设'), 'aggressive');
+    change(selectByLabel('同名文件处理'), 'skip');
+    change(selectByLabel('子目录归档模板'), 'provider_date');
+    input('外部下载器失败时自动切换到引擎').click();
+    expect(get<HTMLDetailsElement>('details.routes').open).toBe(false);
+    change(selectByLabel('夸克网盘'), 'browser');
+    change(selectByLabel('语言'), 'en');
+    submit();
+    expect(send).toHaveBeenCalledWith({ type: 'settings.update', patch: {
+      engine: { proxyUrl: 'socks5://proxy.local:8080', maxBytesPerSec: 1572864, concurrencyPreset: 'aggressive' },
+      conflictPolicy: 'skip', subdirTemplate: 'provider_date', autoFailoverToEngine: true,
+      providerRoutes: { quark: 'browser' }, locale: 'en',
+    } });
+    await vi.waitFor(() => expect(get('.save-feedback').textContent).toBe('Settings saved.'));
+    expect(get<HTMLElement>('.dirty-badge').hidden).toBe(true);
+    for (const [mode, proxyUrl] of [['system', 'system'], ['direct', '']]) {
+      change(selectByLabel('Proxy mode'), mode);
+      submit();
+      expect(send).toHaveBeenLastCalledWith({ type: 'settings.update', patch: { engine: { proxyUrl } } });
+      await vi.waitFor(() => expect(button('Save settings').disabled).toBe(false));
+    }
+  });
+
+  it.each([
+    ['aria2', 'http://127.0.0.1:16800/jsonrpc', 'http://127.0.0.1/*'],
+    ['aria2', 'https://nas.example:9443/jsonrpc', 'https://nas.example:9443/*'],
+    ['motrix', 'http://192.168.1.5:16800/api', 'http://192.168.1.5:16800/*'],
+  ])('requests only the %s endpoint %s synchronously for test and save', async (target, url, origin) => {
+    vi.stubGlobal('__LINKSWIFT_PROFILE__', 'live');
+    const request = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    vi.stubGlobal('chrome', { runtime: { sendMessage: send }, permissions: { request } });
+    await mount();
+    await openSettings();
+    change(selectByLabel('自动模式的外部下载器'), target);
+    change(input('本地 RPC 接口地址'), url);
+    const test = button('测试连接', get('.settings-fields:not([hidden])'));
+    test.click();
+    expect(request).toHaveBeenNthCalledWith(1, { origins: [origin] });
+    await vi.waitFor(() => expect(test.disabled).toBe(false));
+    expect(send.mock.calls.some(([m]) => m.type === 'rpc.test')).toBe(false);
+    test.click();
+    expect(request).toHaveBeenNthCalledWith(2, { origins: [origin] });
+    await vi.waitFor(() => expect(send).toHaveBeenCalledWith({ type: 'rpc.test', target, draft: { endpoint: url, username: '' } }));
+    submit();
+    expect(request).toHaveBeenNthCalledWith(3, { origins: [origin] });
+    await vi.waitFor(() => expect(get('.save-feedback').textContent).toBe('设置已保存。'));
+  });
+
+  it('rolls back denied notifications and never requests permission when disabling', async () => {
+    const request = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    vi.stubGlobal('chrome', { runtime: { sendMessage: send }, permissions: { request } });
+    await mount();
+    await openSettings();
+    const complete = input('下载完成时通知');
+    complete.click();
+    expect(request).toHaveBeenCalledWith({ permissions: ['notifications'] });
+    expect(button('保存设置').disabled).toBe(true);
+    await vi.waitFor(() => expect(complete.checked).toBe(false));
+    expect(get('.save-feedback').textContent).toContain('未获通知权限');
+    const error = input('下载失败时通知');
+    error.click();
+    await vi.waitFor(() => expect(error.disabled).toBe(false));
+    submit();
+    expect(send).toHaveBeenCalledWith({ type: 'settings.update', patch: { notifications: { onError: true } } });
+    await vi.waitFor(() => expect(button('保存设置').disabled).toBe(false));
+    error.click();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('downloads JSON with secrets opt-in and refreshes the form only on successful import', async () => {
+    const downloads: string[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download);
+    });
+    const create = vi.fn(() => 'blob:fixture');
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = create;
+      static revokeObjectURL = vi.fn();
+    });
+    await mount(message => message.type === 'settings.import'
+      ? { ok: true, settings: migrateSettings({ conflictPolicy: 'overwrite' }) } : { ok: true, json: '{"version":2}' });
+    await openSettings();
+    expect(input('包含密钥（明文）').checked).toBe(false);
+    button('导出脱敏诊断包').click();
+    button('导出配置').click();
+    await vi.waitFor(() => expect(click).toHaveBeenCalledTimes(2));
+    expect(send).toHaveBeenCalledWith({ type: 'diagnostics.export' });
+    expect(send).toHaveBeenCalledWith({ type: 'settings.export', includeSecrets: false });
+    input('包含密钥（明文）').click();
+    button('导出配置').click();
+    expect(send).toHaveBeenCalledWith({ type: 'settings.export', includeSecrets: true });
+    await vi.waitFor(() => expect(downloads).toEqual(['linkswift-diagnostics.json', 'linkswift-settings.json', 'linkswift-settings.json']));
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ type: 'application/json' }));
+    click.mockRestore();
+    const file = input('导入配置');
+    const upload = (text: string) => {
+      Object.defineProperty(file, 'files', { configurable: true, value: [{ text: async () => text }] });
+      file.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    upload('bad JSON');
+    await vi.waitFor(() => expect(get('.save-feedback').textContent).toContain('无法导入'));
+    expect(selectByLabel('同名文件处理').value).toBe('rename');
+    upload('{"conflictPolicy":"overwrite"}');
+    await vi.waitFor(() => expect(get('.save-feedback').textContent).toBe('配置已导入。'));
+    expect(send).toHaveBeenCalledWith({ type: 'settings.import', data: { conflictPolicy: 'overwrite' } });
+    expect(selectByLabel('同名文件处理').value).toBe('overwrite');
+  });
+});

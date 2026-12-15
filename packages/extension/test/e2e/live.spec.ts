@@ -22,7 +22,7 @@ test('requests optional loopback access before saving live RPC settings and resp
   const ui = await extension.openUI('popup.html#settings');
   const loopback = 'http://127.0.0.1/*';
   const manifest = await extension.worker.evaluate(() => chrome.runtime.getManifest());
-  expect(manifest.optional_host_permissions).toEqual([loopback]);
+  expect(manifest.optional_host_permissions).toEqual([loopback, 'http://*/*', 'https://*/*']);
   expect(manifest.host_permissions).not.toContain(loopback);
   await ui.getByLabel('自动模式的外部下载器').selectOption('aria2');
   // Simulate the two browser prompt decisions. Leave the worker and settings store intact.

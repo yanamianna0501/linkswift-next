@@ -423,6 +423,8 @@ describe('incremental folder listings', () => {
     const first = await send({ type: 'resolve', files: [] }, page);
     if (!first.ok || !first.progress) throw new Error('Missing progress');
     expect(first.progress.offset).toBe(3);
+    expect(first.progress).toMatchObject({ listingDone: false, totalKnown: false });
+    expect(first.rows?.[0]).toMatchObject({ size: '1', expectedHash: { algorithm: 'sha1', value: 'f'.repeat(40) } });
     expect(markers).toEqual(['', '1', '2', '3']);
     expect(JSON.stringify(session.data)).not.toContain('private-old');
     await restart();

@@ -1,6 +1,10 @@
+import type { BatchFormat } from '../exports';
+import { createI18n } from '../shared/i18n';
+import { formatBytes, hashNames } from '../shared/format';
+import { settingsKey } from '../worker/settings';
 import type { BatchProgress, DirectLinks, DownloadPlan, PageMessage, PublicRow, ReplyData } from '../shared/messages';
 import type { AdapterCode, Selection } from '../adapters';
-import { rpcNames } from '../shared/download-controls';
+import { downloadText, rpcNames } from '../shared/download-controls';
 import type { Route } from '../shared/routes';
 import { writeClipboard } from './clipboard';
 
@@ -226,14 +230,14 @@ const stylesheet = `
     padding: 2px 9px;
     font-size: 12px;
   }
-  header button, .mode button, [data-action="copy-cli"], .feedback [aria-label="关闭提示"] {
+  header button, .mode button, [data-action="copy-cli"], .feedback .dismiss {
     border-radius: var(--radius-pill);
     background: transparent;
     color: var(--muted);
     border-color: transparent;
     box-shadow: none;
   }
-  header button:enabled:hover, .feedback [aria-label="关闭提示"]:enabled:hover {
+  header button:enabled:hover, .feedback .dismiss:enabled:hover {
     background: var(--subtle);
     color: var(--text);
   }
@@ -275,6 +279,21 @@ const stylesheet = `
     box-shadow: none;
   }
   [data-action="clean-all"]:enabled:hover { border-color: var(--danger); }
+  .batch-filters, .script-formats, .extensions {
+    display: flex; align-items: center; gap: 6px;
+  }
+  .batch-filters { flex-wrap: wrap; }
+  .batch-filters textarea {
+    flex: 1 1 140px; resize: none; padding: 5px 9px; height: 32px; overflow: hidden; white-space: nowrap;
+  }
+  .extensions { width: 100%; overflow-x: auto; scrollbar-width: thin; padding: 2px; }
+  .extensions button { border-radius: var(--radius-pill); min-height: 26px; flex: none; }
+  .extensions [aria-pressed=true] { background: var(--tint); color: var(--tint-text); border-color: var(--tint-border); }
+  .script-formats label { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
+  .script-formats { flex-wrap: wrap; margin-top: 6px; }
+  .scripts summary { color: var(--accent); cursor: pointer; font-weight: 500; font-size: 12px; }
+  .file-info .hash { color: var(--success); background: var(--success-bg); border-radius: 6px; padding: 2px 5px; }
+  .no-matches { color: var(--muted); text-align: center; }
   .batch-bar { padding-inline-start: 12px; }
   .batch-bar label {
     display: inline-flex;
@@ -378,7 +397,7 @@ const stylesheet = `
     transition: background-color var(--motion);
   }
   /* Cleanup and unresolved rows have no checkbox. */
-  li:has(> .file-label:first-child) {
+  li:has(> .file-info:first-child) {
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas: "label actions" "result actions";
   }
@@ -397,15 +416,15 @@ const stylesheet = `
     box-shadow: inset 3px 0 0 var(--danger);
   }
   li > input { grid-area: check; }
-  .file-label { grid-area: label; font-weight: 550; }
-  .file-label small, .row-result {
+  .file-info { grid-area: label; font-weight: 550; }
+  .file-info small, .row-result {
     display: block;
     margin-top: 2px;
     color: var(--muted);
     font-size: 11.5px;
     font-weight: 400;
   }
-  .file-label small { font: 400 12px/1.5 var(--mono); }
+  .file-info small { font: 400 12px/1.5 var(--mono); }
   .row-result {
     grid-area: result;
     color: color-mix(in srgb, var(--muted) 70%, var(--text-secondary));
@@ -465,7 +484,7 @@ const stylesheet = `
     font: 12px/1.5 var(--mono);
     resize: vertical;
   }
-  .feedback [aria-label="关闭提示"] {
+  .feedback .dismiss {
     flex: none;
     width: 28px;
     padding: 0;
@@ -501,7 +520,7 @@ const stylesheet = `
       grid-template-columns: 16px minmax(0, 1fr);
       grid-template-areas: "check label" ". result" ". actions";
     }
-    li:has(> .file-label:first-child) {
+    li:has(> .file-info:first-child) {
       grid-template-columns: minmax(0, 1fr);
       grid-template-areas: "label" "result" "actions";
     }
@@ -536,6 +555,8 @@ type Send = (message: PageMessage) => Promise<ReplyData>;
 
 export function mountToolbar(anchor: Element, route: Route, send: Send): () => void {
   const doc = anchor.ownerDocument;
+  const language = createI18n();
+  const { t } = language;
   const host = doc.createElement('linkswift-toolbar');
   host.lang = 'zh-CN';
   host.dataset.placement = route.placement;
@@ -549,7 +570,8 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   function button(label: string, act: () => void): HTMLButtonElement {
     const node = doc.createElement('button');
     node.type = 'button';
-    node.textContent = label;
+    if (label === 'LinkSwift') node.textContent = label;
+    else language.label(node, label);
     node.addEventListener('click', (event) => {
       event.stopPropagation();
       act();
@@ -591,7 +613,8 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     hideFeedback();
     if (inside && !dialog.open) trigger.focus();
   });
-  dismiss.setAttribute('aria-label', '关闭提示');
+  dismiss.className = 'dismiss';
+  language.bind(dismiss, () => dismiss.setAttribute('aria-label', t('关闭提示')));
   feedbackLine.append(status, dismiss);
   const feedbackActions = doc.createElement('div');
   feedbackActions.className = 'actions';
@@ -599,7 +622,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   manualCopy.readOnly = true;
   manualCopy.hidden = true;
   manualCopy.rows = 3;
-  manualCopy.setAttribute('aria-label', '下载链接');
+  language.bind(manualCopy, () => manualCopy.setAttribute('aria-label', t('下载链接')));
   feedback.append(feedbackLine, feedbackActions, manualCopy);
 
   const dialog = doc.createElement('dialog');
@@ -617,22 +640,114 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   const prerequisites = doc.createElement('div');
   prerequisites.className = 'actions';
 
+  const filters = doc.createElement('div');
+  filters.className = 'batch-filters';
+  const search = doc.createElement('textarea');
+  search.rows = 1;
+  search.setAttribute('role', 'searchbox');
+  search.setAttribute('aria-multiline', 'false');
+  search.onkeydown = event => { if (event.key === 'Enter') event.preventDefault(); };
+  language.bind(search, () => {
+    search.placeholder = t('搜索文件名或路径');
+    search.setAttribute('aria-label', search.placeholder);
+  });
+  const extensions = doc.createElement('div');
+  extensions.className = 'extensions';
+  const chips = new Map<string, HTMLButtonElement>();
+  const invert = button('反选', () => toggleRows());
+  invert.dataset.action = 'invert';
+  filters.append(search, invert, extensions);
+  const noMatches = doc.createElement('div');
+  noMatches.className = 'no-matches';
+  language.label(noMatches, '没有匹配的文件');
+  let extension = '';
+  let query = '';
+  let visible = 0;
+  search.oninput = () => {
+    search.value = search.value.replace(/[\r\n]+/g, ' ');
+    query = search.value.trim().toLowerCase();
+    filterRows();
+  };
+
+  function suffix(item: PublicRow) {
+    const dot = item.name.lastIndexOf('.');
+    return dot > 0 && dot < item.name.length - 1 ? item.name.slice(dot).toLowerCase() : '';
+  }
+
+  function chip(value: string) {
+    if (chips.has(value)) return;
+    const node = button(value || '全部', () => {
+      extension = value;
+      for (const [key, chip] of chips) chip.setAttribute('aria-pressed', String(key === value));
+      filterRows();
+    });
+    node.setAttribute('aria-pressed', String(value === extension));
+    chips.set(value, node);
+    extensions.append(node);
+  }
+
+  function matches({ item }: Row) {
+    return (!extension || suffix(item) === extension) &&
+      (!query || item.name.toLowerCase().includes(query) || !!item.relativePath?.toLowerCase().includes(query));
+  }
+
+  function updateVisibility(row: Row, node: HTMLElement) {
+    node.hidden = !matches(row);
+    if (node.hidden) return;
+    visible++;
+    if (!eligible(row)) return;
+    eligibleCount++;
+    if (row.checked) count++;
+  }
+
+  function filterRows() {
+    visible = count = eligibleCount = 0;
+    for (const [row, view] of rowNodes) updateVisibility(row, view.node);
+    list.scrollTop = 0;
+    hideFeedback();
+    updateBatchControls();
+  }
+
+  const scripts = doc.createElement('details');
+  scripts.className = 'scripts';
+  const summary = doc.createElement('summary');
+  language.label(summary, '导出批量脚本');
+  const formats = doc.createElement('div');
+  formats.className = 'script-formats';
+  const saveScript = doc.createElement('input');
+  saveScript.type = 'checkbox';
+  saveScript.onchange = hideFeedback;
+  const saveLabel = doc.createElement('label');
+  saveLabel.append(saveScript, '保存为文件');
+  language.label(saveLabel.lastChild!, '保存为文件');
+  const scriptButtons = (['aria2c', 'bash', 'powershell'] as const).map(format => {
+    const label = { aria2c: 'aria2c -i', bash: 'Bash', powershell: 'PowerShell' }[format];
+    const node = button(label, () => run(() => exportScript(selected().map(row => row.item.id), format, saveScript.checked)));
+    node.dataset.format = format;
+    formats.append(node);
+    return node;
+  });
+  formats.append(saveLabel);
+  scripts.append(summary, formats);
+
   const allLabel = doc.createElement('label');
   const all = doc.createElement('input');
   all.type = 'checkbox';
   allLabel.append(all, '全选');
-  all.onchange = () => {
-    checkIncoming = all.checked;
+  language.label(allLabel.lastChild!, '全选');
+  all.onchange = () => toggleRows(all.checked);
+  function toggleRows(checked?: boolean) {
+    if (!query && !extension && checked !== undefined) checkIncoming = checked;
     for (const [row, view] of rowNodes) {
-      if (!eligible(row) || row.checked === checkIncoming) continue;
-      row.checked = checkIncoming;
+      if (view.node.hidden || !eligible(row) || row.checked === checked) continue;
+      row.checked = !row.checked;
       view.check!.checked = row.checked;
       view.node.dataset.checked = String(row.checked);
+      count += row.checked ? 1 : -1;
     }
-    count = checkIncoming ? eligibleCount : 0;
     hideFeedback();
     updateBatchControls();
-  };
+  }
   const batchCount = doc.createElement('span');
   batchCount.className = 'batch-count';
   const list = doc.createElement('ul');
@@ -647,7 +762,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   const progressText = doc.createElement('span');
   progressText.setAttribute('role', 'status');
   const progressBar = doc.createElement('progress');
-  progressBar.setAttribute('aria-label', '获取直链进度');
+  language.bind(progressBar, () => progressBar.setAttribute('aria-label', t('获取直链进度')));
   const pause = button('暂停解析', () => {
     paused = !paused;
     renderProgress();
@@ -658,7 +773,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   });
   const stop = button('停止解析', () => stopResolution(true));
   resolution.append(progressText, progressBar, pause, stop);
-  dialog.append(title, mode, resolution, prerequisites, list, batchBar);
+  dialog.append(title, mode, resolution, prerequisites, filters, noMatches, list, scripts, batchBar);
 
   if (route.provider === 'aliyun' && route.mode === 'share') {
     const pending = button('待清理副本', () => run(async () => {
@@ -725,7 +840,10 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
 
   function resetRows() {
     rowsById.clear();
-    eligibleCount = count = 0;
+    visible = eligibleCount = count = 0;
+    chips.clear();
+    extensions.replaceChildren();
+    chip('');
     needsAuth = false;
     transfers = [];
     copies = [];
@@ -736,7 +854,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     if (!(check instanceof HTMLInputElement) || check.type !== 'checkbox') return;
     const node = check.parentElement!;
     const row = rowsById.get(node.dataset.row!);
-    if (!row || !eligible(row) || row.checked === check.checked) return;
+    if (!row || node.hidden || !eligible(row) || row.checked === check.checked) return;
     row.checked = check.checked;
     count += row.checked ? 1 : -1;
     node.dataset.checked = String(row.checked);
@@ -747,11 +865,17 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   function renderProgress() {
     resolution.hidden = !progress;
     if (!progress) return;
-    const label = paused ? '已暂停' : '已解析';
-    progressText.textContent = label + ' ' + progress.offset + ' / ' + progress.total;
-    progressBar.max = progress.total;
-    progressBar.value = progress.offset;
-    pause.textContent = paused ? '继续解析' : '暂停解析';
+    const listing = progress.listingDone === false || progress.totalKnown === false;
+    language.bind(progressText, () => {
+      if (progress) progressText.textContent = t(paused ? '已暂停' : '已解析') + ' ' + progress.offset +
+        (listing ? ' · ' + t('正在列出文件夹…') : ' / ' + progress.total);
+    });
+    if (listing) progressBar.removeAttribute('value');
+    else {
+      progressBar.max = progress.total;
+      progressBar.value = progress.offset;
+    }
+    language.label(pause, paused ? '继续解析' : '暂停解析');
   }
 
   function stopResolution(showStatus = false) {
@@ -764,7 +888,11 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     if (!previous) return;
     void send({ type: 'resolve.stop', id: previous.id }).catch(() => undefined);
     if (showStatus) {
-      progressText.textContent = '已停止解析，保留前 ' + previous.offset + ' / ' + previous.total + ' 项';
+      const total = previous.listingDone === false || previous.totalKnown === false ? '' : ' / ' + previous.total;
+      language.bind(progressText, () => {
+        progressText.textContent = language.en ? 'Stopped. Kept ' + previous.offset + total :
+          '已停止解析，保留前 ' + previous.offset + total + ' 项';
+      });
       resolution.hidden = false;
       progressBar.hidden = pause.hidden = stop.hidden = true;
     }
@@ -791,16 +919,16 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       const reply = await send({ type: 'resolve.next', id: current.id, offset: current.offset });
       if (current !== progress || !active || !dialog.open) return;
       if (!reply.ok && reply.retryable) {
-        pauseForRetry(reply.error + ' 点击“继续解析”重试。');
+        pauseForRetry(t(reply.error) + (language.en ? ' Click Resume to retry.' : ' 点击“继续解析”重试。'));
         return;
       }
-      if (!reply.ok || !reply.rows?.length) {
+      if (!reply.ok || (!reply.rows?.length && !reply.progress)) {
         stopResolution(true);
         report(reply.ok ? '未收到后续文件。' : reply.error, 'error');
         return;
       }
       const start = batchRows.length;
-      batchRows.push(...reply.rows.map((item) => ({ item, checked: checkIncoming })));
+      batchRows.push(...(reply.rows ?? []).map((item) => ({ item, checked: checkIncoming })));
       progress = reply.progress;
       if (!progress) void send({ type: 'resolve.stop', id: current.id }).catch(() => undefined);
       renderProgress();
@@ -873,7 +1001,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     else delete feedback.dataset.tone;
     manualCopy.hidden = true;
     manualCopy.value = '';
-    status.textContent = message;
+    language.label(status, message);
     status.dataset.tone = tone;
     status.toggleAttribute('data-loading', loading);
     dismiss.hidden = loading;
@@ -890,7 +1018,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     } catch {
       if (!active) return;
       if (feedback.hidden) report('无法打开 LinkSwift 设置。', 'error', [openSettingsAction]);
-      else status.textContent += ' 无法打开 LinkSwift 设置。';
+      else status.textContent += ' ' + t('无法打开 LinkSwift 设置。');
     }
   }
 
@@ -911,22 +1039,26 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   }
 
   function selected() {
-    return batchRows.filter((row) => row.checked && eligible(row));
+    return batchRows.filter((row) => row.checked && eligible(row) && matches(row));
   }
 
   function updateBatchControls() {
     all.checked = count > 0 && count === eligibleCount;
     all.indeterminate = count > 0 && count < eligibleCount;
-    all.disabled = running || !eligibleCount;
+    all.disabled = invert.disabled = running || !eligibleCount;
+    saveScript.disabled = running;
+    for (const button of scriptButtons) button.disabled = running || !count;
+    noMatches.hidden = !batchRows.length || visible > 0;
+    list.hidden = !visible;
     download.disabled = running || !count;
-    batchCount.textContent = `已选 ${count} / ${eligibleCount}`;
+    batchCount.textContent = `${t('已选')} ${count} / ${eligibleCount}`;
     batchCount.hidden = batchRows.length === 0;
     const { target, mode } = plan;
     const [name, label] = target === 'engine' ? ['Go 下载引擎', '批量下载'] :
       target === 'browser' ? ['浏览器', '用浏览器下载所选文件'] :
-        target === 'copy' ? ['复制直链', '批量复制直链'] : [rpcNames[target], '全部推送至 ' + rpcNames[target]];
-    modeText.textContent = mode === 'auto' ? '自动 · ' + name : name;
-    download.textContent = label;
+        target === 'copy' ? ['复制直链', '批量复制直链'] : [rpcNames[target], t('全部推送至') + ' ' + rpcNames[target]];
+    modeText.textContent = (mode === 'auto' ? t('自动') + ' · ' : '') + t(name);
+    download.textContent = t(label);
     if (controlsBusy === running) return;
     controlsBusy = running;
     for (const control of prerequisites.querySelectorAll('button')) control.disabled = running;
@@ -940,8 +1072,9 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   }
 
   function renderBatch(appendFrom = 0) {
-    mode.hidden = batchBar.hidden = cleanupView;
-    heading.textContent = cleanupView ? `待清理副本（${batchRows.length} 个文件）` : `批量下载（${batchRows.length} 个文件）`;
+    mode.hidden = filters.hidden = scripts.hidden = batchBar.hidden = cleanupView;
+    const title = t(cleanupView ? '待清理副本' : '批量下载');
+    heading.textContent = language.en ? `${title} (${batchRows.length} files)` : `${title}（${batchRows.length} 个文件）`;
     const hadAuth = needsAuth;
     const hadTransfers = transfers.length > 0;
     const hadCopies = copies.length > 0;
@@ -949,13 +1082,14 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     for (let index = appendFrom; index < batchRows.length; index++) {
       const row = batchRows[index];
       rowsById.set(row.item.id, row);
-      if (eligible(row)) {
-        eligibleCount++;
-        if (row.checked) count++;
-      }
+      chip(suffix(row.item));
       if (row.item.error === 'AUTH_REQUIRED') needsAuth = true;
       if (row.item.error === 'SHARE_SAVE_REQUIRED') transfers.push(row);
       if (row.item.tempSaved) copies.push(row);
+    }
+    if (extension && !chips.has(extension)) {
+      extension = '';
+      chips.get('')!.setAttribute('aria-pressed', 'true');
     }
     if (!appendFrom) prerequisites.replaceChildren();
     if (needsAuth && (!appendFrom || !hadAuth)) {
@@ -985,6 +1119,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     for (let index = appendFrom; index < batchRows.length; index++) {
       const row = batchRows[index];
       const { node } = syncRow(row);
+      updateVisibility(row, node);
       if (appendFrom || index === list.childElementCount) list.append(node);
       else if (list.children[index] !== node) list.insertBefore(node, list.children[index] ?? null);
     }
@@ -1000,7 +1135,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     const check = !item.error && !item.cleanupOnly ? doc.createElement('input') : null;
     if (check) {
       check.type = 'checkbox';
-      check.setAttribute('aria-label', '选择 ' + item.name);
+      language.bind(check, () => check.setAttribute('aria-label', t('选择') + ' ' + item.name));
       node.append(check);
     }
     const label = doc.createElement('span');
@@ -1013,9 +1148,25 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       path.textContent = item.relativePath;
       label.append(path);
     }
+    const info = doc.createElement('span');
+    info.className = 'file-info';
+    info.append(label);
+    const hash = item.expectedHash ?? (item.sha256 ? { algorithm: 'sha256', value: item.sha256 } : undefined);
+    if (item.size != null || hash) {
+      const meta = doc.createElement('small');
+      if (item.size != null) meta.append(formatBytes(Number(item.size)));
+      if (hash) {
+        const badge = doc.createElement('span');
+        badge.className = 'hash';
+        badge.title = hash.value;
+        badge.textContent = hashNames[hash.algorithm] + ' ' + hash.value.slice(0, 8) + '…';
+        meta.append(' ', badge);
+      }
+      info.append(meta);
+    }
     const result = doc.createElement('span');
     result.className = 'row-result';
-    node.append(label, result);
+    node.append(info, result);
     const actions = doc.createElement('div');
     actions.className = 'actions';
     const buttons: HTMLButtonElement[] = [];
@@ -1023,7 +1174,10 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       const action = cliAction(row, true);
       const cli = button(action.label, action.run);
       cli.dataset.action = 'copy-cli';
-      cli.title = '复制 ' + item.name + ' 的下载命令';
+      language.bind(cli, () => {
+        cli.textContent = t(action.label);
+        cli.title = language.en ? 'Copy download command for ' + item.name : '复制 ' + item.name + ' 的下载命令';
+      });
       buttons.push(cli);
     }
     if (item.error === 'SHARE_SAVE_REQUIRED' || (item.error && item.tempSaved)) {
@@ -1053,7 +1207,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     }
     const text = row.result ?? (item.error ? adapterErrors[item.error] :
       item.requiredHeaders?.length ? '需下载请求头' : '');
-    if (result.textContent !== text) result.textContent = text;
+    if (result.textContent !== t(text)) result.textContent = t(text);
     const tone = failed ? 'error' : row.done ? 'success' : undefined;
     if (result.dataset.tone !== tone) {
       if (tone) result.dataset.tone = tone;
@@ -1076,7 +1230,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   }
 
   function setRowResult(row: Row, text: string, done: boolean) {
-    if (done && eligible(row)) {
+    if (done && eligible(row) && matches(row)) {
       eligibleCount--;
       if (row.checked) count--;
     }
@@ -1096,7 +1250,9 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     watchClose(++dialogSession);
     rowNodes.clear();
     list.replaceChildren();
-    cleanupView = items.every((item) => item.cleanupOnly);
+    extension = query = search.value = '';
+    saveScript.checked = scripts.open = false;
+    cleanupView = items.length > 0 && items.every((item) => item.cleanupOnly);
     batchRows = items.map((item) => ({ item, checked: true }));
     plan = downloadPlan ?? { mode: 'auto', target: 'engine' };
     hideFeedback();
@@ -1117,6 +1273,12 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       else if (reply.selectionErrors?.length) {
         const rows = reply.rows ?? [];
         if (rows.length) showBatch(rows, reply.downloadPlan, reply.progress);
+        if (language.en) {
+          const errors = reply.selectionErrors.slice(0, 3).map(({ index, field }) =>
+            'Item ' + (index + 1) + (field === 'id' ? ' has an invalid ID' : ' has an invalid name'));
+          report(reply.selectionErrors.length + ' invalid selections. ' + errors.join('. '), 'error');
+          return;
+        }
         const invalid = reply.selectionErrors.map(({ index, field }) =>
           '第 ' + (index + 1) + ' 项' + (field === 'id' ? '文件标识无效' : '文件名无效'));
         const total = reply.selectionCount === undefined ? '' : '所选 ' + reply.selectionCount + ' 项中，';
@@ -1145,7 +1307,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       if (item.error === 'SHARE_SAVE_REQUIRED' || item.tempSaved) {
         actions.unshift({ label: item.tempSaved ? '重新获取直链' : '转存并下载', run: () => run(() => transfer([row], false)) });
       }
-      report(`${item.name}：${adapterErrors[item.error]}`, 'error', actions);
+      report(item.name + (language.en ? ': ' : '：') + t(adapterErrors[item.error]), 'error', actions);
       return;
     }
     plan = downloadPlan ?? { mode: 'auto', target: 'engine' };
@@ -1158,6 +1320,44 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       label: batch ? '清理全部临时转存' : '清理临时转存',
       run: () => run(() => cleanup(copies, batch)),
     }] : [];
+  }
+
+  async function exportScript(rowIds: string[], format: BatchFormat, save: boolean, confirmed = false) {
+    const session = dialogSession;
+    const parts: string[] = [];
+    // The worker accepts up to 1,000 IDs. Do not write anything until every group is cleared.
+    for (let i = 0; i < rowIds.length; i += 1000) {
+      const reply = await send({ type: 'cli.batchExport', rowIds: rowIds.slice(i, i + 1000), format,
+        ...(confirmed ? { confirmed: true } : {}) });
+      if (!active || session !== dialogSession || !dialog.open) return;
+      if (reply.ok && reply.sensitive) {
+        report(save ? '脚本包含 Cookie 或访问令牌，下载后会以明文保存。请勿分享。' :
+          '脚本包含 Cookie 或访问令牌，可能留在剪贴板和终端历史中。请勿分享。', '', [
+          { label: save ? '确认下载脚本' : '确认复制脚本', run: () => run(() => exportScript(rowIds, format, save, true)) },
+          { label: '取消', run: hideFeedback },
+        ]);
+        return;
+      }
+      if (!reply.ok || !reply.copy) {
+        report(reply.ok ? '未收到批量脚本。' : reply.error, 'error');
+        return;
+      }
+      parts.push(reply.copy);
+    }
+    const script = parts.join('');
+    if (save) {
+      const ext = { aria2c: 'txt', bash: 'sh', powershell: 'ps1' }[format];
+      downloadText(doc, 'linkswift.' + ext, script);
+      report('已开始下载。', 'success');
+      return;
+    }
+    const copied = await writeClipboard(shadow, script);
+    if (!active || session !== dialogSession || !dialog.open) return;
+    if (copied) report('已复制批量脚本。', 'success');
+    else {
+      report('无法写入剪贴板，请手动复制脚本。', 'error');
+      showManualCopy(script, '批量脚本', true);
+    }
   }
 
   function cliAction(row: Row, batch: boolean, confirmed = false): Action {
@@ -1178,7 +1378,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       }
       const copied = await writeClipboard(shadow, reply.copy);
       if (!active || session !== dialogSession) return;
-      if (copied) report('已复制下载命令：' + row.item.name, 'success', actions);
+      if (copied) report((language.en ? 'Command copied: ' : '已复制下载命令：') + row.item.name, 'success', actions);
       else {
         report('无法写入剪贴板，请手动复制下载命令。', 'error', actions);
         showManualCopy(reply.copy, '下载命令', true);
@@ -1187,7 +1387,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   }
 
   function showManualCopy(value: string, label: string, focus: boolean) {
-    manualCopy.setAttribute('aria-label', label);
+    language.bind(manualCopy, () => manualCopy.setAttribute('aria-label', t(label)));
     manualCopy.hidden = false;
     manualCopy.value = value;
     if (focus) {
@@ -1221,6 +1421,10 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     }) };
   }
 
+  function fileCount(n: number) {
+    return language.en ? n + (n === 1 ? ' file' : ' files') : n + ' 个文件';
+  }
+
   async function copy(entries: Row[], batch: boolean, links: DirectLinks, automatic = false, failureNote = '') {
     if (links.sensitive) {
       report('直链包含访问令牌，复制后可能留在剪贴板历史中。请勿分享。', '', [
@@ -1233,13 +1437,13 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     const copied = await writeClipboard(shadow, links.copy);
     if (!active || (batch && session !== dialogSession)) return;
     const actions = batch ? [] : [cliAction(entries[0], false), ...cleanupAction(entries, false)];
-    const note = links.requiresHeaders ? '（下载需要额外请求头或 Cookie）' : '';
+    const note = !links.requiresHeaders ? '' : language.en ? ' (requires headers or cookies)' : '（下载需要额外请求头或 Cookie）';
     if (copied) {
       const label = automatic ? '已自动复制下载链接' : '已复制下载链接';
-      const detail = batch ? `${entries.length} 个文件` : entries[0].item.name;
-      report(`${label}：${detail}${note}${failureNote}`, failureNote ? 'error' : 'success', actions);
+      const detail = batch ? fileCount(entries.length) : entries[0].item.name;
+      report(t(label) + (language.en ? ': ' : '：') + detail + note + failureNote, failureNote ? 'error' : 'success', actions);
     } else {
-      report('无法写入剪贴板，请点击复制直链。' + note, 'error', [copyAction(entries, batch, links, false, failureNote), ...actions]);
+      report((language.en ? 'Clipboard unavailable. Click Copy links.' : '无法写入剪贴板，请点击复制直链。') + note, 'error', [copyAction(entries, batch, links, false, failureNote), ...actions]);
       showManualCopy(links.copy, '下载链接', !automatic);
     }
   }
@@ -1258,7 +1462,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     const actions: Action[] = [];
     let note = '';
     if (failed.size) {
-      note = `，${failed.size} 个失败。 ${[...new Set(failed.values())].join(' ')}`;
+      note = (language.en ? `, ${failed.size} failed. ` : `，${failed.size} 个失败。 `) + [...new Set(failed.values())].map(t).join(' ');
       if (batch) for (const row of entries) {
         const error = failed.get(row.item.id);
         if (error) setRowResult(row, error, false);
@@ -1270,7 +1474,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       if (!batch) {
         const name = plan.target === 'engine' ? 'Go 下载引擎' : plan.target === 'browser' ? '浏览器' :
           plan.target === 'copy' ? '复制直链' : rpcNames[plan.target];
-        actions.push({ label: '确认使用' + name, run: () => run(() => execute(entries, false)) });
+        actions.push({ label: (language.en ? 'Use ' : '确认使用') + t(name), run: () => run(() => execute(entries, false)) });
       }
     }
     if (reply.needsConfirmation && available.length) {
@@ -1280,8 +1484,8 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     if (copyable.length) actions.push(copyAction(copyable, batch, reply.links, false, note));
     actions.push(openSettingsAction);
     if (!batch) actions.push(cliAction(entries[0], false), ...cleanupAction(entries, false));
-    const detail = note ? ` 可复制 ${copyable.length} 个文件${note}` : '';
-    return { message: reply.error + detail, actions };
+    const detail = note ? (language.en ? ' Can copy ' : ' 可复制 ') + fileCount(copyable.length) + note : '';
+    return { message: t(reply.error) + detail, actions };
   }
 
   async function execute(entries: Row[], batch: boolean, options: DownloadOptions = {}) {
@@ -1333,7 +1537,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       if (outcome.links) links.push(outcome.links);
       else if (failed.size) allFailuresLinked = false;
       success = target === 'engine' ? '已加入下载队列' :
-        target === 'browser' ? '已交给浏览器下载' : '已推送至 ' + rpcNames[target];
+        target === 'browser' ? '已交给浏览器下载' : t('已推送至') + ' ' + rpcNames[target];
       for (const row of group) {
         const id = row.item.id;
         const error = failed.get(id);
@@ -1363,17 +1567,17 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     }
     const actions: Action[] = [];
     const failedCount = failures.length + (browserFailures?.size ?? 0);
-    const detail = batch ? `${succeeded} 个文件` : entries[0].item.name;
-    let message = `${success}：${detail}`;
+    const detail = batch ? fileCount(succeeded) : entries[0].item.name;
+    let message = t(success) + (language.en ? ': ' : '：') + detail;
     if (duplicates.length) {
-      const note = `${duplicates.length} 个重复任务已在下载队列中`;
-      message = batch ? message + '，' + note : note;
+      const note = language.en ? `${duplicates.length} already queued` : `${duplicates.length} 个重复任务已在下载队列中`;
+      message = batch ? message + (language.en ? ', ' : '，') + note : note;
       actions.push({ label: '确认重复下载', run: () => run(() =>
         execute(duplicates, batch, { selectionId, allowDuplicate: true })) });
     }
     if (failedCount) {
-      const reason = [...errors].join(' ');
-      message = batch ? `${message}，${failedCount} 个失败。 ${reason}` : reason;
+      const reason = [...errors].map(t).join(' ');
+      message = batch ? message + (language.en ? `, ${failedCount} failed. ` : `，${failedCount} 个失败。 `) + reason : reason;
     }
     if (failures.length && !interruption) {
       actions.push(copyAction(failures, batch, allFailuresLinked ? combined : undefined));
@@ -1384,7 +1588,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     }
     if (!batch) actions.push(cliAction(entries[0], false), ...cleanupAction(entries, false));
     if (interruption) {
-      message += ' 后续批次已停止。' + interruption.message;
+      message += (language.en ? ' Further batches stopped. ' : ' 后续批次已停止。') + interruption.message;
       actions.push(...interruption.actions);
     }
     report(message, failedCount || duplicates.length || interruption ? 'error' : 'success', actions);
@@ -1420,7 +1624,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       }
     }
     renderBatch();
-    report(errors.size ? [...errors].join(' ') : '已转存并获取直链。', errors.size ? 'error' : 'success');
+    report(errors.size ? [...errors].map(t).join(' ') : '已转存并获取直链。', errors.size ? 'error' : 'success');
   }
 
   async function cleanup(entries: Row[], batch: boolean) {
@@ -1438,7 +1642,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       }
     }
     if (batch) renderBatch();
-    report(errors.size ? [...errors].join(' ') : '转存副本已移至回收站。', errors.size ? 'error' : 'success',
+    report(errors.size ? [...errors].map(t).join(' ') : '转存副本已移至回收站。', errors.size ? 'error' : 'success',
       batch ? [] : cleanupAction(failed, false));
   }
 
@@ -1447,6 +1651,23 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     if (message.ok) report('授权完成，请重新解析所选文件。', 'success', [{ label: '重新解析', run: () => run(load) }]);
     else report('授权校验失败，请重试。', 'error', [authorize]);
   }
+  function applyLocale(value: unknown) {
+    const locale = value && typeof value === 'object' && 'locale' in value && value.locale === 'en' ? 'en' : 'zh-CN';
+    if (!active || !language.setLocale(locale, root)) return;
+    host.lang = locale;
+    if (dialog.open) renderBatch();
+  }
+  let changed = false;
+  function onStorageChange(changes: Record<string, chrome.storage.StorageChange>, area: string) {
+    if (area !== 'local' || !changes[settingsKey]) return;
+    changed = true;
+    applyLocale(changes[settingsKey].newValue);
+  }
+  const storage = typeof chrome !== 'undefined' ? chrome.storage : undefined;
+  storage?.onChanged?.addListener(onStorageChange);
+  void storage?.local?.get(settingsKey).then(data => {
+    if (!changed) applyLocale(data[settingsKey]);
+  }).catch(() => undefined);
   const runtime = typeof chrome !== 'undefined' ? chrome.runtime : undefined;
   runtime?.onMessage?.addListener(authorizationResult);
   anchor[route.placement](host);
@@ -1454,6 +1675,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
     active = false;
     stopResolution();
     runtime?.onMessage?.removeListener(authorizationResult);
+    storage?.onChanged?.removeListener(onStorageChange);
     clearTimeout(feedbackTimer);
     if (dialog.open) dialog.close();
     host.remove();
