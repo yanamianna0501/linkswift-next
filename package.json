@@ -16,6 +16,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "typecheck:scripts": "tsc -p tsconfig.scripts.json",
     "lint": "eslint . --max-warnings=0",
+    "test": "npm run test:unit && npm run test:scripts",
     "test:unit": "vitest run",
     "test:scripts": "node --test engine/scripts/build.test.mjs scripts/build-release-bundle.test.mjs",
     "verify": "npm run typecheck && npm run typecheck:scripts && npm run lint && npm run test:unit && npm run test:scripts && go -C engine test ./...",

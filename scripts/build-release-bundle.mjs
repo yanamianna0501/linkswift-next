@@ -45,26 +45,33 @@ export function renderReadme(target) {
   const platform = { darwin: 'macOS', linux: 'Linux', windows: 'Windows' }[os];
   const windows = os === 'windows';
   const instructions = windows ? [
-    '3. 双击 install-host.bat，粘贴扩展 ID 并回车。默认合并已有授权。',
-    '   也可在解压目录的命令提示符中运行 install-host.bat EXTENSION_ID -Browsers chrome,edge,brave。',
-    '   请将 EXTENSION_ID 替换为刚复制的 ID。',
+    '3. 双击 install-host.bat，自动识别扩展 ID 并注册引擎。',
   ] : [
-    '3. 在解压目录打开终端，将 EXTENSION_ID 替换为刚复制的 ID，然后运行以下命令。',
-    '   chmod +x engine/bin/linkswift-host engine/scripts/install-host.sh',
-    '   ./engine/scripts/install-host.sh --browser chrome EXTENSION_ID',
-    '   可将 chrome 换成 chromium、edge、brave' + (os === 'darwin' ? '、ego（ego lite）' : '') + ' 或 all。',
-    os === 'darwin' ? '   引擎将复制到 ~/Library/Application Support/LinkSwift/bin。'
-      : '   引擎从解压目录中的 engine/bin 直接运行，请保留该目录。',
-    '   合并已有授权时需要 Node.js。',
+    '3. 在解压目录打开终端，运行以下命令，自动识别扩展 ID 并注册引擎。',
+    '   ./engine/scripts/install-host.sh',
+  ];
+  const options = windows ? [
+    '引擎默认复制到 %LOCALAPPDATA%\\LinkSwift\\bin\\linkswift-host.exe。使用 -InPlace 可从解压目录运行。',
+    '默认合并已有授权。可在命令提示符中指定 ID 和浏览器，或追加 -ReplaceOrigins 替换授权。',
+    '  install-host.bat EXTENSION_ID -Browsers chrome,edge,brave',
+  ] : [
+    os === 'darwin' ? '引擎将复制到 ~/Library/Application Support/LinkSwift/bin/。'
+      : '引擎从解压目录中的 engine/bin/ 直接运行，请保留该目录。',
+    '自动识别使用 jq 或 Python 3。也可指定 ID 和浏览器（chrome、chromium、edge、brave、ego（ego lite）或 all）。',
+    '  ./engine/scripts/install-host.sh --browser chrome EXTENSION_ID',
+    '如遇执行权限错误，先运行 chmod +x engine/bin/linkswift-host engine/scripts/install-host.sh',
   ];
   return (windows ? '\uFEFF' : '') + [
     `LinkSwift Next · ${platform} ${arch} 快速安装`, '',
-    '1. 将压缩包完整解压到固定目录。下载引擎已预编译。',
-    '2. 打开浏览器的扩展管理页（chrome://extensions、edge://extensions 或 brave://extensions）。',
-    '   开启开发者模式，点击“加载已解压的扩展程序”，选择 extension 文件夹并复制扩展 ID。',
+    '1. 完整解压到固定目录。包内含预编译引擎，无需安装 Go 或 Node.js。',
+    '2. 打开 chrome://extensions、edge://extensions 或 brave://extensions，开启开发者模式。',
+    '   点击“加载已解压的扩展程序”，选择包内的 extension/ 文件夹。',
     ...instructions,
-    '4. 在 LinkSwift 中打开“安装下载引擎”，点击“重新检测连接”。',
-    '   移动目录后请重新加载扩展，并用当前 ID 重新注册引擎。', '',
+    '   在 LinkSwift → 安装下载引擎 中点击“重新检测连接”。', '',
+    '识别到多个 ID 时按编号选择。未找到时，按提示输入扩展管理页上的 32 位 ID。',
+    '请保留 extension/ 目录。移动后请重新加载扩展并重新注册引擎。', '',
+    ...options,
+    '命令中的 EXTENSION_ID 请替换为实际扩展 ID。', '',
   ].join(windows ? '\r\n' : '\n');
 }
 

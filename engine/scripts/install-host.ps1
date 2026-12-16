@@ -1,20 +1,18 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory, Position = 0)]
+    [Parameter(Position = 0)]
     [string]$ExtensionId,
 
     [Alias('Browser')]
     [string[]]$Browsers = @('all'),
 
-    [switch]$ReplaceOrigins
+    [switch]$ReplaceOrigins,
+    [switch]$InPlace
 )
 
 $ErrorActionPreference = 'Stop'
 
-if ($ExtensionId -cnotmatch '\A[a-p]{32}\z') {
-    throw 'Extension ID must contain exactly 32 lowercase letters from a through p.'
-}
-
+$idPattern = '\A[a-p]{32}\z'
 $hostName = 'org.linkswift.engine'
 $hostBinary = Join-Path (Split-Path -Parent $PSScriptRoot) 'bin\linkswift-host.exe'
 if (-not (Test-Path -LiteralPath $hostBinary -PathType Leaf)) {
@@ -42,6 +40,93 @@ foreach ($item in ($Browsers -split ',')) {
     }
 }
 if (-not $targets.Count) { throw 'Select at least one browser.' }
+
+function Find-ExtensionIds {
+    $roots = @{
+        chrome = 'Google\Chrome\User Data'
+        chromium = 'Chromium\User Data'
+        edge = 'Microsoft\Edge\User Data'
+        brave = 'BraveSoftware\Brave-Browser\User Data'
+    }
+    $bundle = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    $extension = Join-Path $bundle 'extension'
+    # Windows PowerShell's ConvertFrom-Json rejects empty keys in real profiles.
+    $parser = $null
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        try {
+            Add-Type -AssemblyName System.Web.Extensions
+            $parser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+            $parser.MaxJsonLength = [int]::MaxValue
+        } catch {
+            Write-Warning 'Profile scanning unavailable. Enter the ID manually.'
+            return @{}
+        }
+    }
+    $found = @{}
+    foreach ($browser in $targets) {
+        $root = Join-Path $env:LOCALAPPDATA $roots[$browser]
+        foreach ($profile in (Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
+            foreach ($file in 'Preferences', 'Secure Preferences') {
+                $path = Join-Path $profile.FullName $file
+                if (-not [IO.File]::Exists($path)) { continue }
+                try {
+                    $text = [IO.File]::ReadAllText($path)
+                    if ($parser) {
+                        $prefs = $parser.DeserializeObject($text)
+                    } else {
+                        $prefs = ConvertFrom-Json -InputObject $text -AsHashtable
+                    }
+                    $settings = $prefs.extensions.settings
+                    if ($settings -isnot [Collections.IDictionary]) { continue }
+                    foreach ($id in $settings.Keys) {
+                        if ($id -cnotmatch $idPattern) { continue }
+                        $entry = $settings[$id]
+                        if ($entry -isnot [Collections.IDictionary]) { continue }
+                        # Chromium marks unpacked and command-line loads as locations 4 and 8.
+                        if ($null -ne $entry.location -and $entry.location -notin 4, 8) { continue }
+                        $match = $entry.manifest.name -in 'LinkSwift', 'LinkSwift Next' -or
+                                 $entry.name -in 'LinkSwift', 'LinkSwift Next'
+                        if (!$match -and $entry.path -is [string] -and [IO.Path]::IsPathRooted($entry.path)) {
+                            try { $match = [IO.Path]::GetFullPath($entry.path).TrimEnd('\') -eq $extension }
+                            catch { continue }
+                        }
+                        if ($match -and !$found.ContainsKey($id)) {
+                            $found[$id] = "$browser / $($profile.Name)"
+                        }
+                    }
+                } catch {
+                    # A locked or malformed profile must not hide other profiles.
+                    Write-Verbose "Skipping $path"
+                }
+            }
+        }
+    }
+    return $found
+}
+
+if (!$PSBoundParameters.ContainsKey('ExtensionId')) {
+    $found = Find-ExtensionIds
+    $ids = @($found.Keys | Sort-Object)
+    if ($ids.Count -eq 1) {
+        $ExtensionId = $ids[0]
+        Write-Host "Detected LinkSwift $ExtensionId ($($found[$ExtensionId]))"
+    } elseif ($ids.Count -gt 1) {
+        Write-Host 'Multiple LinkSwift extensions found:'
+        for ($i = 0; $i -lt $ids.Count; $i++) {
+            Write-Host "$($i + 1). $($ids[$i]) ($($found[$ids[$i]]))"
+        }
+        $choice = Read-Host 'Select a number'
+        if ($choice -notmatch '^[1-9][0-9]{0,8}$' -or [int]$choice -gt $ids.Count) {
+            throw 'Invalid selection. Registration cancelled.'
+        }
+        $ExtensionId = $ids[[int]$choice - 1]
+    } else {
+        $ExtensionId = Read-Host 'No LinkSwift extension found. Enter its 32-letter ID from the extensions page'
+    }
+}
+if ($ExtensionId -cnotmatch $idPattern) {
+    throw 'Extension ID must contain exactly 32 lowercase letters from a through p.'
+}
 
 function Register-HostForBrowser([string]$selected) {
     $manifestDir = Join-Path $env:LOCALAPPDATA "LinkSwift\NativeMessagingHosts\$selected"
@@ -123,15 +208,54 @@ function Register-HostForBrowser([string]$selected) {
     }
 }
 
-$failures = @()
-foreach ($selected in $targets) {
-    try {
-        Register-HostForBrowser $selected
-    } catch {
-        $failures += $selected
-        Write-Warning "Registration failed for $selected. $($_.Exception.Message)"
+$installed = Join-Path $env:LOCALAPPDATA 'LinkSwift\bin\linkswift-host.exe'
+$stage = "$installed.$([Guid]::NewGuid()).tmp"
+$saved = "$stage.bak"
+$copied = $false
+$registered = 0
+try {
+    if (!$InPlace -and $hostBinary -ne $installed) {
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $installed))
+        $hadBinary = [IO.File]::Exists($installed)
+        # Re-registering an identical running host needs no executable replacement.
+        if (!$hadBinary -or (Get-FileHash -LiteralPath $hostBinary).Hash -ne (Get-FileHash -LiteralPath $installed).Hash) {
+            try {
+                [IO.File]::Copy($hostBinary, $stage)
+                if ($hadBinary) {
+                    [IO.File]::Replace($stage, $installed, $saved)
+                } else {
+                    [IO.File]::Move($stage, $installed)
+                }
+            } catch {
+                throw "Cannot install $installed. Close any running LinkSwift host and retry. $($_.Exception.Message)"
+            }
+            $copied = $true
+        }
+        $hostBinary = $installed
     }
-}
-if ($failures.Count) {
-    throw "Registration incomplete for $($failures -join ', '). Re-run the installer to retry."
+    $failures = @()
+    foreach ($selected in $targets) {
+        try {
+            Register-HostForBrowser $selected
+            $registered++
+        } catch {
+            $failures += $selected
+            Write-Warning "Registration failed for $selected. $($_.Exception.Message)"
+        }
+    }
+    if ($failures.Count) {
+        throw "Registration incomplete for $($failures -join ', '). Re-run the installer to retry."
+    }
+} finally {
+    if ($copied -and !$registered) {
+        if ($hadBinary) {
+            [IO.File]::Replace($saved, $installed, $stage)
+        } else {
+            [IO.File]::Delete($installed)
+        }
+    } elseif ($copied -and $hadBinary) {
+        # Successful registrations survive failures in other browsers.
+        [IO.File]::Delete($saved)
+    }
+    if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
 }

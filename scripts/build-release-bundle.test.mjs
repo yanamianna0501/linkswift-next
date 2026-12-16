@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -62,14 +62,39 @@ test('quickstarts describe the bundled installer, browser selection and host loc
   assert.match(mac, /macOS arm64/);
   assert.match(mac, /ego lite/);
   assert.match(linux, /Linux amd64/);
-  assert.doesNotMatch(linux, /ego lite/);
+  for (const readme of [mac, linux, windows]) {
+    assert.deepEqual(readme.match(/^\d\./gm), ['1.', '2.', '3.']);
+    assert.match(readme, /加载已解压的扩展程序.*extension\//);
+    assert.match(readme, /自动识别扩展 ID/);
+    assert.match(readme, /多个 ID.*编号.*未找到.*输入/);
+    assert.doesNotMatch(readme, /复制扩展 ID|粘贴扩展 ID/);
+  }
+  assert.match(mac, /Application Support\/LinkSwift\/bin/);
+  assert.match(linux, /engine\/bin/);
   for (const unix of [mac, linux]) {
     assert.match(unix, /\.\/engine\/scripts\/install-host\.sh --browser chrome EXTENSION_ID/);
+    assert.match(unix, /^ {3}\.\/engine\/scripts\/install-host\.sh$/m);
     assert.doesNotMatch(unix, /install-host\.bat/);
   }
-  assert.match(windows, /Windows amd64/);
+  assert.match(windows, /^\uFEFFLinkSwift Next · Windows amd64/);
+  assert.match(windows, /3\. 双击 install-host\.bat，自动识别扩展 ID/);
+  assert.match(windows, /%LOCALAPPDATA%\\LinkSwift\\bin\\linkswift-host\.exe.*-InPlace/);
+  assert.doesNotMatch(windows, /(?<!\r)\n/);
   assert.match(windows, /install-host\.bat .* -Browsers chrome,edge,brave/);
   assert.doesNotMatch(windows, /install-host\.sh/);
+});
+
+test('both quick starts link to Releases and name the four published archives', () => {
+  for (const [file, placeholder] of [['README.md', '<版本>'], ['README.en.md', '<version>']]) {
+    const doc = readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+    const quickStart = doc.split(/^## /m)[1];
+    assert.match(quickStart, /github\.com\/yanamianna0501\/linkswift-next\/releases\/latest/);
+    assert.doesNotMatch(doc, /dist-windows-bundle\.zip/);
+    for (const target of targets.filter(target => target !== 'linux-arm64')) {
+      const { archive } = planBundle(target, version, target);
+      assert.ok(quickStart.includes(archive.replace(version, placeholder)), file + ': ' + target);
+    }
+  }
 });
 
 for (const target of ['linux-amd64', 'windows-amd64']) {
@@ -89,7 +114,7 @@ for (const target of ['linux-amd64', 'windows-amd64']) {
     write('packages/extension/dist-live/assets/worker.js', 'worker');
     write(plan.sourceBinary, Buffer.from([0, 128, 255]));
     for (const file of ['install-host.sh', 'install-host.ps1', 'install-host.bat']) {
-      write('engine/scripts/' + file, file + '\n');
+      write('engine/scripts/' + file, readFileSync(new URL('../engine/scripts/' + file, import.meta.url)));
     }
     const script = 'scripts/build-release-bundle.mjs';
     mkdirSync(join(root, 'scripts'));
@@ -105,6 +130,14 @@ for (const target of ['linux-amd64', 'windows-amd64']) {
     const bundle = join(root, plan.name);
     const read = path => readFileSync(join(bundle, path));
     const actual = JSON.parse(read('bundle-manifest.json').toString());
+    assert.equal(read('README.txt').toString(), renderReadme(target));
+    if (plan.windows) {
+      const wrapper = read('install-host.bat').toString();
+      assert.match(wrapper, /powershell\.exe .* -File "%INSTALLER%" %\*/);
+      assert.doesNotMatch(wrapper, /set \/p/i);
+    } else if (process.platform !== 'win32') {
+      execFileSync('bash', ['-n', join(bundle, 'engine/scripts/install-host.sh')]);
+    }
     assert.equal(actual.target, target);
     assert.equal(actual.version, version);
     const paths = [plan.binary, ...plan.installers, 'extension/manifest.json', 'extension/assets/worker.js', 'README.txt'];
@@ -120,4 +153,76 @@ for (const target of ['linux-amd64', 'windows-amd64']) {
     assert.throws(() => execFileSync(process.execPath, args, { cwd: root, stdio: 'pipe' }), /live profile/);
     assert.deepEqual(readFileSync(archive), original);
   });
+}
+
+for (const [platform, parser] of [['Darwin', 'jq'], ['Linux', 'python3']]) {
+  test(`${platform} installer detects, deduplicates, selects and validates IDs with ${parser}`,
+    { skip: process.platform === 'win32' }, t => {
+      const command = name => execFileSync('sh', ['-c', 'command -v "$1"', 'sh', name], { encoding: 'utf8' }).trim();
+      if (spawnSync(parser, ['--version']).error) return t.skip(`${parser} unavailable`);
+      const root = realpathSync(mkdtempSync(join(tmpdir(), 'linkswift 测试 ')));
+      t.after(() => rmSync(root, { recursive: true, force: true }));
+      const write = (path, contents) => {
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, contents, { mode: 0o700 });
+      };
+      const bin = join(root, 'commands');
+      write(join(bin, 'uname'), '#!/bin/sh\necho ' + platform);
+      for (const tool of [parser, 'dirname', 'sort', 'mkdir', 'cp', 'mv', 'chmod', 'mktemp', 'cat', 'rm']) {
+        symlinkSync(command(tool), join(bin, tool));
+      }
+      const script = join(root, 'engine/scripts/install-host.sh');
+      write(script, readFileSync(new URL('../engine/scripts/install-host.sh', import.meta.url)));
+      write(join(root, 'engine/bin/linkswift-host'), '#!/bin/sh\nexit 1');
+      const extension = join(root, 'extension');
+      write(join(extension, 'manifest.json'), '{}');
+      const config = join(root, platform === 'Darwin' ? 'Library/Application Support' : '.config');
+      const chrome = join(config, platform === 'Darwin' ? 'Google/Chrome' : 'google-chrome');
+      const brave = join(config, 'BraveSoftware/Brave-Browser');
+      const ego = join(config, 'Citro Labs/ego lite');
+      const run = (args, input = '', status = 0) => {
+        const result = spawnSync(command('bash'), [script, ...args], {
+          encoding: 'utf8', input, env: { HOME: root, PATH: bin, XDG_CONFIG_HOME: config },
+        });
+        assert.equal(result.status, status, String(result.error ?? result.stderr));
+        return result.stderr;
+      };
+      const origins = dir => JSON.parse(readFileSync(join(dir, 'NativeMessagingHosts/org.linkswift.engine.json'), 'utf8')).allowed_origins;
+      const first = 'a'.repeat(32);
+      const second = 'p'.repeat(32);
+      const origin = id => 'chrome-extension://' + id + '/';
+      const prefs = settings => JSON.stringify({ extensions: { settings } });
+      const named = { manifest: { name: 'LinkSwift Next' } };
+      const onlyChrome = ['--browser', 'chrome'];
+      write(join(chrome, 'Default/Preferences'), '{');
+      write(join(chrome, 'Profile 2/Secure Preferences'), prefs({
+        [first]: { location: 4, path: extension },
+        [second]: { manifest: { name: 'LinkSwift Helper' } },
+        ['b'.repeat(32)]: { ...named, location: 1 },
+        ['c'.repeat(32)]: { path: extension + '-other' },
+        ['z'.repeat(32)]: named,
+        [first.toUpperCase()]: named,
+      }));
+      assert.match(run(onlyChrome), /Detected LinkSwift/);
+      assert.deepEqual(origins(chrome), [origin(first)]);
+      write(join(brave, 'Default/Preferences'), prefs({ [first]: named }));
+      assert.match(run([]), /Detected LinkSwift/);
+      write(join(ego, 'Profile 1/Preferences'), prefs({ [second]: { manifest: { name: 'LinkSwift' } } }));
+      assert.match(run([], '3\n', 2), /Invalid selection/);
+      assert.deepEqual(origins(chrome), [origin(first)]);
+      const choices = run([], '2\n');
+      assert.ok(choices.includes('1. ' + first) && choices.includes('2. ' + second));
+      assert.match(choices, /ego lite\/Profile 1/);
+      assert.deepEqual(origins(brave), [origin(first), origin(second)]);
+      assert.match(run(onlyChrome), /Detected LinkSwift/);
+      assert.equal(run([...onlyChrome, second]), '');
+      assert.deepEqual(origins(chrome), [origin(second)]);
+      const custom = ['--user-data-dir', join(root, 'custom')];
+      assert.match(run(custom, first + '\n'), /No LinkSwift/);
+      assert.match(run(custom, 'invalid\n', 2), /32 lowercase/);
+      assert.deepEqual(origins(custom[1]), [origin(first)]);
+      write(join(custom[1], 'Default/Preferences'), prefs({ [second]: named }));
+      assert.match(run(custom), /Detected LinkSwift/);
+      assert.deepEqual(origins(custom[1]), [origin(second)]);
+    });
 }

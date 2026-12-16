@@ -2,12 +2,13 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s [--browser all|ego|chrome|chromium|edge|brave | --user-data-dir <directory>] <extension-id>\n' "${0##*/}"
+  printf 'Usage: %s [--browser all|ego|chrome|chromium|edge|brave | --user-data-dir <directory>] [extension-id]\n' "${0##*/}"
 }
 
 browser=
 user_data_dir=
 extension_id=
+explicit_id=false
 while (($#)); do
   case "$1" in
     --browser)
@@ -29,7 +30,8 @@ while (($#)); do
       exit 2
       ;;
     *)
-      if [[ -n "$extension_id" ]]; then usage >&2; exit 2; fi
+      if $explicit_id; then usage >&2; exit 2; fi
+      explicit_id=true
       extension_id=$1
       shift
       ;;
@@ -42,11 +44,6 @@ case "$browser" in
   all|ego|chrome|chromium|edge|brave) ;;
   *) usage >&2; exit 2 ;;
 esac
-if [[ ! "$extension_id" =~ ^[a-p]{32}$ ]]; then
-  printf 'Extension ID must contain exactly 32 lowercase letters from a through p.\n' >&2
-  exit 2
-fi
-
 engine_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 binary="$engine_dir/bin/linkswift-host"
 if [[ ! -f "$binary" || ! -x "$binary" ]]; then
@@ -58,18 +55,12 @@ temporary=
 trap 'if [[ -n "$temporary" ]]; then rm -f -- "$temporary"; fi' EXIT
 installed_binary="$binary"
 
-case "$(uname -s)" in
+platform=$(uname -s)
+case "$platform" in
   Darwin)
     support_dir="$HOME/Library/Application Support"
     bin_dir="$support_dir/LinkSwift/bin"
     installed_binary="$bin_dir/linkswift-host"
-    mkdir -p -- "$bin_dir"
-    temporary=$(mktemp "$bin_dir/.linkswift-host.XXXXXX")
-    cp -- "$binary" "$temporary"
-    chmod 0755 "$temporary"
-    xattr -d com.apple.quarantine "$temporary" 2>/dev/null || true
-    mv -f -- "$temporary" "$installed_binary"
-    temporary=
     ego_dir="$support_dir/Citro Labs/ego lite/NativeMessagingHosts"
     chrome_dir="$support_dir/Google/Chrome/NativeMessagingHosts"
     chromium_dir="$support_dir/Chromium/NativeMessagingHosts"
@@ -79,6 +70,9 @@ case "$(uname -s)" in
   Linux)
     config_dir=${CHROME_CONFIG_HOME:-${XDG_CONFIG_HOME:-"$HOME/.config"}}
     ego_dir=
+    if [[ "$browser" == ego || -d "$config_dir/Citro Labs/ego lite" ]]; then
+      ego_dir="$config_dir/Citro Labs/ego lite/NativeMessagingHosts"
+    fi
     chrome_dir="$config_dir/google-chrome/NativeMessagingHosts"
     chromium_dir="$config_dir/chromium/NativeMessagingHosts"
     edge_dir="$config_dir/microsoft-edge/NativeMessagingHosts"
@@ -89,6 +83,115 @@ case "$(uname -s)" in
     exit 1
     ;;
 esac
+
+find_extension_ids() {
+  local root file extension="${engine_dir%/*}/extension"
+  local files=()
+  for root in "$@"; do
+    for file in "$root"/*/{Preferences,Secure\ Preferences}; do
+      if [[ -f "$file" && -r "$file" ]]; then files+=("$file"); fi
+    done
+  done
+  ((${#files[@]})) || return 0
+  # jq ships with recent macOS. Linux desktops often have Python instead.
+  if command -v jq >/dev/null; then
+    for file in "${files[@]}"; do
+      jq -sr --arg dir "$extension" --arg profile "${file%/*}" '
+        select(length == 1) | .[0].extensions.settings | objects | to_entries[] |
+        select(.key | test("^[a-p]{32}\\z")) | select(.value | type == "object") |
+        select(.value.location == null or .value.location == 4 or .value.location == 8) |
+        select(((.value.path? // "") | tostring | rtrimstr("/")) == $dir or
+               ((.value.manifest.name? // .value.name // "") | strings | ascii_downcase |
+                 . == "linkswift" or . == "linkswift next")) |
+        [.key, ($profile | split("/") | .[-2:] | join("/") | gsub("[[:cntrl:]]"; "?"))] |
+        @tsv' < "$file" 2>/dev/null || continue
+    done
+  elif command -v python3 >/dev/null; then
+    python3 -I - "$extension" "${files[@]}" <<'PY'
+import json, os, re, sys
+
+for file in sys.argv[2:]:
+    try:
+        with open(file, encoding='utf-8') as stream:
+            entries = json.load(stream)['extensions']['settings']
+        for key, entry in entries.items():
+            if not re.fullmatch('[a-p]{32}', key) or not isinstance(entry, dict):
+                continue
+            if entry.get('location') not in (None, 4, 8):
+                continue
+            path = entry.get('path')
+            manifest = entry.get('manifest')
+            name = manifest.get('name', entry.get('name')) if isinstance(manifest, dict) else entry.get('name')
+            if (isinstance(path, str) and os.path.normpath(path) == sys.argv[1]) or \
+                    str(name).lower() in ('linkswift', 'linkswift next'):
+                profile = '/'.join(file.split('/')[-3:-1])
+                print(key, re.sub(r'[\x00-\x1f\x7f]', '?', profile), sep='\t')
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, RecursionError):
+        continue
+PY
+  else
+    printf 'Automatic detection requires jq or Python 3.\n' >&2
+  fi
+}
+
+if ! $explicit_id; then
+  if [[ -n "$user_data_dir" ]]; then
+    roots=("$user_data_dir")
+  else
+    roots=()
+    for target in chrome chromium edge brave ego; do
+      if [[ "$browser" != all && "$browser" != "$target" ]]; then continue; fi
+      variable="${target}_dir"
+      directory="${!variable}"
+      if [[ -n "$directory" ]]; then roots+=("${directory%/*}"); fi
+    done
+  fi
+  ids=()
+  profiles=()
+  while IFS=$'\t' read -r id profile; do
+    if [[ "$id" =~ ^[a-p]{32}$ ]]; then
+      ids+=("$id")
+      profiles+=("$profile")
+    fi
+  done < <(find_extension_ids "${roots[@]}" | LC_ALL=C sort -k1,1 -u)
+  case ${#ids[@]} in
+    0)
+      printf 'No LinkSwift extension found. Enter its 32-letter ID from the extensions page: ' >&2
+      IFS= read -r extension_id || exit 2
+      ;;
+    1)
+      extension_id=${ids[0]}
+      printf 'Detected LinkSwift %s\n' "$extension_id" >&2
+      ;;
+    *)
+      printf 'Multiple LinkSwift extensions found:\n' >&2
+      for i in "${!ids[@]}"; do
+        printf '  %d. %s (%s)\n' "$((i+1))" "${ids[i]}" "${profiles[i]}" >&2
+      done
+      printf 'Select a number: ' >&2
+      IFS= read -r choice || exit 2
+      if [[ ! "$choice" =~ ^[1-9][0-9]{0,8}$ ]] || ((choice > ${#ids[@]})); then
+        printf 'Invalid selection. Registration cancelled.\n' >&2
+        exit 2
+      fi
+      extension_id=${ids[choice-1]}
+      ;;
+  esac
+fi
+if [[ ! "$extension_id" =~ ^[a-p]{32}$ ]]; then
+  printf 'Extension ID must contain exactly 32 lowercase letters from a through p.\n' >&2
+  exit 2
+fi
+
+if [[ "$platform" == Darwin ]]; then
+  mkdir -p -- "$bin_dir"
+  temporary=$(mktemp "$bin_dir/.linkswift-host.XXXXXX")
+  cp -- "$binary" "$temporary"
+  chmod 0755 "$temporary"
+  xattr -d com.apple.quarantine "$temporary" 2>/dev/null || true
+  mv -f -- "$temporary" "$installed_binary"
+  temporary=
+fi
 
 json_string() {
   local value=$1 character replacement code
@@ -104,8 +207,32 @@ json_string() {
 }
 
 merge_origins() {
-  if ! command -v node >/dev/null; then
-    printf 'Node.js is required to preserve allowed_origins. Leaving %s unchanged.\n' "$1" >&2
+  if command -v jq >/dev/null; then
+    jq -cse --arg origin "chrome-extension://$extension_id/" '
+      select(length == 1) | .[0].allowed_origins | arrays |
+      select(all(.[]; type == "string" and test("^chrome-extension://[a-p]{32}/\\z"))) |
+      if index($origin) then . else . + [$origin] end' < "$1" || {
+        printf 'Cannot preserve allowed_origins in %s. Manifest unchanged.\n' "$1" >&2
+        return 1
+      }
+    return
+  elif command -v python3 >/dev/null; then
+    python3 -I - "$1" "$extension_id" <<'PY'
+import json, re, sys
+
+try:
+    with open(sys.argv[1], encoding='utf-8') as stream:
+        origins = json.load(stream)['allowed_origins']
+    if not isinstance(origins, list) or not all(re.fullmatch('chrome-extension://[a-p]{32}/', x) for x in origins):
+        raise ValueError()
+    origin = 'chrome-extension://' + sys.argv[2] + '/'
+    print(json.dumps(origins if origin in origins else origins + [origin]))
+except (OSError, ValueError, KeyError, TypeError, RecursionError):
+    sys.exit('Cannot preserve allowed_origins in ' + sys.argv[1] + '. Manifest unchanged.')
+PY
+    return
+  elif ! command -v node >/dev/null; then
+    printf 'Cannot preserve allowed_origins without jq, Python 3 or Node.js. Leaving %s unchanged.\n' "$1" >&2
     return 1
   fi
   node --input-type=module - "$1" "$extension_id" <<'NODE'
@@ -156,10 +283,6 @@ if [[ -n "$user_data_dir" ]]; then
 fi
 
 if [[ "$browser" == ego || ( "$browser" == all && -n "$ego_dir" ) ]]; then
-  if [[ -z "$ego_dir" ]]; then
-    printf 'The ego lite host location is available on macOS.\n' >&2
-    exit 1
-  fi
   # ego lite also reads Chrome's registration. Keep each browser's existing grants separate.
   write_manifest "$ego_dir" merge
   write_manifest "$chrome_dir" merge
@@ -183,6 +306,6 @@ if [[ "$browser" == ego || ( "$browser" == all && -n "$ego_dir" ) ]]; then
   if [[ "$profile" == live && -f "${engine_dir%/*}/extension/manifest.json" ]]; then
     extension_dir="${engine_dir%/*}/extension"
   fi
-  printf '\nego lite: open chrome://extensions, enable Developer mode, then click Load unpacked and select:\n%s\n' \
+  printf '\nego lite: extension directory for Load unpacked:\n%s\n' \
     "$extension_dir"
 fi

@@ -38,7 +38,8 @@ func TestWindowsInstaller(t *testing.T) {
 		return data
 	}
 	host := filepath.Join(bin, "linkswift-host.exe")
-	write(host, nil)
+	installed := filepath.Join(root, "LinkSwift", "bin", "linkswift-host.exe")
+	write(host, []byte("first version"))
 	write(filepath.Join(root, "install-host.bat"), read("install-host.bat"))
 	ps := string(read("install-host.ps1"))
 	// Exercise real registry value types and deletion under a unique disposable HKCU key.
@@ -58,11 +59,12 @@ func TestWindowsInstaller(t *testing.T) {
 	})
 	const id = "abcdefghijklmnopabcdefghijklmnop"
 	const second = "pppppppppppppppppppppppppppppppp"
+	input := "x\r\n"
 	run := func(fail, inject string, args ...string) {
 		t.Helper()
 		cmd := exec.Command("cmd.exe", append([]string{"/d", "/c", "install-host.bat"}, args...)...)
 		cmd.Dir = root
-		cmd.Stdin = strings.NewReader("x\r\n")
+		cmd.Stdin = strings.NewReader(input)
 		cmd.Env = append(cmd.Environ(), "LOCALAPPDATA="+root, "FAIL_BROWSER="+inject)
 		data, err := cmd.CombinedOutput()
 		if (err != nil) != (fail != "") || !strings.Contains(string(data), fail) {
@@ -72,7 +74,7 @@ func TestWindowsInstaller(t *testing.T) {
 	path := func(browser string) string {
 		return filepath.Join(root, "LinkSwift", "NativeMessagingHosts", browser, "org.linkswift.engine.json")
 	}
-	check := func(browser string, ids ...string) {
+	checkPath := func(browser, expected string, ids ...string) {
 		t.Helper()
 		var manifest struct {
 			Path    string
@@ -85,7 +87,7 @@ func TestWindowsInstaller(t *testing.T) {
 		for _, origin := range ids {
 			want = append(want, "chrome-extension://"+origin+"/")
 		}
-		if manifest.Path != host || !slices.Equal(manifest.Origins, want) {
+		if manifest.Path != expected || !slices.Equal(manifest.Origins, want) {
 			t.Fatalf("%s: %+v, want %v", browser, manifest, want)
 		}
 		if files, err := os.ReadDir(filepath.Dir(path(browser))); err != nil || len(files) != 1 {
@@ -93,8 +95,20 @@ func TestWindowsInstaller(t *testing.T) {
 		}
 	}
 
+	check := func(browser string, ids ...string) {
+		t.Helper()
+		checkPath(browser, installed, ids...)
+	}
+
 	key := `HKCU\` + fixture + `\Chromium\NativeMessagingHosts\org.linkswift.engine`
+	run("injected after registration", "chromium", id, "-Browser", "chromium")
+	if _, err := os.Stat(installed); !os.IsNotExist(err) {
+		t.Fatalf("failed first registration left a binary: %v", err)
+	}
 	run("injected after registration", "chromium", id)
+	if !bytes.Equal(read(installed), read(host)) {
+		t.Fatal("did not copy the bundled binary")
+	}
 	check("chrome", id)
 	check("edge", id)
 	if _, err := os.Stat(path("chromium")); !os.IsNotExist(err) {
@@ -124,7 +138,11 @@ func TestWindowsInstaller(t *testing.T) {
 			t.Fatalf("lost default value: %s %v", out, err)
 		}
 	}
+	write(host, []byte("updated version"))
 	run("injected after registration", "chromium", second, "-Browsers", "chromium")
+	if string(read(installed)) != "first version" {
+		t.Fatal("failed update did not restore the previous binary")
+	}
 	checkBackup()
 	check("chromium", id)
 	if !bytes.Equal(read(path("chromium")), old) {
@@ -142,4 +160,51 @@ func TestWindowsInstaller(t *testing.T) {
 	check("chrome", second)
 	check("chromium", second)
 	check("edge", id, second)
+	if !bytes.Equal(read(installed), read(host)) {
+		t.Fatal("binary update was not published")
+	}
+	if files, err := os.ReadDir(filepath.Dir(installed)); err != nil || len(files) != 1 {
+		t.Fatalf("leftover binary files: %v %v", files, err)
+	}
+
+	input = second + "\r\nx\r\n"
+	run("", "", "-Browser", "brave", "-InPlace", "-ReplaceOrigins")
+	checkPath("brave", host, second)
+
+	prefs := func(browser, profile, name string, data any) {
+		t.Helper()
+		dir := filepath.Join(root, browser, "User Data", profile)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(map[string]any{"extensions": map[string]any{"settings": data}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(filepath.Join(dir, name), b)
+	}
+	input = "x\r\n"
+	prefs("Google/Chrome", "Default", "Secure Preferences", map[string]any{
+		id:     map[string]any{"path": filepath.Join(root, "extension"), "location": 4},
+		second: map[string]any{"manifest": map[string]string{"name": "LinkSwift Helper"}},
+	})
+	// No arguments, as on double-click. A path-only record must work.
+	run("", "")
+	check("chrome", second, id)
+	prefs("Microsoft/Edge", "Profile 2", "Preferences", map[string]any{
+		id: map[string]any{"manifest": map[string]string{"name": "LinkSwift Next"}},
+	})
+	run("", "", "-ReplaceOrigins")
+	check("edge", id)
+	prefs("Chromium", "Default", "Preferences", map[string]any{
+		second: map[string]any{"manifest": map[string]string{"name": "LinkSwift"}},
+	})
+	input = "2\r\nx\r\n"
+	run("", "", "-ReplaceOrigins")
+	check("edge", second)
+	input = "0\r\nx\r\n"
+	run("Invalid selection", "")
+	check("edge", second)
+	run("", "", "-ExtensionId", id, "-ReplaceOrigins")
+	check("edge", id)
 }

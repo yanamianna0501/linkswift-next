@@ -6,6 +6,7 @@ import {
 } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { renderReadme } from './build-release-bundle.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const engine = join(root, 'engine');
@@ -142,19 +143,7 @@ try {
   copyFileSync(join(engine, 'scripts', 'install-host.ps1'), join(scripts, 'install-host.ps1'));
   const wrapper = readFileSync(join(engine, 'scripts', 'install-host.bat'), 'utf8');
   writeFileSync(join(bundle, 'install-host.bat'), wrapper.replace(/\r?\n/g, '\r\n'));
-  writeFileSync(join(bundle, 'README-WINDOWS.txt'), '\uFEFF' + [
-    'LinkSwift Next · Windows x64 快速安装',
-    '',
-    '1. 完整解压到固定目录。下载引擎已预编译，无需安装 Go 或 Node.js。',
-    '2. 打开浏览器的扩展管理页（Chrome 为 chrome://extensions），开启开发者模式。',
-    '   点击“加载已解压的扩展程序”，选择包内的 extension 文件夹并复制扩展 ID。',
-    '3. 双击 install-host.bat，粘贴扩展 ID 并回车。',
-    '   也可在解压目录的命令提示符中运行 install-host.bat <扩展ID>。',
-    '   默认合并已有授权。可追加 -Browsers chrome,edge 指定浏览器，或用 -ReplaceOrigins 替换授权。',
-    '4. 打开 LinkSwift → 安装下载引擎 → 重新检测连接。',
-    '   若移动了整个目录，请重新加载扩展，并用当前扩展 ID 重新注册引擎。',
-    '',
-  ].join('\r\n'));
+  writeFileSync(join(bundle, 'README-WINDOWS.txt'), renderReadme('windows-amd64'));
 
   const manifest = { version, sourceFingerprint: fingerprint, sha256: bundleHashes(bundle) };
   const manifestPath = join(bundle, 'bundle-manifest.json');

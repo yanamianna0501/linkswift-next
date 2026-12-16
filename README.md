@@ -1,12 +1,14 @@
+[简体中文](./README.md) | [English](./README.en.md)
+
 <div align="center">
 
 <img src="packages/extension/assets/icons/128.png" width="76" height="76" alt="LinkSwift Next 图标" />
 
 # LinkSwift Next
 
-**Chrome MV3 隔离扩展 · Go 高并发流式本地下载引擎 · 离线 MockDrive 测试靶场**
+**Chrome MV3 网盘下载扩展 · Go 下载引擎 · 离线 MockDrive 测试环境**
 
-将原本 9,350 行单文件油猴脚本重构为现代化跨端浏览器下载系统，支持 9 家主流网盘与 6 种外部下载器/导出方式，全程无全局注入污染、无本地常驻端口、支持断点续传与全文件 SHA-256 校验。
+在网盘页面选中文件，用 LinkSwift 批量获取直链，在浏览器侧边栏查看进度、暂停或续传。内置引擎支持分片下载和 SHA-256 校验，也可将任务发送到 Aria2 / Motrix / IDM / BitComet / ABDM。
 
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-355d90.svg)](LICENSE)
 [![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-355d90.svg)](#二架构设计与核心亮点)
@@ -14,7 +16,7 @@
 [![Go 1.24+](https://img.shields.io/badge/Engine-Go%201.24%2B-00add8.svg)](engine)
 [![Node 26+](https://img.shields.io/badge/Runtime-Node.js%2026%2B-3c873a.svg)](package.json)
 
-[界面演示](#一界面演示) · [核心亮点](#二架构设计与核心亮点) · [支持范围](#三目录结构与功能覆盖) · [快速上手](#四快速上手与构建) · [端到端测试](#五端到端自动化验收e2e) · [调试模式](#六引擎调试模式参数)
+[下载最新版](https://github.com/yanamianna0501/linkswift-next/releases/latest) · [界面演示](#一界面演示) · [核心亮点](#二架构设计与核心亮点) · [支持范围](#三目录结构与功能覆盖) · [源码构建](#四源码构建与打包) · [端到端测试](#五端到端自动化验收e2e) · [调试模式](#六引擎调试模式参数)
 
 <br />
 
@@ -22,12 +24,33 @@
 
 </div>
 
----
-
 > **开源致谢与协议说明**  
 > **LinkSwift Next** 基于开源项目 [hmjz100/LinkSwift](https://github.com/hmjz100/LinkSwift)（© 2022 hmjz100，上游源自 [syhyz1990/baiduyun](https://github.com/syhyz1990/baiduyun) / 油小猴）重构升级，延续原仓库的 [GNU Affero General Public License v3.0 or later](LICENSE)（AGPL-3.0-or-later）开源协议。
 
----
+## ⚡ 30 秒快速开始（预编译发布包，无需 Go / Node）
+
+1. **[下载最新发布包](https://github.com/yanamianna0501/linkswift-next/releases/latest)**，按系统和处理器选择附件，完整解压到准备长期保留的目录。
+
+   | 系统 | GitHub Releases 附件 |
+   | --- | --- |
+   | Windows x64 | `linkswift-next-<版本>-windows-amd64.zip` |
+   | macOS · Apple 芯片 | `linkswift-next-<版本>-darwin-arm64.tar.gz` |
+   | macOS · Intel | `linkswift-next-<版本>-darwin-amd64.tar.gz` |
+   | Linux x64 | `linkswift-next-<版本>-linux-amd64.tar.gz` |
+
+2. **加载扩展。** 在 Chrome / Chromium 128+ 打开 `chrome://extensions`（Edge 用 `edge://extensions`，Brave 用 `brave://extensions`）。开启**开发者模式**，点击**加载已解压的扩展程序**，选择包内的 **`extension/`** 文件夹。
+3. **注册下载引擎。** Windows 双击 **`install-host.bat`**。macOS / Linux 在解压目录打开终端，运行 **`./engine/scripts/install-host.sh`**。脚本自动识别扩展 ID，找到一个时直接注册。打开 LinkSwift → **安装下载引擎** → **重新检测连接**，确认显示「下载引擎已连接」。
+
+**识别到多个 ID** 时，按编号选择当前扩展。未找到时，按提示输入扩展管理页上的 32 位 ID。macOS / Linux 自动识别需要 `jq` 或 Python 3。
+
+<details>
+<summary>安装位置、手动指定 ID 与更新方法</summary>
+
+- **Windows** 默认将引擎复制到 `%LOCALAPPDATA%\LinkSwift\bin\linkswift-host.exe`。在命令提示符中运行 `install-host.bat EXTENSION_ID -Browsers chrome,edge` 可指定 ID 和浏览器。默认合并已有授权，可用 `-ReplaceOrigins` 替换。加 `-InPlace` 则直接使用解压目录内的引擎。
+- **macOS** 将引擎复制到 `~/Library/Application Support/LinkSwift/bin/`。**Linux** 直接运行解压目录中的 `engine/bin/linkswift-host`，请保留该文件。两者都支持 `./engine/scripts/install-host.sh --browser chrome EXTENSION_ID`，也可用 `--user-data-dir` 指定浏览器数据目录。请将 `EXTENSION_ID` 换成实际 ID。
+- **更新或移动**时，浏览器仍需读取 `extension/`。建议保留原路径，更新后在扩展管理页重新加载并再次运行注册脚本。移动扩展目录可能改变 ID，此时请从新路径加载并重新注册。
+
+</details>
 
 ## 一、界面演示
 
@@ -35,7 +58,7 @@
 
 ### 1. 网盘页内注入与批量下载弹窗
 
-在支持的网盘页面工具栏内通过 **Closed Shadow DOM** 注入 `LinkSwift` 入口；单文件一键触发下载，未连接下载器时可回退到复制直链。含访问令牌的直链需要确认。多文件按批次展示取链结果，可暂停、继续或停止后续解析，也可先下载已经解析的文件。所有文件名均以纯 `textContent` 渲染（下图中 `<img src=x onerror=window.__xss=1>` 按字面量安全显示，彻底杜绝 DOM XSS）。
+在支持的网盘页面工具栏内通过 **Closed Shadow DOM** 注入 `LinkSwift` 入口；单文件一键触发下载，未连接下载器时可回退到复制直链。含访问令牌的直链需要确认。多文件按批次展示取链结果，可暂停、继续或停止后续解析，也可先下载已经解析的文件。所有文件名均以纯 `textContent` 渲染（下图中 `<img src=x onerror=window.__xss=1>` 按字面量安全显示，不会被解析成 HTML）。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/batch-modal-dark.png" />
@@ -65,7 +88,7 @@
 
 ### 4. 离线 MockDrive 靶场与本地 OAuth 授权流
 
-自带零重依赖的 `MockDrive` 离线模拟网盘，完整模拟 10 家网盘路由、HttpOnly Cookie、Referer 校验、故障注入与严格 CSP（`style-src 'self'`）下的本地 OAuth 授权确认流，无需真实网盘账号即可端到端验收。
+自带无第三方运行时依赖的 `MockDrive` 离线模拟网盘，完整模拟 10 家网盘路由、HttpOnly Cookie、Referer 校验、故障注入与严格 CSP（`style-src 'self'`）下的本地 OAuth 授权确认流，无需真实网盘账号即可端到端验收。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mockdrive-oauth-dark.png" />
@@ -141,29 +164,28 @@ flowchart LR
 | `packages/protocol/` | TypeScript 协议类型、JSON Schema v1 及 TS / Go 共用的合法与非法消息夹具 |
 | `packages/extension/` | MV3 扩展源码（Content Script、受限 MAIN 桥接、Service Worker、UI、9+1 适配器、6 种导出器、单测与 E2E） |
 | `engine/` | Go 本地下载引擎（`ipc`、`httpdbg`、`policy`、`probe`、`queue`、`fetch`、`checkpoint`、`verify`）、集成测试与跨平台注册脚本 |
-| `mock-drive/` | 零重依赖 Node.js 离线模拟网盘靶场（OAuth / HttpOnly / Referer / XSS 用例、13 种流故障模式与 RPC 桩） |
+| `mock-drive/` | 无第三方运行时依赖 Node.js 离线模拟网盘靶场（OAuth / HttpOnly / Referer / XSS 用例、13 种流故障模式与 RPC 桩） |
 | `docs/screenshots/` | README 真实浏览器演示截图（浅色 / 深色双主题） |
 
 | 模块范围 | 具体覆盖 |
 | :--- | :--- |
-| **9 家真实网盘适配器** | 百度网盘、阿里云盘、中国移动云盘、天翼云盘、迅雷云盘、光鸭云盘、夸克网盘、UC 网盘、123 云盘 |
+| **9 家真实网盘适配器** | 百度网盘、阿里云盘、夸克网盘、天翼云盘、迅雷云盘、中国移动云盘、UC 网盘、123 云盘、光亚网盘（Guangya，扩展内显示为「光鸭云盘」） |
 | **1 个离线演示靶场** | `MockDrive`（一等公民适配器，无需真实账号即可完整验收全链路） |
-| **6 种外部导出方式** | Aria2、Motrix（Aria2 JSON-RPC）、AB Download Manager、IDM、比特彗星（Web UI 推送；模块另内置 `bc://http/` 链接生成函数）、CLI（页内「复制命令」导出 `curl` / `aria2c`） |
+| **6 种外部导出方式** | Aria2、Motrix（Aria2 JSON-RPC）、AB Download Manager（ABDM）、IDM、BitComet 比特彗星（Web UI 推送；模块另内置 `bc://http/` 链接生成函数）、CLI（页内「复制命令」导出 `curl` / `aria2c`） |
 
 ---
 
-## 四、快速上手与构建
+## 四、源码构建与打包
 
-### 方式 A：Windows x64 预编译版（开箱即用，无需安装 Go）
+开发环境需要 Node.js ≥ 26 和 Go ≥ 1.24。只需安装扩展和引擎时，直接使用[预编译发布包](https://github.com/yanamianna0501/linkswift-next/releases/latest)。
 
-1. 解压 Release 附件 `dist-windows-bundle.zip`（含已编译引擎与扩展目录）。
-2. 在浏览器打开 `chrome://extensions`，开启**开发者模式**，点击**加载已解压的扩展程序**并选择包内的 `extension/` 目录，复制生成的 **32 位扩展 ID**。
-3. 双击 `install-host.bat` 并粘贴扩展 ID 完成本地下载引擎注册。
-4. 打开扩展「设置」→ 展开「安装下载引擎」→ 点击「重新检测连接」，确认显示**下载引擎已连接**即可使用。
+### 维护者打包
 
-> 维护者可运行 `npm run build:windows-bundle` 重新生成 Windows x64 解压目录与 ZIP 发布包，或使用 `npm run build:release-bundle -- --target=<darwin-arm64|darwin-amd64|linux-amd64|linux-arm64|windows-amd64>` 构建跨平台预编译分发包（仓库同时内置 `.github/workflows/ci.yml` 与 `release.yml` 自动化校验及多端发布流水线）。
+- `npm run build:windows-bundle` 在本地生成 `dist-windows-bundle/` 和同名 ZIP，校验 Windows x64 可执行文件及压缩包内的文件哈希。
+- `npm run build:release-bundle -- --target=darwin-arm64` 在 `dist-release/` 生成带版本号的目录和压缩包。目标可选 `darwin-arm64`、`darwin-amd64`、`linux-amd64`、`windows-amd64`，另支持本地构建 `linux-arm64`。
+- [发布工作流](.github/workflows/release.yml) 在推送 `v*` 标签时发布快速开始中列出的四个压缩包及 `SHA256SUMS.txt`。
 
-### 方式 B：从源码构建与本地体验（Node.js ≥ 26 & Go ≥ 1.24）
+### 从源码运行
 
 #### 1. 安装依赖、代码检查与构建扩展
 
@@ -203,17 +225,17 @@ npm run verify
 2. 打开 **`ego lite`**（或 Chrome / Chromium）访问 `chrome://extensions`，开启**开发者模式**：
    - 本地 `MockDrive` 靶场体验加载 `packages/extension/dist-classroom`；
    - 真实网盘环境加载 `packages/extension/dist-live`；
-   - 加载后复制生成的 **32 位扩展 ID**。
-3. 注册 Native Messaging Host：
+   - 课堂版请记下其 **32 位扩展 ID**，正式版可先尝试自动识别。
+3. 注册 Native Messaging Host。以下示例将 `EXTENSION_ID` 换成实际 ID，省略该参数时自动识别。
    ```sh
    # macOS（支持 chrome / chromium / edge / brave / ego / all，--browser ego 与 all 合并保留已有授权）
-   ./engine/scripts/install-host.sh --browser ego <扩展ID>
+   ./engine/scripts/install-host.sh --browser ego EXTENSION_ID
 
-   # Linux（支持 chrome / chromium / edge / brave / all，或指定 --user-data-dir <目录>）
-   ./engine/scripts/install-host.sh --browser chrome <扩展ID>
+   # Linux（支持 chrome / chromium / edge / brave / ego / all，或指定 --user-data-dir <目录>）
+   ./engine/scripts/install-host.sh --browser chrome EXTENSION_ID
 
    # Windows PowerShell（支持 chrome / chromium / edge / brave / all）
-   ./engine/scripts/install-host.ps1 <扩展ID> -Browser all
+   ./engine/scripts/install-host.ps1 EXTENSION_ID -Browser all
    ```
    > - macOS 上脚本会将 `linkswift-host` 复制至 `~/Library/Application Support/LinkSwift/bin/`，重新编译引擎后请再次执行注册脚本更新副本。
    > - 使用「选择下载目录」功能时，macOS 依赖系统 `osascript`，Windows 依赖 Shell/PowerShell 目录弹窗，Linux 需在图形会话中安装 `zenity`、`kdialog` 或 `qarma`。
@@ -252,6 +274,6 @@ LINKSWIFT_E2E_BROWSER=ego npm run test:e2e
 ```
 
 - 启动时仅在 `stderr` 打印一次随机生成的 Bearer 密钥；
-- 服务端严格校检请求 `Host` 必须为 `127.0.0.1:<port>`，且必须携带唯一 `Origin` 头（未传 `--debug-origin` 时仅放行 `chrome-extension://<32位ID>`，传入后仅放行白名单源）；
+- 服务端严格校验请求 `Host` 必须为 `127.0.0.1:<port>`，且必须携带唯一 `Origin` 头（未传 `--debug-origin` 时仅放行 `chrome-extension://<32位ID>`，传入后仅放行白名单源）；
 - `POST /v1/rpc` 需携带 `Authorization: Bearer <token>`（例如 `curl -H "Host: 127.0.0.1:8765" -H "Origin: http://127.0.0.1:3000" -H "Authorization: Bearer <token>" -H "Content-Type: application/json" -d '{"v":1,"id":"e5e58bea-f856-44f5-a294-aa8ac3bd1a19","op":"get","jobId":"379aad94-bb70-465c-aa6b-000061d93523"}' http://127.0.0.1:8765/v1/rpc`）。将 `jobId` 换成实际任务 ID，示例 ID 未命中时返回 `NOT_FOUND`。
 - `GET /v1/events` 升级为 WebSocket 后须在 3 秒内发送 `{"type":"auth","token":"<token>"}` 才可订阅任务进度，并附带服务端心跳与空闲超时清理。

@@ -9,32 +9,18 @@ set "HOST_BINARY=%~dp0..\bin\linkswift-host.exe"
 :check_files
 if not exist "%INSTALLER%" goto missing_files
 if not exist "%HOST_BINARY%" goto missing_files
-if not "%~1"=="" goto command_line
-set "LINKSWIFT_EXTENSION_ID="
-set /p "LINKSWIFT_EXTENSION_ID=Paste your 32-letter LinkSwift extension ID: "
-if not defined LINKSWIFT_EXTENSION_ID goto missing_id
-
-setlocal EnableDelayedExpansion
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "!INSTALLER!" -ExtensionId "!LINKSWIFT_EXTENSION_ID!"
-goto check_result
-
-:command_line
-rem Usage: install-host.bat extension-id [-Browsers chrome,edge] [-ReplaceOrigins]
+rem Usage: install-host.bat [extension-id] [-Browsers chrome,edge] [-ReplaceOrigins] [-InPlace]
+rem With no ID, let PowerShell scan the profiles and handle any prompts.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%INSTALLER%" %*
 
-:check_result
 if errorlevel 1 goto registration_failed
 echo.
-echo LinkSwift engine registered. Click Recheck connection in the extension.
+echo LinkSwift engine registered. Click Check again in the extension.
 pause
 exit /b 0
 
 :missing_files
 echo LinkSwift engine files are missing. Extract the complete Windows release bundle.
-goto failed
-
-:missing_id
-echo An extension ID is required. Copy it from the browser's extensions page.
 goto failed
 
 :registration_failed
