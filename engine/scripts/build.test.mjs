@@ -14,6 +14,14 @@ test('pins the native host despite inherited Go targets and isolates explicit cr
   let actual;
   t.mock.method(childProcess, 'execFileSync', () => JSON.stringify({ ...host, ...inherited }));
   t.mock.method(fs, 'mkdirSync', () => {});
+  t.mock.method(fs, 'globSync', () => []);
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (path, options) =>
+    path === actual?.output ? Buffer.from('host') : read(path, options));
+  t.mock.method(fs, 'writeFileSync', (path, data) => {
+    assert.equal(path, actual.output + '.build.json');
+    assert.match(JSON.parse(data).sha256, /^[0-9a-f]{64}$/);
+  });
   t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
     const { GOOS, GOARCH, CGO_ENABLED } = options.env;
     assert.equal(command, 'go');

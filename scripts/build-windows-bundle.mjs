@@ -1,11 +1,11 @@
-import { execFileSync, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import {
-  copyFileSync, cpSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
+  copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
   statSync, writeFileSync,
 } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sha256, sourceFingerprint, verifyGoHost } from '../engine/scripts/host-metadata.mjs';
 import { renderReadme } from './build-release-bundle.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -22,30 +22,24 @@ const goEnv = {
   GOOS: 'windows', GOARCH: 'amd64', GOAMD64: 'v1', CGO_ENABLED: '0',
 };
 
-function sha256(path) {
-  return createHash('sha256').update(readFileSync(path)).digest('hex');
+function fileHash(path) {
+  return sha256(readFileSync(path));
 }
 
-// Hash paths and actual build inputs, including untracked source in a dirty checkout.
-function sourceFingerprint() {
-  const files = globSync([
+function bundleFingerprint() {
+  return sourceFingerprint(root, [
     'LICENSE', 'package*.json', 'tsconfig*.json', 'scripts/*.mjs',
     'engine/go.*', 'engine/{cmd,internal,scripts}/**/*',
     'packages/extension/{package.json,*.html,src/**/*,assets/**/*,manifest/live.json,scripts/**/*}',
     'packages/protocol/{package.json,src/**/*}',
-  ], { cwd: root }).filter(path => statSync(join(root, path)).isFile());
-  const hash = createHash('sha256');
-  for (const path of files.map(path => path.split(sep).join('/')).sort()) {
-    hash.update(path).update('\0').update(sha256(join(root, path)));
-  }
-  return hash.digest('hex');
+  ]);
 }
 
 function bundleHashes(directory) {
   const paths = readdirSync(directory, { recursive: true, withFileTypes: true })
     .filter(entry => entry.isFile())
     .map(entry => relative(directory, join(entry.parentPath, entry.name)).split(sep).join('/')).sort();
-  return Object.fromEntries(paths.map(path => [path, sha256(join(directory, path))]));
+  return Object.fromEntries(paths.map(path => [path, fileHash(join(directory, path))]));
 }
 
 function verifyHost() {
@@ -55,16 +49,7 @@ function verifyHost() {
       bytes.readUInt32LE(offset) !== 0x4550 || bytes.readUInt16LE(offset + 4) !== 0x8664) {
     throw new Error('Expected a Windows x86-64 PE executable');
   }
-  const metadata = execFileSync('go', ['version', '-m', exe], {
-    cwd: engine, env: goEnv, encoding: 'utf8',
-  }).split(/\r?\n/).map(line => line.trim());
-  for (const field of [
-    'path\tgithub.com/linkswift/linkswift-next/engine/cmd/linkswift-host',
-    'build\t-buildmode=exe', 'build\t-trimpath=true', 'build\tCGO_ENABLED=0',
-    'build\tGOOS=windows', 'build\tGOARCH=amd64', 'build\tGOAMD64=v1',
-  ]) {
-    if (!metadata.includes(field)) throw new Error(`Missing go version -m entry: ${field}`);
-  }
+  verifyGoHost(exe, 'windows', 'amd64', goEnv);
 }
 
 /** @param {string} command @param {string[]} args @param {import('node:child_process').SpawnSyncOptions} options */
@@ -119,7 +104,7 @@ function packageZip(expected) {
 const previous = join(stage, 'previous');
 let keepBackup = false;
 try {
-  const fingerprint = sourceFingerprint();
+  const fingerprint = bundleFingerprint();
   const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   mkdirSync(bin, { recursive: true });
   mkdirSync(scripts, { recursive: true });
@@ -148,8 +133,8 @@ try {
   const manifest = { version, sourceFingerprint: fingerprint, sha256: bundleHashes(bundle) };
   const manifestPath = join(bundle, 'bundle-manifest.json');
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
-  packageZip({ ...manifest.sha256, 'bundle-manifest.json': sha256(manifestPath) });
-  if (sourceFingerprint() !== fingerprint) throw new Error('Source files changed during build');
+  packageZip({ ...manifest.sha256, 'bundle-manifest.json': fileHash(manifestPath) });
+  if (bundleFingerprint() !== fingerprint) throw new Error('Source files changed during build');
   const output = join(root, name);
   if (existsSync(output)) renameSync(output, previous);
   try {

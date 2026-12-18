@@ -37,6 +37,7 @@
    | macOS · Apple 芯片 | `linkswift-next-<版本>-darwin-arm64.tar.gz` |
    | macOS · Intel | `linkswift-next-<版本>-darwin-amd64.tar.gz` |
    | Linux x64 | `linkswift-next-<版本>-linux-amd64.tar.gz` |
+   | Linux ARM64 | `linkswift-next-<版本>-linux-arm64.tar.gz` |
 
 2. **加载扩展。** 在 Chrome / Chromium 128+ 打开 `chrome://extensions`（Edge 用 `edge://extensions`，Brave 用 `brave://extensions`）。开启**开发者模式**，点击**加载已解压的扩展程序**，选择包内的 **`extension/`** 文件夹。
 3. **注册下载引擎。** Windows 双击 **`install-host.bat`**。macOS / Linux 在解压目录打开终端，运行 **`./engine/scripts/install-host.sh`**。脚本自动识别扩展 ID，找到一个时直接注册。打开 LinkSwift → **安装下载引擎** → **重新检测连接**，确认显示「下载引擎已连接」。
@@ -48,6 +49,7 @@
 
 - **Windows** 默认将引擎复制到 `%LOCALAPPDATA%\LinkSwift\bin\linkswift-host.exe`。在命令提示符中运行 `install-host.bat EXTENSION_ID -Browsers chrome,edge` 可指定 ID 和浏览器。默认合并已有授权，可用 `-ReplaceOrigins` 替换。加 `-InPlace` 则直接使用解压目录内的引擎。
 - **macOS** 将引擎复制到 `~/Library/Application Support/LinkSwift/bin/`。**Linux** 直接运行解压目录中的 `engine/bin/linkswift-host`，请保留该文件。两者都支持 `./engine/scripts/install-host.sh --browser chrome EXTENSION_ID`，也可用 `--user-data-dir` 指定浏览器数据目录。请将 `EXTENSION_ID` 换成实际 ID。
+- **macOS / Linux 授权**默认合并每份清单中的 `allowed_origins`（需要 `jq`、Python 3 或 Node.js 之一）。如需仅保留当前 ID，请加 `--replace`。
 - **更新或移动**时，浏览器仍需读取 `extension/`。建议保留原路径，更新后在扩展管理页重新加载并再次运行注册脚本。移动扩展目录可能改变 ID，此时请从新路径加载并重新注册。
 
 </details>
@@ -182,8 +184,8 @@ flowchart LR
 ### 维护者打包
 
 - `npm run build:windows-bundle` 在本地生成 `dist-windows-bundle/` 和同名 ZIP，校验 Windows x64 可执行文件及压缩包内的文件哈希。
-- `npm run build:release-bundle -- --target=darwin-arm64` 在 `dist-release/` 生成带版本号的目录和压缩包。目标可选 `darwin-arm64`、`darwin-amd64`、`linux-amd64`、`windows-amd64`，另支持本地构建 `linux-arm64`。
-- [发布工作流](.github/workflows/release.yml) 在推送 `v*` 标签时发布快速开始中列出的四个压缩包及 `SHA256SUMS.txt`。
+- `npm run build:release-bundle -- --target=darwin-arm64` 在 `dist-release/` 生成带版本号的目录和压缩包。目标可选 `darwin-arm64`、`darwin-amd64`、`linux-amd64`、`linux-arm64`、`windows-amd64`。
+- 推送与 `package.json` 版本匹配的 `v<版本>` 标签后，[发布工作流](.github/workflows/release.yml) 会在 CI 和校验通过后发布快速开始中列出的五个压缩包及 `SHA256SUMS.txt`。
 
 ### 从源码运行
 
@@ -226,9 +228,20 @@ npm run verify
    - 本地 `MockDrive` 靶场体验加载 `packages/extension/dist-classroom`；
    - 真实网盘环境加载 `packages/extension/dist-live`；
    - 课堂版请记下其 **32 位扩展 ID**，正式版可先尝试自动识别。
-3. 注册 Native Messaging Host。以下示例将 `EXTENSION_ID` 换成实际 ID，省略该参数时自动识别。
+3. 按使用场景连接引擎。
+
+   **本地 MockDrive** 请单独启动带回环授权的调试进程。将命令中的 `EXTENSION_ID` 替换为 classroom 扩展 ID，Windows 使用 `.\engine\bin\linkswift-host.exe`。
+
    ```sh
-   # macOS（支持 chrome / chromium / edge / brave / ego / all，--browser ego 与 all 合并保留已有授权）
+   ./engine/bin/linkswift-host --debug-http 127.0.0.1:17300 --allow-loopback --debug-origin chrome-extension://EXTENSION_ID
+   ```
+
+   在扩展设置中勾选「启用本地回环调试通道」，将服务地址设为 `http://127.0.0.1:17300`，填入终端打印的 `token` 并保存。演示结束后停止该进程，关闭调试通道。
+
+   **真实网盘** 使用默认网络策略，注册 Native Messaging Host。以下示例中，将 `EXTENSION_ID` 换成实际 ID，省略该参数时自动识别。
+
+   ```sh
+   # macOS（支持 chrome / chromium / edge / brave / ego / all）
    ./engine/scripts/install-host.sh --browser ego EXTENSION_ID
 
    # Linux（支持 chrome / chromium / edge / brave / ego / all，或指定 --user-data-dir <目录>）
@@ -266,6 +279,8 @@ LINKSWIFT_E2E_BROWSER=ego npm run test:e2e
 
 ## 六、引擎调试模式参数
 
+Native Messaging 和 `--debug-http` 默认都禁止下载到回环、内网、链路本地及保留地址。`--allow-loopback` 单独授权回环，`--allow-private-network` 单独授权 RFC 1918、IPv6 ULA 和 CGNAT。两项授权仅对本次进程生效。直连时引擎检查全部 DNS 结果并连接通过检查的 IP。使用代理时引擎检查目标 URL 中的主机名和 IP 字面量，代理负责解析域名并限制其实际可达地址。国际化域名请使用 ASCII IDNA A-label 形式。
+
 默认情况下 `engine/bin/linkswift-host` 以 Native Messaging `stdio` 模式运行（可用 `--version` 查看版本，或传入 `--proxy <system|http://...|https://...|socks5://...>` 指定默认代理）。若需脱离浏览器调试本地接口，可手动启用受限回环调试模式（默认关闭）：
 
 ```sh
@@ -276,4 +291,4 @@ LINKSWIFT_E2E_BROWSER=ego npm run test:e2e
 - 启动时仅在 `stderr` 打印一次随机生成的 Bearer 密钥；
 - 服务端严格校验请求 `Host` 必须为 `127.0.0.1:<port>`，且必须携带唯一 `Origin` 头（未传 `--debug-origin` 时仅放行 `chrome-extension://<32位ID>`，传入后仅放行白名单源）；
 - `POST /v1/rpc` 需携带 `Authorization: Bearer <token>`（例如 `curl -H "Host: 127.0.0.1:8765" -H "Origin: http://127.0.0.1:3000" -H "Authorization: Bearer <token>" -H "Content-Type: application/json" -d '{"v":1,"id":"e5e58bea-f856-44f5-a294-aa8ac3bd1a19","op":"get","jobId":"379aad94-bb70-465c-aa6b-000061d93523"}' http://127.0.0.1:8765/v1/rpc`）。将 `jobId` 换成实际任务 ID，示例 ID 未命中时返回 `NOT_FOUND`。
-- `GET /v1/events` 升级为 WebSocket 后须在 3 秒内发送 `{"type":"auth","token":"<token>"}` 才可订阅任务进度，并附带服务端心跳与空闲超时清理。
+- `GET /v1/events` 每个服务最多接纳 32 个 WebSocket 连接，其中最多 8 个待认证。超限时升级前返回 HTTP 429。升级后须在 3 秒内发送 `{"type":"auth","token":"<token>"}` 才可订阅任务进度，并附带服务端心跳与空闲超时清理。

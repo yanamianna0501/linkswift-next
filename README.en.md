@@ -26,6 +26,7 @@ Based on [hmjz100/LinkSwift](https://github.com/hmjz100/LinkSwift) (© 2022 hmjz
    | macOS on Apple silicon | `linkswift-next-<version>-darwin-arm64.tar.gz` |
    | macOS on Intel | `linkswift-next-<version>-darwin-amd64.tar.gz` |
    | Linux x64 | `linkswift-next-<version>-linux-amd64.tar.gz` |
+   | Linux ARM64 | `linkswift-next-<version>-linux-arm64.tar.gz` |
 
 2. **Load the extension.** Open `chrome://extensions` in Chrome or Chromium 128+, `edge://extensions` in Edge or `brave://extensions` in Brave. Enable **Developer mode**, click **Load unpacked** and select the extracted **`extension/`** folder.
 3. **Register the engine.** On Windows, double-click **`install-host.bat`**. On macOS or Linux, open a terminal in the extracted folder and run **`./engine/scripts/install-host.sh`**. Open LinkSwift → **Install download engine** → **Check again** and look for **Engine connected**.
@@ -37,6 +38,7 @@ The installer automatically selects a single matching extension ID. If several m
 
 - Windows copies the engine to `%LOCALAPPDATA%\LinkSwift\bin\linkswift-host.exe`. Use `install-host.bat EXTENSION_ID -Browsers chrome,edge` to specify an ID and browsers. Add `-InPlace` to run the extracted engine directly.
 - macOS copies the engine to `~/Library/Application Support/LinkSwift/bin/`. Linux runs the extracted `engine/bin/linkswift-host` directly. Both accept `./engine/scripts/install-host.sh --browser chrome EXTENSION_ID`. Replace `EXTENSION_ID` with your actual ID.
+- The installer keeps existing extension IDs by default. On macOS and Linux, merging an existing manifest requires `jq`, Python 3 or Node.js. To keep only the current ID, add `--replace` on macOS or Linux, or `-ReplaceOrigins` on Windows.
 - Keep `extension/` in place. Moving it can change the ID. If you move it, load the new folder and rerun the installer.
 
 </details>
@@ -73,6 +75,14 @@ Baidu Netdisk (百度网盘), Aliyun Drive / Alipan (阿里云盘), Quark (夸�
 With Node.js 26+ and Go 1.24+, run `npm ci` and `npm run verify`. Build a release with `npm run build:release-bundle -- --target=linux-amd64` or use `npm run build:windows-bundle` for a local Windows x64 ZIP.
 
 To try the UI offline, run `npm run build:classroom` and `npm run start:mockdrive`. Load `packages/extension/dist-classroom/` and visit the printed URL. The screenshots use this local test drive. See the [architecture diagram](./README.md#二架构设计与核心亮点) and [source build guide](./README.md#四源码构建与打包) for details.
+
+For local MockDrive downloads, run `npm run build:engine` in another terminal. Replace `EXTENSION_ID` with the classroom extension ID and start the host with loopback access for this process only.
+
+```sh
+./engine/bin/linkswift-host --debug-http 127.0.0.1:17300 --allow-loopback --debug-origin chrome-extension://EXTENSION_ID
+```
+
+Enable loopback debugging in the extension settings, enter `http://127.0.0.1:17300` and the printed token, then save. Stop the process and disable debugging when done.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mockdrive-oauth-dark.png" />

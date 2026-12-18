@@ -2,15 +2,20 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s [--browser all|ego|chrome|chromium|edge|brave | --user-data-dir <directory>] [extension-id]\n' "${0##*/}"
+  printf 'Usage: %s [--replace] [--browser all|ego|chrome|chromium|edge|brave | --user-data-dir <directory>] [extension-id]\n' "${0##*/}"
 }
 
+replace=false
 browser=
 user_data_dir=
 extension_id=
 explicit_id=false
 while (($#)); do
   case "$1" in
+    --replace)
+      replace=true
+      shift
+      ;;
     --browser)
       if (($# < 2)) || [[ -z "$2" ]]; then usage >&2; exit 2; fi
       browser=$2
@@ -256,7 +261,7 @@ write_manifest() {
   local destination=$1
   local manifest="$destination/org.linkswift.engine.json"
   local origins="[\"chrome-extension://$extension_id/\"]"
-  if [[ "${2:-}" == merge && -e "$manifest" ]]; then
+  if [[ "$replace" == false && -e "$manifest" ]]; then
     origins=$(merge_origins "$manifest")
   fi
   mkdir -p -- "$destination"
@@ -284,8 +289,8 @@ fi
 
 if [[ "$browser" == ego || ( "$browser" == all && -n "$ego_dir" ) ]]; then
   # ego lite also reads Chrome's registration. Keep each browser's existing grants separate.
-  write_manifest "$ego_dir" merge
-  write_manifest "$chrome_dir" merge
+  write_manifest "$ego_dir"
+  write_manifest "$chrome_dir"
 elif [[ "$browser" == all || "$browser" == chrome ]]; then
   write_manifest "$chrome_dir"
 fi
@@ -293,10 +298,10 @@ if [[ "$browser" == all || "$browser" == chromium ]]; then
   write_manifest "$chromium_dir"
 fi
 if [[ "$browser" == all || "$browser" == edge ]]; then
-  write_manifest "$edge_dir" merge
+  write_manifest "$edge_dir"
 fi
 if [[ "$browser" == all || "$browser" == brave ]]; then
-  write_manifest "$brave_dir" merge
+  write_manifest "$brave_dir"
 fi
 if [[ "$browser" == ego || ( "$browser" == all && -n "$ego_dir" ) ]]; then
   # The classroom manifest pins its ID with a public key. Live unpacked IDs depend on the path.

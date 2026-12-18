@@ -4,10 +4,16 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { createManifest, hostTarget, parseTarget, planBundle, renderReadme, sha256 } from './build-release-bundle.mjs';
+import { createManifest, hostTarget, parseTarget, planBundle, renderReadme, sha256, targets } from './build-release-bundle.mjs';
 
 const version = '1.2.3';
-const targets = ['darwin-arm64', 'darwin-amd64', 'linux-amd64', 'linux-arm64', 'windows-amd64'];
+
+test('release matrix covers every supported target exactly once', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
+  const matrix = /matrix:\s*target:\s*(\[.*\])/.exec(workflow);
+  assert.ok(matrix);
+  assert.deepEqual(JSON.parse(matrix[1]).sort(), [...targets].sort());
+});
 
 test('maps Node host names to supported Go targets and rejects unsupported input', () => {
   assert.equal(hostTarget('darwin', 'arm64'), 'darwin-arm64');
@@ -72,6 +78,7 @@ test('quickstarts describe the bundled installer, browser selection and host loc
   assert.match(mac, /Application Support\/LinkSwift\/bin/);
   assert.match(linux, /engine\/bin/);
   for (const unix of [mac, linux]) {
+    assert.match(unix, /默认合并已有授权.*--replace/);
     assert.match(unix, /\.\/engine\/scripts\/install-host\.sh --browser chrome EXTENSION_ID/);
     assert.match(unix, /^ {3}\.\/engine\/scripts\/install-host\.sh$/m);
     assert.doesNotMatch(unix, /install-host\.bat/);
@@ -84,13 +91,13 @@ test('quickstarts describe the bundled installer, browser selection and host loc
   assert.doesNotMatch(windows, /install-host\.sh/);
 });
 
-test('both quick starts link to Releases and name the four published archives', () => {
+test('both quick starts link to Releases and name every published archive', () => {
   for (const [file, placeholder] of [['README.md', '<版本>'], ['README.en.md', '<version>']]) {
     const doc = readFileSync(new URL('../' + file, import.meta.url), 'utf8');
     const quickStart = doc.split(/^## /m)[1];
     assert.match(quickStart, /github\.com\/yanamianna0501\/linkswift-next\/releases\/latest/);
     assert.doesNotMatch(doc, /dist-windows-bundle\.zip/);
-    for (const target of targets.filter(target => target !== 'linux-arm64')) {
+    for (const target of targets) {
       const { archive } = planBundle(target, version, target);
       assert.ok(quickStart.includes(archive.replace(version, placeholder)), file + ': ' + target);
     }
@@ -98,7 +105,7 @@ test('both quick starts link to Releases and name the four published archives', 
 });
 
 for (const target of ['linux-amd64', 'windows-amd64']) {
-  test(`--skip-build packages and extracts ${target} using only staged inputs`, t => {
+  test(`--skip-build packages and extracts ${target} using only staged inputs`, async t => {
     const root = mkdtempSync(join(tmpdir(), 'linkswift release '));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const plan = planBundle(target, version, hostTarget(process.platform, process.arch));
@@ -112,13 +119,19 @@ for (const target of ['linux-amd64', 'windows-amd64']) {
     write('packages/extension/manifest/live.json', manifest);
     write('packages/extension/dist-live/manifest.json', manifest);
     write('packages/extension/dist-live/assets/worker.js', 'worker');
-    write(plan.sourceBinary, Buffer.from([0, 128, 255]));
+    write('engine/go.mod', 'module github.com/linkswift/linkswift-next/engine\n\ngo 1.24.0\n');
+    const main = 'engine/cmd/linkswift-host/main.go';
+    write(main, 'package main\nfunc main() {}\n');
     for (const file of ['install-host.sh', 'install-host.ps1', 'install-host.bat']) {
       write('engine/scripts/' + file, readFileSync(new URL('../engine/scripts/' + file, import.meta.url)));
     }
     const script = 'scripts/build-release-bundle.mjs';
     mkdirSync(join(root, 'scripts'));
     copyFileSync(new URL('./build-release-bundle.mjs', import.meta.url), join(root, script));
+    for (const file of ['build.mjs', 'host-metadata.mjs']) {
+      copyFileSync(new URL('../engine/scripts/' + file, import.meta.url), join(root, 'engine/scripts', file));
+    }
+    execFileSync(process.execPath, ['engine/scripts/build.mjs', '--target=' + plan.goTarget], { cwd: root });
     const args = [script, '--skip-build', '--target=' + target, '--out-dir', 'release files'];
     execFileSync(process.execPath, args, { cwd: root });
     const archive = join(root, 'release files', plan.archive);
@@ -140,6 +153,7 @@ for (const target of ['linux-amd64', 'windows-amd64']) {
     }
     assert.equal(actual.target, target);
     assert.equal(actual.version, version);
+    assert.match(actual.sourceFingerprint, /^[0-9a-f]{64}$/);
     const paths = [plan.binary, ...plan.installers, 'extension/manifest.json', 'extension/assets/worker.js', 'README.txt'];
     assert.deepEqual(Object.keys(actual.sha256), paths.sort());
     for (const path of paths) assert.equal(actual.sha256[path], sha256(read(path)));
@@ -149,8 +163,41 @@ for (const target of ['linux-amd64', 'windows-amd64']) {
     }
 
     const original = readFileSync(archive);
+    const run = () => execFileSync(process.execPath, args, { cwd: root, stdio: 'pipe' });
+    const exe = join(root, plan.sourceBinary);
+    const bytes = readFileSync(exe);
+    await t.test('rejects missing metadata and modified binary bytes', () => {
+      const stamp = exe + '.build.json';
+      const metadata = readFileSync(stamp);
+      rmSync(stamp);
+      assert.throws(run, /Missing native host build metadata/);
+      writeFileSync(stamp, metadata);
+      write(plan.sourceBinary, Buffer.concat([bytes, Buffer.from('modified')]));
+      assert.throws(run, /Stale or modified native host/);
+      write(plan.sourceBinary, bytes);
+    });
+    await t.test('rejects stale binaries after a source edit', () => {
+      const source = readFileSync(join(root, main));
+      write(main, 'package main\nfunc main() { println(123) }\n');
+      assert.throws(run, /Stale or modified native host/);
+      write(main, source);
+    });
+    if (target === 'linux-amd64') {
+      await t.test('rejects a different architecture, OS or main entrypoint', () => {
+        const compile = (os, arch, entry) => execFileSync('go', ['build', '-trimpath', '-o', exe, entry], {
+          cwd: join(root, 'engine'), env: { ...process.env, GOOS: os, GOARCH: arch, CGO_ENABLED: '0' },
+        });
+        compile('linux', 'arm64', './cmd/linkswift-host');
+        assert.throws(run, /GOARCH=amd64/);
+        compile('windows', 'amd64', './cmd/linkswift-host');
+        assert.throws(run, /GOOS=linux/);
+        compile('linux', 'amd64', './cmd/linkswift-host/main.go');
+        assert.throws(run, /path\s+github.com\/linkswift/);
+        write(plan.sourceBinary, bytes);
+      });
+    }
     write('packages/extension/dist-live/manifest.json', JSON.stringify({ version, key: 'classroom' }));
-    assert.throws(() => execFileSync(process.execPath, args, { cwd: root, stdio: 'pipe' }), /live profile/);
+    assert.throws(run, /live profile/);
     assert.deepEqual(readFileSync(archive), original);
   });
 }
@@ -216,6 +263,8 @@ for (const [platform, parser] of [['Darwin', 'jq'], ['Linux', 'python3']]) {
       assert.deepEqual(origins(brave), [origin(first), origin(second)]);
       assert.match(run(onlyChrome), /Detected LinkSwift/);
       assert.equal(run([...onlyChrome, second]), '');
+      assert.deepEqual(origins(chrome), [origin(first), origin(second)]);
+      assert.equal(run([...onlyChrome, '--replace', second]), '');
       assert.deepEqual(origins(chrome), [origin(second)]);
       const custom = ['--user-data-dir', join(root, 'custom')];
       assert.match(run(custom, first + '\n'), /No LinkSwift/);
@@ -223,6 +272,8 @@ for (const [platform, parser] of [['Darwin', 'jq'], ['Linux', 'python3']]) {
       assert.deepEqual(origins(custom[1]), [origin(first)]);
       write(join(custom[1], 'Default/Preferences'), prefs({ [second]: named }));
       assert.match(run(custom), /Detected LinkSwift/);
+      assert.deepEqual(origins(custom[1]), [origin(first), origin(second)]);
+      assert.match(run(['--replace', ...custom]), /Detected LinkSwift/);
       assert.deepEqual(origins(custom[1]), [origin(second)]);
     });
 }

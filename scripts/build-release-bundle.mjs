@@ -1,13 +1,15 @@
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import {
   existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
+import { sha256, sourceFingerprint, verifyGoHost } from '../engine/scripts/host-metadata.mjs';
+
+export { sha256 };
 
 const root = resolve(import.meta.dirname, '..');
-const targets = ['darwin-arm64', 'darwin-amd64', 'linux-amd64', 'linux-arm64', 'windows-amd64'];
+export const targets = ['darwin-arm64', 'darwin-amd64', 'linux-amd64', 'linux-arm64', 'windows-amd64'];
 
 export function hostTarget(platform, arch) {
   return `${platform === 'win32' ? 'windows' : platform}-${arch === 'x64' ? 'amd64' : arch}`;
@@ -58,6 +60,7 @@ export function renderReadme(target) {
     os === 'darwin' ? '引擎将复制到 ~/Library/Application Support/LinkSwift/bin/。'
       : '引擎从解压目录中的 engine/bin/ 直接运行，请保留该目录。',
     '自动识别使用 jq 或 Python 3。也可指定 ID 和浏览器（chrome、chromium、edge、brave、ego（ego lite）或 all）。',
+    '默认合并已有授权（需 jq、Python 3 或 Node.js）。如需仅保留当前 ID，请加 --replace。',
     '  ./engine/scripts/install-host.sh --browser chrome EXTENSION_ID',
     '如遇执行权限错误，先运行 chmod +x engine/bin/linkswift-host engine/scripts/install-host.sh',
   ];
@@ -73,10 +76,6 @@ export function renderReadme(target) {
     ...options,
     '命令中的 EXTENSION_ID 请替换为实际扩展 ID。', '',
   ].join(windows ? '\r\n' : '\n');
-}
-
-export function sha256(bytes) {
-  return createHash('sha256').update(bytes).digest('hex');
 }
 
 /** @param {Record<string, Buffer>} files */
@@ -95,9 +94,18 @@ export function createManifest(target, version, files) {
 function collectFiles(plan) {
   const extension = join(root, 'packages/extension');
   const dist = join(extension, 'dist-live');
+  const exe = join(root, plan.sourceBinary);
+  const { os, arch } = parseTarget(plan.target);
+  verifyGoHost(exe, os, arch);
+  const stamp = exe + '.build.json';
+  if (!existsSync(stamp)) throw new Error('Missing native host build metadata. Rebuild without --skip-build.');
+  const build = JSON.parse(readFileSync(stamp, 'utf8'));
+  const bytes = readFileSync(exe);
+  if (build.sha256 !== sha256(bytes) || build.sourceFingerprint !== sourceFingerprint(root)) {
+    throw new Error('Stale or modified native host. Rebuild without --skip-build.');
+  }
   /** @type {Record<string, Buffer>} */
-  const files = { [plan.binary]: readFileSync(join(root, plan.sourceBinary)) };
-  if (!files[plan.binary].length) throw new Error('Empty native host binary');
+  const files = { [plan.binary]: bytes };
   for (const entry of readdirSync(dist, { recursive: true, withFileTypes: true })) {
     if (entry.isDirectory()) continue;
     if (!entry.isFile()) throw new Error(`Unexpected extension entry: ${entry.name}`);
@@ -112,14 +120,14 @@ function collectFiles(plan) {
     files[installer] = Buffer.from(script.replace(/\r?\n/g, plan.windows ? '\r\n' : '\n'));
   }
   files['README.txt'] = Buffer.from(renderReadme(plan.target));
-  const manifest = createManifest(plan.target, plan.version, files);
+  const manifest = { ...createManifest(plan.target, plan.version, files), sourceFingerprint: build.sourceFingerprint };
   files['bundle-manifest.json'] = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
-  return files;
+  return { files, fingerprint: build.sourceFingerprint };
 }
 
 /** @param {ReturnType<typeof planBundle>} plan */
 function packageBundle(plan, outDir) {
-  const files = collectFiles(plan);
+  const { files, fingerprint } = collectFiles(plan);
   mkdirSync(outDir, { recursive: true });
   const stage = mkdtempSync(join(outDir, '.bundle-'));
   const bundle = join(stage, plan.name);
@@ -143,6 +151,7 @@ function packageBundle(plan, outDir) {
       execFileSync('zip', ['-qr', plan.archive, plan.name], options);
     }
 
+    if (sourceFingerprint(root) !== fingerprint) throw new Error('Host sources changed during packaging');
     if (existsSync(output)) renameSync(output, previous);
     try {
       renameSync(bundle, output);
@@ -172,12 +181,11 @@ function main() {
   const extension = JSON.parse(readFileSync(join(root, 'packages/extension/package.json'), 'utf8'));
   if (version !== extension.version) throw new Error('Version mismatch between root and extension packages');
   const { goTarget } = parseTarget(target);
-  let buildHost = host;
+  const { GOHOSTOS, GOHOSTARCH } = JSON.parse(execFileSync('go', ['env', '-json', 'GOHOSTOS', 'GOHOSTARCH'], {
+    cwd: join(root, 'engine'), encoding: 'utf8',
+  }));
+  const buildHost = `${GOHOSTOS}-${GOHOSTARCH}`;
   if (!values['skip-build']) {
-    const { GOHOSTOS, GOHOSTARCH } = JSON.parse(execFileSync('go', ['env', '-json', 'GOHOSTOS', 'GOHOSTARCH'], {
-      cwd: join(root, 'engine'), encoding: 'utf8',
-    }));
-    buildHost = `${GOHOSTOS}-${GOHOSTARCH}`;
     execFileSync(process.execPath, ['engine/scripts/build.mjs', '--target=' + goTarget], { cwd: root, stdio: 'inherit' });
     execFileSync(process.execPath, ['scripts/build.mjs', 'live'], { cwd: join(root, 'packages/extension'), stdio: 'inherit' });
   }

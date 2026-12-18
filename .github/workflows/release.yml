@@ -9,11 +9,28 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Require the package version tag
+        run: |
+          version=$(node -p "require('./package.json').version")
+          expected="refs/tags/v$version"
+          if [[ "$GITHUB_REF" != "$expected" ]]; then
+            echo "Expected $expected, got $GITHUB_REF" >&2
+            exit 1
+          fi
+
   bundle:
+    needs: [verify, version]
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        target: [darwin-arm64, darwin-amd64, linux-amd64, windows-amd64]
+        target: ["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64", "windows-amd64"]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -23,7 +40,8 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: '1.24.x'
-          cache: false
+          cache: true
+          cache-dependency-path: engine/go.mod
       - run: npm ci
       - run: node scripts/build-release-bundle.mjs --target=${{ matrix.target }}
       - uses: actions/upload-artifact@v6
@@ -54,7 +72,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: checksums
+    needs: [verify, version, checksums]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
