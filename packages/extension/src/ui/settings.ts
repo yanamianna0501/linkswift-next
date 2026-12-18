@@ -5,7 +5,7 @@ import { credentialLabels, directoryControl, downloadText, idmDirectoryNotice, p
 import type { engineInstallGuide } from '../shared/engine-install';
 import type { ReplyData, SettingsDirectoryUpdate, UIMessage } from '../shared/messages';
 import { profile } from '../shared/routes';
-import { invalidDirectoryPatch, rpcEndpoint, rpcExporters, validIdmClientId, validProxy, validSpeed } from '../worker/settings';
+import { invalidDirectoryPatch, migrateSettings, rpcEndpoint, rpcExporters, validIdmClientId, validProxy, validSpeed } from '../worker/settings';
 import type { CredentialMode, DirectoryTarget, DownloadMode, ExternalDownloader, ProviderRoute, SecretUpdate, Settings, SettingsPatch } from '../worker/settings';
 
 const loopbackOrigin = 'http://127.0.0.1/*';
@@ -18,7 +18,7 @@ const modeLabels: Record<DownloadMode, string> = { auto: '自动', engine: 'Go �
 const externalLabels: Record<ExternalDownloader, string> = { none: '不使用外部下载器', ...rpcNames };
 type EngineGuide = ReturnType<typeof engineInstallGuide>;
 type Send = (message: UIMessage) => Promise<ReplyData>;
-export type SettingsPanel = HTMLElement & { onlinkswiftSettings?: (settings: Settings) => void; onlinkswiftDirectory?: (update: SettingsDirectoryUpdate) => void };
+export type SettingsPanel = HTMLElement & { onlinkswiftSettings?: (settings: unknown) => void; onlinkswiftDirectory?: (update: SettingsDirectoryUpdate) => void };
 
 const svgNamespace = 'http://www.w3.org/2000/svg';
 function groupIcon(paths: string[]) {
@@ -91,6 +91,82 @@ function note(text: string, callout = false) {
   return node;
 }
 
+function optionalPermissions(settings: Settings) {
+  const items: chrome.permissions.Permissions[] = [];
+  if (settings.notifications.onComplete || settings.notifications.onError) {
+    items.push({ permissions: ['notifications'] });
+  }
+  if (profile === 'live') {
+    const defaults = migrateSettings(undefined);
+    const origins = new Set<string>();
+    const routes = Object.values(settings.providerRoutes);
+    for (const target of rpcExporters) {
+      const config = settings.rpc[target];
+      if (target === settings.externalDownloader || routes.includes(target) ||
+          new URL(config.endpoint).href !== new URL(defaults.rpc[target].endpoint).href || config.directory || config.username) {
+        origins.add(rpcOrigin(config.endpoint));
+      }
+    }
+    if (settings.debug.enabled) origins.add(loopbackOrigin);
+    for (const origin of origins) items.push({ origins: [origin] });
+  }
+  return items;
+}
+
+function importPermissionNotice(getSettings: () => Settings) {
+  const status = document.createElement('p');
+  status.className = 'settings-note settings-callout';
+  status.setAttribute('role', 'status');
+  const request = document.createElement('button');
+  request.type = 'button';
+  ui.label(request, '授予缺少的权限');
+  status.hidden = request.hidden = true;
+  let revision = 0;
+
+  async function refresh(requested = false) {
+    const check = ++revision;
+    request.disabled = true;
+    const items = optionalPermissions(getSettings());
+    const granted = await Promise.all(items.map(async item => {
+      try { return await chrome.permissions.contains(item); }
+      catch { return false; }
+    }));
+    if (revision !== check) return;
+    const missing = items.filter((_, index) => !granted[index]);
+    const newlyMissing = request.hidden && missing.length > 0;
+    request.hidden = !missing.length;
+    status.hidden = !requested && !missing.length;
+    if (!missing.length) {
+      ui.label(status, requested ? '所需权限已全部授予。' : '');
+      status.dataset.tone = 'success';
+      return;
+    }
+
+    const permissions = missing.flatMap(item => item.permissions ?? []);
+    const origins = missing.flatMap(item => item.origins ?? []);
+    status.dataset.tone = 'error';
+    ui.bind(status, () => {
+      const names = [...permissions.map(() => ui.t('桌面通知')), ...origins.map(origin => origin.slice(0, -2))];
+      status.textContent = ui.t(requested ? '仍缺少以下权限，相关功能暂不可用。' : '导入的配置缺少以下权限，相关功能暂不可用。') +
+        ' ' + names.join(' · ');
+    });
+    request.disabled = false;
+    if (newlyMissing) request.scrollIntoView?.({ block: 'nearest' });
+    request.onclick = async () => {
+      if (check !== revision) return;
+      request.disabled = true;
+      try {
+        // The request must start in the click handler, before the first await.
+        await chrome.permissions.request({
+          ...(permissions.length && { permissions }), ...(origins.length && { origins }),
+        });
+      } catch { /* Recheck actual grants even if the prompt was dismissed. */ }
+      await refresh(check === revision);
+    };
+  }
+  return { status, request, refresh };
+}
+
 export async function loadSettings(panel: SettingsPanel, send: Send, guide: EngineGuide, applyPreferences: (settings: Settings) => void) {
   panel.setAttribute('aria-busy', 'true');
   const state = document.createElement('p');
@@ -102,8 +178,9 @@ export async function loadSettings(panel: SettingsPanel, send: Send, guide: Engi
   try {
     const result = await send({ type: 'settings' });
     if (result.ok && result.settings) {
-      renderSettings(panel, result.settings, send, state, guide, applyPreferences);
-      applyPreferences(result.settings);
+      const settings = migrateSettings(result.settings);
+      renderSettings(panel, settings, send, state, guide, applyPreferences);
+      applyPreferences(settings);
       return;
     }
     error = result.ok ? '未收到设置。' : result.error;
@@ -121,8 +198,7 @@ export async function loadSettings(panel: SettingsPanel, send: Send, guide: Engi
   panel.append(retry);
 }
 
-function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, state: HTMLElement, guide: EngineGuide, applyPreferences: (settings: Settings) => void) {
-  let settings = structuredClone(initial);
+function renderSettings(panel: SettingsPanel, settings: Settings, send: Send, state: HTMLElement, guide: EngineGuide, applyPreferences: (settings: Settings) => void) {
   const form = document.createElement('form');
   const scroll = document.createElement('div');
   scroll.className = 'settings-scroll';
@@ -134,15 +210,18 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     note('自动模式优先使用已配置的外部下载器。未配置时使用已连接的 Go 引擎，或复制直链。含访问令牌的直链需先确认。', true));
 
   function directory(label: string, value: string, target: DirectoryTarget) {
-    const control = directoryControl(document, label, value, settings.recentDirs, async (initialDir) => {
+    return directoryControl(document, label, value, settings.recentDirs, async (initialDir) => {
       const reply = await send({ type: 'pick_directory', initialDir, persistTarget: target });
-      if (reply.ok && reply.directory?.path) {
-        applyPickedDirectory({ type: 'settings.directory', target, path: reply.directory.path,
-          recentDirs: reply.settings?.recentDirs ?? settings.recentDirs });
+      if (!reply.ok) return reply;
+      const next = reply.settings ? migrateSettings({
+        ...reply.settings,
+        recentDirs: Array.isArray(reply.settings.recentDirs) ? reply.settings.recentDirs : settings.recentDirs,
+      }) : settings;
+      if (reply.directory?.path) {
+        applyPickedDirectory({ type: 'settings.directory', target, path: reply.directory.path, recentDirs: next.recentDirs });
       }
-      return reply;
+      return { ...reply, settings: next };
     });
-    return control;
   }
   const engine = group('Go 下载引擎', ['M13 2L4 14h7l-1 8 10-12h-7l0-8z']);
   const engineDir = directory('默认下载目录', settings.engine.downloadDir, 'engine');
@@ -209,6 +288,40 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   });
   preferences.append(locale.wrapper);
 
+  let discardedSecrets = 0;
+  function bindSecret(key: SecretUpdate['key'], endpoint: HTMLInputElement, secret: HTMLInputElement) {
+    let origin: string | undefined;
+    function currentOrigin() {
+      const url = rpcEndpoint(endpoint.value, key === 'debug' ? undefined : key);
+      return url ? new URL(url).origin : undefined;
+    }
+    function clear() {
+      secret.value = '';
+      origin = undefined;
+      clearInvalid(secret);
+    }
+    function check(changedElsewhere = false) {
+      if (!secret.value || (!changedElsewhere && origin && origin === currentOrigin())) return true;
+      clear();
+      discardedSecrets++;
+      const label = key === 'debug' ? '调试会话密钥' : rpcNames[key];
+      ui.bind(feedback, () => {
+        feedback.textContent = ui.t(label) + ' · ' + ui.t('连接地址已更改，已清除未保存的密钥。请核对地址后重新输入。');
+      });
+      feedback.dataset.tone = 'error';
+      syncDirty();
+      return false;
+    }
+    secret.oninput = secret.onchange = () => { origin = secret.value ? currentOrigin() : undefined; };
+    endpoint.oninput = endpoint.onchange = () => { check(); };
+    function update(): SecretUpdate | undefined {
+      if (!secret.value || !origin) return;
+      const previousOrigin = key === 'debug' ? settings.debug.origin : new URL(settings.rpc[key].endpoint).origin;
+      return { key, value: secret.value, origin, ...(previousOrigin !== origin && { previousOrigin }) };
+    }
+    return { clear, check, update };
+  }
+
   const rpc = group('外部下载器 RPC', ['M12 22v-5', 'M9 8V2', 'M15 8V2', 'M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z']);
   const rpcTarget = select('RPC 下载器', rpcNames,
     settings.externalDownloader === 'none' ? 'aria2' : settings.externalDownloader);
@@ -223,6 +336,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     const username = field('比特彗星用户名', current.username);
     username.node.spellcheck = false;
     const secret = field(target === 'idm' ? 'IDM Client ID' : '导出器密钥', '', 'password');
+    const binding = bindSecret(target, endpoint.node, secret.node);
     const region = document.createElement('div');
     region.className = 'settings-fields';
     region.append(endpoint.wrapper, dir?.wrapper ?? note(idmDirectoryNotice, true), secret.wrapper);
@@ -239,6 +353,17 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     const connection = document.createElement('p');
     connection.className = 'connection-status';
     connection.setAttribute('role', 'status');
+    let revision = 0;
+    function invalidateTest() {
+      revision++;
+      test.disabled = false;
+      ui.label(connection, '');
+      delete connection.dataset.tone;
+    }
+    for (const node of [endpoint.node, secret.node, username.node]) {
+      node.addEventListener('input', invalidateTest);
+      node.addEventListener('change', invalidateTest);
+    }
     test.onclick = async () => {
       const url = rpcEndpoint(endpoint.node.value, target);
       if (!url) {
@@ -247,35 +372,47 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
         focusInvalid(endpoint.node, target);
         return;
       }
+      if (!binding.check()) return invalidateTest();
+      const tested = revision;
       test.disabled = true;
       ui.label(connection, '检测中…');
       connection.dataset.tone = 'loading';
+      const credential = binding.update();
       const draft = { endpoint: endpoint.node.value, username: username.node.value,
-        ...(secret.node.value ? { secret: secret.node.value } : {}) };
+        ...(credential && { secret: credential.value, origin: credential.origin }) };
       try {
-        if (profile === 'live' && !await chrome.permissions.request({ origins: [rpcOrigin(url)] })) {
+        const allowed = profile !== 'live' || await chrome.permissions.request({ origins: [rpcOrigin(url)] });
+        if (tested !== revision) return;
+        if (!allowed) {
           ui.label(connection, rpcOrigin(url) === loopbackOrigin ? '请授予本地回环地址（127.0.0.1）访问权限。' :
             '请先在扩展设置中授予该 RPC 地址访问权限。');
           connection.dataset.tone = 'error';
           return;
         }
+        if (credential && (credential.value !== secret.node.value || credential.origin !== binding.update()?.origin)) {
+          ui.label(connection, '连接地址已更改，请核对地址后重新输入密钥。');
+          connection.dataset.tone = 'error';
+          return;
+        }
         const result = await send({ type: 'rpc.test', target, draft });
+        if (tested !== revision) return;
         ui.bind(connection, () => {
           connection.textContent = result.ok ? ui.t('已连接') + (result.connection ? ' · ' + ui.t(result.connection) : '') :
             ui.t('未连接') + ' · ' + ui.t(result.error);
         });
         connection.dataset.tone = result.ok ? 'success' : 'error';
       } catch {
+        if (tested !== revision) return;
         ui.bind(connection, () => { connection.textContent = ui.t('未连接') + ' · ' + ui.t('LinkSwift 暂不可用。'); });
         connection.dataset.tone = 'error';
       } finally {
-        test.disabled = false;
+        if (tested === revision) test.disabled = false;
       }
     };
     testRow.append(test, connection);
     region.append(testRow);
     rpc.append(region);
-    return { target, region, endpoint: endpoint.node, dir, username: username.node, secret: secret.node };
+    return { target, region, binding, invalidateTest, endpoint: endpoint.node, dir, username: username.node, secret: secret.node };
   });
   const persistSecrets = checkbox('本地持久化保存 RPC 密钥', settings.persistRpcSecrets);
   rpc.append(persistSecrets.wrapper, note('开启时密钥保存在此浏览器的本地扩展存储中。关闭时只保存在当前浏览器会话，并清除本地副本。'));
@@ -334,6 +471,7 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   const debugOrigin = field('调试服务地址', settings.debug.origin, 'url');
   debugOrigin.node.spellcheck = false;
   const debugKey = field('调试会话密钥', '', 'password');
+  const debugBinding = bindSecret('debug', debugOrigin.node, debugKey.node);
   const debugFields = document.createElement('div');
   debugFields.className = 'settings-fields';
   debugFields.append(debugOrigin.wrapper, debugKey.wrapper);
@@ -367,6 +505,8 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   feedback.setAttribute('role', 'status');
   footer.append(save, dirtyBadge, feedback);
   const backup = group('诊断与配置备份', ['M12 3v12m-4-4 4 4 4-4', 'M4 15v5h16v-5']);
+  const permissions = importPermissionNotice(() => settings);
+  let imported = false;
   const includeSecrets = checkbox('包含密钥（明文）', false);
   const file = field('导入配置', '', 'file');
   file.node.accept = '.json,application/json';
@@ -381,10 +521,11 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
         report(result.ok ? '无法导入，请检查设置文件。' : result.error, 'error');
         return;
       }
-      for (const draft of drafts) draft.secret.value = '';
-      debugKey.node.value = '';
+      for (const draft of drafts) draft.binding.clear();
+      debugBinding.clear();
       clearInvalid();
       includeSecrets.node.checked = false;
+      imported = true;
       syncSettings(result.settings, true);
       if (settings.externalDownloader !== 'none') {
         rpcTarget.node.value = settings.externalDownloader;
@@ -421,7 +562,8 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     };
     return button;
   }
-  backup.append(exportButton('diagnostics.export'), includeSecrets.wrapper, exportButton('settings.export'), file.wrapper);
+  backup.append(exportButton('diagnostics.export'), includeSecrets.wrapper, exportButton('settings.export'), file.wrapper,
+    permissions.status, permissions.request);
   controls.append(routing, rpc, engine, network, files, preferences, cli, advanced, backup);
   scroll.append(controls);
   form.append(scroll, footer);
@@ -446,7 +588,8 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     inputNode.scrollIntoView?.({ block: 'center', behavior: reducedMotion ? 'instant' : 'smooth' });
   }
 
-  function syncSettings(next: Settings, saved = false) {
+  function syncSettings(value: unknown, saved = false) {
+    const next = migrateSettings(value);
     // Refresh clean fields while preserving this window's drafts.
     function update(node: HTMLInputElement | HTMLSelectElement, before: string, after: string) {
       if (saved || node.value === before) node.value = after;
@@ -474,19 +617,23 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     update(cliShell.node, settings.cli.shell, next.cli.shell);
     update(cliTool.node, settings.cli.tool, next.cli.tool);
     update(engineDir.input, settings.engine.downloadDir, next.engine.downloadDir);
+    if (!saved && settings.debug.origin !== next.debug.origin) debugBinding.check(true);
     update(debugOrigin.node, settings.debug.origin, next.debug.origin);
     update(baiduId.node, settings.baiduClientId, next.baiduClientId);
     if (saved || persistSecrets.node.checked === settings.persistRpcSecrets) persistSecrets.node.checked = next.persistRpcSecrets;
     if (saved || debug.node.checked === settings.debug.enabled) debug.node.checked = next.debug.enabled;
-    for (const { target, endpoint, username, dir } of drafts) {
+    for (const { target, endpoint, username, dir, binding, invalidateTest } of drafts) {
       const before = settings.rpc[target];
       const after = next.rpc[target];
+      if (before.endpoint !== after.endpoint || before.username !== after.username || (saved && binding.update())) invalidateTest();
+      if (!saved && new URL(before.endpoint).origin !== new URL(after.endpoint).origin) binding.check(true);
       update(endpoint, before.endpoint, after.endpoint);
       update(username, before.username, after.username);
       if (dir) update(dir.input, before.directory, after.directory);
     }
-    settings = structuredClone(next);
+    settings = next;
     applyPreferences(settings);
+    if (imported) void permissions.refresh();
     updateRecent(settings.recentDirs);
     showDebugFields();
     syncDirty();
@@ -494,7 +641,8 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
   panel.onlinkswiftSettings = syncSettings;
 
   function syncDirty() {
-    dirtyBadge.hidden = !Object.keys(changes()).length && !secretUpdates().length;
+    dirtyBadge.hidden = !Object.keys(changes()).length && !drafts.some(draft => draft.secret.value) &&
+      !(debug.node.checked && debugKey.node.value);
   }
 
   form.addEventListener('input', (event) => {
@@ -562,13 +710,6 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
     return patch;
   }
 
-  function secretUpdates() {
-    const secrets: SecretUpdate[] = drafts.filter(({ secret }) => secret.value)
-      .map(({ target, secret }) => ({ key: target, value: secret.value }));
-    if (debug.node.checked && debugKey.node.value) secrets.push({ key: 'debug', value: debugKey.node.value });
-    return secrets;
-  }
-
   async function saveSettings() {
     clearInvalid();
     const target = external.node.value as ExternalDownloader;
@@ -616,11 +757,19 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
       return;
     }
 
+    const revision = discardedSecrets;
+    const secrets: SecretUpdate[] = [];
+    const bindings = drafts.map(draft => draft.binding);
+    if (debug.node.checked) bindings.push(debugBinding);
+    for (const binding of bindings) {
+      if (!binding.check()) return;
+      const update = binding.update();
+      if (update) secrets.push(update);
+    }
     const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     controls.disabled = true;
     save.disabled = true;
     report('正在保存…');
-    const secrets = secretUpdates();
     try {
       if (profile === 'live') {
         const origins = new Set<string>();
@@ -635,6 +784,8 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
           return;
         }
       }
+      // A storage update can invalidate the draft while the prompt is open.
+      if (revision !== discardedSecrets) return;
       const result = await send({
         type: 'settings.update', patch, ...(secrets.length ? { secrets } : {}),
       });
@@ -652,8 +803,8 @@ function renderSettings(panel: SettingsPanel, initial: Settings, send: Send, sta
         debug: { ...settings.debug, ...patch.debug },
         rpc: Object.fromEntries(rpcExporters.map(key => [key, { ...settings.rpc[key], ...patch.rpc?.[key] }])) as Settings['rpc'],
       }, true);
-      for (const draft of drafts) draft.secret.value = '';
-      if (debug.node.checked) debugKey.node.value = '';
+      for (const draft of drafts) draft.binding.clear();
+      if (debug.node.checked) debugBinding.clear();
       syncDirty();
       report('设置已保存。', 'success');
     } catch {

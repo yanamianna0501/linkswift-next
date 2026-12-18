@@ -26,7 +26,9 @@ async function call<Value>(
   }, async (response) => {
     const reply = await response.json()
     if (reply?.jsonrpc !== '2.0' || reply.id !== id) return fail('malformed')
-    if (reply.error) return fail('rejected')
+    if ('error' in reply) {
+      return Number.isInteger(reply.error?.code) && !('result' in reply) ? fail('rejected') : fail('malformed')
+    }
     const value = decode(reply.result)
     return value === null ? fail('malformed') : ok(value)
   }, fetcher)

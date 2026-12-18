@@ -235,9 +235,11 @@ export function projectPage(options: ProjectionOptions): Projection | null {
       let multiple = info.length > 1 || list(files.allFileList).length > 1;
       const root = document.querySelector('#app');
       if (/^\/(?:s|share|embed|aipan)\//.test(location.pathname) && root) {
-        const nodes = [root, ...Array.from(root.querySelectorAll('*')).slice(0, 4096)];
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
         let single: unknown;
-        for (const node of nodes) {
+        for (let i = 0; i < 4096; i++) {
+          const node = i === 0 ? root : walker.nextNode();
+          if (!node) break;
           const host = record(node);
           const component = record(host.__vueParentComponent ?? host.__vue__);
           const type = record(component.type);

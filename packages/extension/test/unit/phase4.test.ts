@@ -3,7 +3,7 @@ import type { EngineConfig, Request, Snapshot } from '@linkswift/protocol';
 import { adapters } from '../../src/adapters';
 import { buildCliBatch, sendAria2 } from '../../src/exports';
 import type { Projection } from '../../src/bridge/project';
-import type { ReplyData } from '../../src/shared/messages';
+import { WORKER_API_VERSION, type ReplyData } from '../../src/shared/messages';
 import { Destinations } from '../../src/worker/destination';
 import { createLogger } from '../../src/worker/logger';
 import { migrateSettings, SettingsStore } from '../../src/worker/settings';
@@ -36,7 +36,8 @@ describe('validated settings and backups', () => {
       notifications: { onComplete: false, onError: false }, locale: 'zh-CN',
     });
     await store.update({ providerRoutes: { baidu: 'motrix' }, notifications: { onComplete: true } },
-      [{ key: 'motrix', value: 'rpc-private' }, { key: 'debug', value: 'debug-private-value' }]);
+      [{ key: 'motrix', value: 'rpc-private', origin: 'http://127.0.0.1:16800' },
+        { key: 'debug', value: 'debug-private-value', origin: 'http://127.0.0.1:17300' }]);
     const update = { providerRoutes: { quark: 'browser' }, notifications: { onError: true }, locale: 'en',
       engine: { proxyUrl: 'socks5://localhost:1080', concurrencyPreset: 'aggressive', maxBytesPerSec: 4321 } };
     expect(await store.import(JSON.stringify(update))).toMatchObject({
@@ -57,6 +58,7 @@ describe('validated settings and backups', () => {
     { notifications: { onError: 'yes' } }, { subdirTemplate: '../' }, { conflictPolicy: 'allow' },
     { locale: 'other' }, { autoFailoverToEngine: 1 }, { rpc: { motrix: { endpoint: 'https://lan/' } } },
     { debug: { origin: 'http://192.168.0.2/' } }, { rpc: { aria2: { password: 'forbidden' } } },
+    { locale: 'en', secrets: [{ key: 'aria2', value: 'unbound' }] },
     { recentDirs: ['../bad'] }, { version: 1 }, { version: 2, secrets: [{ key: 'debug', value: 'bad\nkey' }] },
   ])('rejects malformed imports atomically (%j)', async patch => {
     const local = area();
@@ -70,7 +72,7 @@ describe('validated settings and backups', () => {
     vi.resetModules();
     const { SettingsStore, rpcEndpoint } = await import('../../src/worker/settings');
     const store = new SettingsStore(area(), area());
-    await store.update({}, { key: 'aria2', value: 'private' });
+    await store.update({}, { key: 'aria2', value: 'private', origin: 'http://127.0.0.1:16800' });
     const endpoint = 'https://downloader.example:9443/jsonrpc';
     await store.import({ rpc: { aria2: { endpoint } } });
     expect(await store.getSecret('aria2')).toBeUndefined();
@@ -105,6 +107,23 @@ describe('destinations, RPC and scripts', () => {
     for (const format of ['bash', 'powershell', 'aria2c'] as const) {
       expect(() => buildCliBatch([{ ...file, headers: { key: 'x\n  out=bad' } }], format)).toThrow();
     }
+  });
+
+  it.each(['bash', 'powershell', 'aria2c'] as const)('reserves case-insensitive %s paths across script chunks', format => {
+    const destinations = new Destinations('provider', 'aliyun');
+    const entry = { ...file, name: 'report.txt' };
+    const chunk = Array.from({ length: 1000 }, (_, i) => ({ ...entry, name: i ? 'file' + i : 'report.txt' }));
+    buildCliBatch(chunk, format, 'curl', destinations);
+    const script = buildCliBatch([
+      { ...entry, name: 'report (2).txt' }, { ...entry, name: 'REPORT.txt', relativePath: 'DIR' },
+      { ...entry, relativePath: 'other' },
+    ], format, 'curl', destinations);
+    expect(script).toContain('REPORT (3).txt');
+    expect(script).toContain('report (2).txt');
+    expect(script).toContain('report.txt');
+    expect(script).toContain('aliyun/other');
+    expect(buildCliBatch([entry, entry], format)).toContain('report (2).txt');
+    expect(entry.name).toBe('report.txt');
   });
 
   it.each(['rename', 'skip', 'overwrite'] as const)('encodes %s and mirrors in aria2.addUri', async conflictPolicy => {
@@ -184,7 +203,7 @@ async function worker(legacy = false) {
         case 'reveal_in_folder': return reply({ revealed: true, path: '/private/path' });
         case 'set_priority': return reply({ snapshot: { ...snapshot(), priority: request.priority } });
         case 'pause_all': phase = 'paused'; return reply({ affected: 1 });
-        case 'clear_history': return reply({ cleared: 1 });
+        case 'clear_history': return reply({ cleared: phase === 'failed' ? 0 : 1 });
         case 'submit': jobId = request.spec.jobId; break;
         case 'resume': phase = 'downloading'; break;
       }
@@ -192,9 +211,10 @@ async function worker(legacy = false) {
     },
   };
   let listener!: (message: unknown, sender: object, reply: (data: ReplyData) => void) => void;
+  const onConnect = { addListener: vi.fn() };
   vi.stubGlobal('fetch', fetcher);
   vi.stubGlobal('chrome', {
-    runtime: { id, getManifest: () => ({ version: '0.1.2' }), connectNative: () => port,
+    runtime: { id, getManifest: () => ({ version: '0.1.2' }), connectNative: () => port, onConnect,
       onMessage: { addListener(fn: typeof listener) { listener = fn; } } },
     storage: { local, session }, tabs: { onRemoved: { addListener: vi.fn() }, get: async () => tab },
     scripting: { executeScript }, permissions: { contains }, downloads: { download }, notifications: { create: notify },
@@ -212,17 +232,116 @@ async function worker(legacy = false) {
     phase = state;
     receive({ v: 1, event: 'progress', snapshot: snapshot() });
   };
-  return { contains, page, send, resolve, requests, fetcher, download, notify, progress, executeScript, restart, session, listing };
+  return { local, contains, page, send, resolve, requests, fetcher, download, notify, progress, executeScript, restart, session, listing, onConnect };
 }
 
 describe('MV3 worker integration', () => {
+  it('versions settings, the polling response and the initial queue port snapshot', async () => {
+    const { send, onConnect } = await worker();
+    const workerApiVersion = WORKER_API_VERSION;
+    expect(await send({ type: 'settings' })).toMatchObject({ ok: true, workerApiVersion, settings: { version: 2 } });
+    expect(await send({ type: 'queue' })).toEqual({ ok: true, workerApiVersion, jobs: [] });
+    const postMessage = vi.fn();
+    const onDisconnect = { addListener: vi.fn() };
+    onConnect.addListener.mock.lastCall![0]({ name: 'linkswift.queue', sender: popup, postMessage, onDisconnect, onMessage: { addListener: vi.fn() } });
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledWith({ workerApiVersion, deliveryId: 1, reset: true, jobs: [], removed: [] }));
+    onDisconnect.addListener.mock.lastCall![0]();
+  });
+
+  it('bounds each port independently, ignores old acknowledgements and sends the latest change or removal', async () => {
+    const { onConnect, send, page, resolve, progress } = await worker();
+    vi.useFakeTimers();
+    function open() {
+      const postMessage = vi.fn();
+      const disconnect = vi.fn();
+      const onMessage = { addListener: vi.fn() };
+      const onDisconnect = { addListener: vi.fn() };
+      onConnect.addListener.mock.lastCall![0]({ name: 'linkswift.queue', sender: popup, postMessage, disconnect, onMessage, onDisconnect });
+      return { postMessage, disconnect, ack: (ack: number) => onMessage.addListener.mock.lastCall![0]({ ack }) };
+    }
+    const slow = open();
+    const fast = open();
+    await vi.advanceTimersByTimeAsync(0);
+    fast.ack(1);
+    const request = await resolve();
+    const jobId = request.rowIds[0];
+    await send({ type: 'download', ...request }, page);
+    await vi.advanceTimersByTimeAsync(200);
+    for (const phase of ['downloading', 'verifying', 'completed'] as const) {
+      fast.ack(fast.postMessage.mock.calls.length);
+      progress(phase);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(fast.postMessage.mock.lastCall![0]).toMatchObject({ jobs: [{ id: jobId, snapshot: { phase } }] });
+    }
+    expect(fast.postMessage).toHaveBeenCalledTimes(5);
+    slow.ack(42);
+    expect(slow.postMessage).toHaveBeenCalledOnce();
+    slow.ack(1);
+    expect(slow.postMessage).toHaveBeenCalledTimes(2);
+    expect(slow.postMessage.mock.lastCall![0]).toMatchObject({ deliveryId: 2, jobs: [{ id: jobId, snapshot: { phase: 'completed' } }] });
+    await send({ type: 'queue.clearHistory' });
+    await vi.advanceTimersByTimeAsync(200);
+    slow.ack(1);
+    expect(slow.postMessage).toHaveBeenCalledTimes(2);
+    slow.ack(2);
+    expect(slow.postMessage.mock.lastCall![0]).toMatchObject({ deliveryId: 3, jobs: [], removed: [jobId] });
+    slow.ack(3);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fast.disconnect).toHaveBeenCalledOnce();
+    expect(slow.disconnect).not.toHaveBeenCalled();
+  });
+
+  it.each(['reset', 'delta'])('disconnects and unsubscribes when posting a %s throws', async failure => {
+    const { onConnect, send, page, resolve, progress } = await worker();
+    vi.useFakeTimers();
+    const disconnect = vi.fn(() => { throw new Error('already closed'); });
+    const postMessage = vi.fn<() => void>(() => { throw new Error('lost receiver'); });
+    if (failure === 'delta') postMessage.mockImplementationOnce(() => undefined);
+    const onMessage = { addListener: vi.fn() };
+    onConnect.addListener.mock.lastCall![0]({ name: 'linkswift.queue', sender: popup, onMessage,
+      postMessage, disconnect, onDisconnect: { addListener: vi.fn() } });
+    await vi.advanceTimersByTimeAsync(0);
+    onMessage.addListener.mock.lastCall![0]({ ack: 1 });
+    await send({ type: 'download', ...await resolve() }, page);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(disconnect).toHaveBeenCalledOnce();
+    progress('completed');
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(postMessage).toHaveBeenCalledTimes(failure === 'delta' ? 2 : 1);
+    expect(disconnect).toHaveBeenCalledOnce();
+  });
+
+  it('rejects incompatible UI writes before dispatch and still serves reads', async () => {
+    const { send, requests } = await worker();
+    const clientApiVersion = WORKER_API_VERSION + 1;
+    const jobId = '11111111-1111-4111-8111-111111111111';
+    const before = await send({ type: 'settings', clientApiVersion });
+    expect(before).toMatchObject({ ok: true, workerApiVersion: WORKER_API_VERSION });
+    for (const message of [
+      { type: 'queue.clearHistory' }, { type: 'queue.pauseAll' }, { type: 'queue.resumeAll' },
+      { type: 'control', action: 'cancel', jobId }, { type: 'job.setPriority', jobId, priority: 'high' },
+      { type: 'settings.update', patch: { locale: 'en' } }, { type: 'settings.import', data: { locale: 'en' } },
+      { type: 'pick_directory', persistTarget: 'engine' }, { type: 'engine.setSpeedLimit', maxBytesPerSec: 900 },
+    ]) {
+      expect(await send({ ...message, clientApiVersion })).toEqual({
+        ok: false, reason: 'api_version_mismatch', retryable: false,
+        error: expect.stringContaining('版本不匹配'), workerApiVersion: WORKER_API_VERSION,
+      });
+    }
+    expect(await send({ type: 'settings' })).toEqual(before);
+    expect(requests).toHaveLength(0);
+    expect(await send({ type: 'queue', clientApiVersion })).toMatchObject({ ok: true, jobs: [] });
+    expect(await send({ type: 'settings.update', clientApiVersion: WORKER_API_VERSION, patch: { locale: 'en' } }))
+      .toMatchObject({ ok: true, settings: { locale: 'en' } });
+  });
+
   it('handshakes, syncs settings and handles quick updates and backups only from the UI', async () => {
     const { send, page, requests } = await worker();
     expect(await send({ type: 'engine.info' })).toMatchObject({
       engine: { connected: true, versionMismatch: true, engineInfo: { engineVersion: '0.1.1' } },
     });
     expect(await send({ type: 'settings.import', data: { engine: { proxyUrl: 'system', concurrencyPreset: 'aggressive' },
-      secrets: [{ key: 'motrix', value: 'private-key' }] } })).toMatchObject({ ok: true });
+      rpc: { motrix: { endpoint } }, secrets: [{ key: 'motrix', value: 'private-key' }] } })).toMatchObject({ ok: true });
     expect(await send({ type: 'engine.setSpeedLimit', maxBytesPerSec: 900 })).toMatchObject({ ok: true });
     const config = { maxBytesPerSec: '900', proxyUrl: 'system', concurrencyPreset: 'aggressive' };
     expect(requests.at(-1)).toMatchObject({ op: 'set_config', config });
@@ -246,12 +365,54 @@ describe('MV3 worker integration', () => {
     expect(requests.some(request => request.op === 'set_config')).toBe(false);
   });
 
+  it('rejects unbound and mismatched RPC secrets before any write or connection test', async () => {
+    const { send, local, session, fetcher } = await worker();
+    const patch = { rpc: { motrix: { endpoint } }, persistRpcSecrets: false };
+    const secret = { key: 'motrix', value: 'stale-secret' };
+    const previousOrigin = 'http://127.0.0.1:16800';
+    for (const update of [secret, { ...secret, origin: previousOrigin },
+      { ...secret, origin: new URL(endpoint).origin, previousOrigin: 'https://old.example' }]) {
+      expect(await send({ type: 'settings.update', patch, secret: update }))
+        .toMatchObject({ ok: false, error: '连接地址已更改，请核对地址后重新输入密钥。' });
+    }
+    expect(await send({ type: 'rpc.test', target: 'motrix', draft: { endpoint, secret: secret.value, origin: previousOrigin } }))
+      .toMatchObject({ ok: false });
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(local.data['linkswift.settings']).toBeUndefined();
+    expect(JSON.stringify([local.data, session.data])).not.toContain('stale-secret');
+  });
+
+  it.each([true, false])('serializes competing origin changes and rejects stale drafts atomically (persist %s)', async persistRpcSecrets => {
+    const { send, local, session } = await worker();
+    const previousOrigin = 'http://127.0.0.1:16800';
+    const origin = new URL(endpoint).origin;
+    const update = { type: 'settings.update', patch: { rpc: { aria2: { endpoint } }, persistRpcSecrets },
+      secrets: [{ key: 'aria2', value: 'intended', origin, previousOrigin }] };
+    const stale = { type: 'settings.update', patch: { locale: 'en' }, secrets: [
+      { key: 'motrix', value: 'excluded', origin: previousOrigin },
+      { key: 'aria2', value: 'stale', origin: previousOrigin },
+    ] };
+    const [first, second] = await Promise.all([send(update), send(stale)]);
+    expect(first).toMatchObject({ ok: true });
+    expect(second).toMatchObject({ ok: false });
+    expect(await send({ ...update, secrets: [{ ...update.secrets[0], value: 'stale' }] })).toMatchObject({ ok: false });
+    expect((persistRpcSecrets ? local : session).data['linkswift.secret.aria2']).toBe('intended');
+    expect(JSON.stringify([local.data, session.data])).not.toMatch(/stale|excluded/);
+    expect(await send({ type: 'settings' })).toMatchObject({ settings: { locale: 'zh-CN' } });
+    expect(await send({ type: 'settings.update', patch: { rpc: { aria2: { endpoint: origin + '/other' } } },
+      secret: { key: 'aria2', value: 'same-origin', origin } })).toMatchObject({ ok: true });
+    expect((persistRpcSecrets ? local : session).data['linkswift.secret.aria2']).toBe('same-origin');
+  });
+
   it('checks exact permission for every test and send and uses only the routed target credential', async () => {
     const { send, resolve, page, fetcher, contains } = await worker();
     expect(await send({ type: 'settings.update', patch: {
       externalDownloader: 'abdm', providerRoutes: { xunlei: 'motrix' }, rpc: { motrix: { endpoint } },
       conflictPolicy: 'overwrite', subdirTemplate: 'provider',
-    }, secrets: [{ key: 'motrix', value: 'right' }, { key: 'abdm', value: 'wrong' }] })).toMatchObject({ ok: true });
+    }, secrets: [
+      { key: 'motrix', value: 'right', origin: new URL(endpoint).origin, previousOrigin: 'http://127.0.0.1:16800' },
+      { key: 'abdm', value: 'wrong', origin: 'http://127.0.0.1:15151' },
+    ] })).toMatchObject({ ok: true });
     const test = { type: 'rpc.test', target: 'motrix' };
     expect(await send(test)).toMatchObject({ ok: true });
     const message = { type: 'download', ...await resolve() };
@@ -276,7 +437,8 @@ describe('MV3 worker integration', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await send({ type: 'settings.update', patch: { externalDownloader: 'aria2', autoFailoverToEngine: true,
       engine: { downloadDir: '/private/path', proxyUrl: 'http://private.host' }, rpc: { aria2: { endpoint } },
-      subdirTemplate: 'provider_date', conflictPolicy: 'skip' }, secret: { key: 'aria2', value: 'private-key' } });
+      subdirTemplate: 'provider_date', conflictPolicy: 'skip' },
+      secret: { key: 'aria2', value: 'private-key', origin: new URL(endpoint).origin, previousOrigin: 'http://127.0.0.1:16800' } });
     fetcher.mockResolvedValueOnce(new Response(null, { status: 503 }));
     expect(await send({ type: 'download', ...await resolve() }, page)).toMatchObject({ download: { failed: [] } });
     expect(fetcher).toHaveBeenCalledTimes(2);
@@ -288,6 +450,7 @@ describe('MV3 worker integration', () => {
       expectedHash: { algorithm: 'md5', value: 'a'.repeat(32) } });
     expect(submit.source.mirrors).toHaveLength(8);
     expect(JSON.stringify(session.data)).not.toContain('private-source');
+    session.data['linkswift.oauth.token.baidu.https://pan.baidu.com.0'] = { token: 'private-oauth', digest: 'private-digest' };
     const report = await send({ type: 'diagnostics.export' });
     if (!report.ok || !report.json) throw new Error('Missing diagnostics');
     expect(JSON.parse(report.json)).toMatchObject({
@@ -296,6 +459,41 @@ describe('MV3 worker integration', () => {
     });
     expect(report.json).not.toMatch(/private|secret|token|cookie|authorization|nas\.example/i);
   });
+
+  it.each(['timeout', 'drop', 'invalid', 'conflicting', 'opaque', 'refused', 'dns', 'rejection', 'http'] as const)(
+    'gates engine failover on the external RPC outcome (%s)', async scenario => {
+      const { send, resolve, page, fetcher, requests } = await worker();
+      await send({ type: 'settings.update', patch: { externalDownloader: 'aria2', autoFailoverToEngine: true,
+        rpc: { aria2: { endpoint } } } });
+      const request = await resolve();
+      fetcher.mockImplementationOnce(async (_, init) => {
+        const { id } = JSON.parse(String(init.body));
+        switch (scenario) {
+          case 'timeout': throw new DOMException('late', 'TimeoutError');
+          case 'drop': return new Response(new ReadableStream({ start(controller) { controller.error(new Error('reset')); } }));
+          case 'invalid': return new Response('{');
+          case 'conflicting': return Response.json({ id, jsonrpc: '2.0', error: { code: 1 }, result: '0123456789abcdef' });
+          case 'opaque': throw new TypeError('Failed to fetch');
+          case 'refused': throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
+          case 'dns': throw new Error('net::ERR_NAME_NOT_RESOLVED');
+          case 'rejection': return Response.json({ id, jsonrpc: '2.0', error: { code: -32602 } });
+          case 'http': return new Response(null, { status: 400 });
+        }
+      });
+      const reply = await send({ type: 'download', ...request }, page);
+      expect(fetcher).toHaveBeenCalledOnce();
+      const submissions = requests.filter(request => request.op === 'submit');
+      if (['timeout', 'drop', 'invalid', 'conflicting', 'opaque'].includes(scenario)) {
+        expect(reply).toMatchObject({ download: { failed: [{
+          id: request.rowIds[0], error: expect.stringContaining('检查下载器队列'), ambiguous: true,
+        }] } });
+        expect(reply).not.toHaveProperty('download.links.copy');
+        expect(submissions).toHaveLength(0);
+      } else {
+        expect(reply).toMatchObject({ download: { failed: [] } });
+        expect(submissions).toHaveLength(1);
+      }
+    });
 
   it('binds sensitive batch scripts to the document and honors browser overrides', async () => {
     const { send, resolve, page, download } = await worker();
@@ -311,8 +509,8 @@ describe('MV3 worker integration', () => {
     expect(download).toHaveBeenCalledWith({ url: signedUrl, filename: 'xunlei/one.txt', conflictAction: 'overwrite' });
   });
 
-  it.each(['completed', 'failed'] as const)('notifies once per %s transition with permission and clears history', async phase => {
-    const { send, resolve, page, notify, progress, contains } = await worker();
+  it.each(['completed', 'failed'] as const)('notifies once per %s transition and clears only disposable history', async phase => {
+    const { send, resolve, page, notify, progress, contains, local, session, restart } = await worker();
     await send({ type: 'settings.update', patch: { notifications: { onComplete: true, onError: true } } });
     const request = await resolve();
     const jobId = request.rowIds[0];
@@ -327,8 +525,29 @@ describe('MV3 worker integration', () => {
     await vi.waitFor(() => expect(notify).toHaveBeenCalledOnce());
     expect(contains).toHaveBeenCalledWith({ permissions: ['notifications'] });
     expect(await send({ type: 'job.reveal', jobId })).toEqual({ ok: true });
+    const failed = phase === 'failed';
+    expect(await send({ type: 'queue.clearHistory' })).toEqual({ ok: true, cleared: failed ? 0 : 1 });
+    const jobs = failed ? [{ id: jobId, snapshot: { phase } }] : [];
+    expect(await send({ type: 'queue' })).toMatchObject({ jobs });
+    if (failed) {
+      expect(local.data['linkswift.resume.' + jobId]).toMatchObject({ snapshot: { phase } });
+      await session.remove('linkswift.job.' + jobId);
+      await restart();
+      expect(await send({ type: 'queue' })).toMatchObject({ jobs });
+    } else expect(local.data['linkswift.resume.' + jobId]).toBeUndefined();
+  });
+
+  it('clears canceled jobs from both storage areas', async () => {
+    const { send, resolve, page, progress, local, session } = await worker();
+    const request = await resolve();
+    await send({ type: 'download', ...request }, page);
+    progress('canceled');
+    const id = request.rowIds[0];
+    await vi.waitFor(() => expect(session.data['linkswift.job.' + id]).toMatchObject({ snapshot: { phase: 'canceled' } }));
     expect(await send({ type: 'queue.clearHistory' })).toEqual({ ok: true, cleared: 1 });
-    expect(await send({ type: 'queue' })).toEqual({ ok: true, jobs: [] });
+    expect(await send({ type: 'queue' })).toMatchObject({ jobs: [] });
+    expect(local.data['linkswift.resume.' + id]).toBeUndefined();
+    expect(session.data['linkswift.job.' + id]).toBeUndefined();
   });
 
   it('keeps the original selection date across midnight', async () => {
@@ -363,6 +582,72 @@ describe('MV3 worker integration', () => {
 });
 
 describe('incremental folder listings', () => {
+  it('retries Aliyun at the same marker without consuming pages or losing queued children', async () => {
+    vi.useFakeTimers();
+    const root = { id: 'root', name: 'dir', size: null, folder: true, meta: { driveId: 'disk' } };
+    const request = vi.fn<(url: URL, init?: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(Response.json({ next_marker: 'second', items: [
+        { file_id: 'one', name: 'one' }, { file_id: 'sub', name: 'child', type: 'folder' },
+      ] }))
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '4' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ items: [{ file_id: 'one', name: 'repeat' }, { file_id: 'two', name: 'two' }] }))
+      .mockResolvedValueOnce(Response.json({ items: [{ file_id: 'three', name: 'three' }] }));
+    const page = adapters.aliyun.expandPage!([root], {
+      page: new URL('https://alipan.com/drive'), request, storage: { token: '{"access_token":"token"}' },
+    });
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(request).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(request).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await page;
+    expect(result.items).toMatchObject([{ id: 'one' }, { id: 'two' }, { id: 'three', relativePath: 'dir/child' }]);
+    expect(result.cursor).toBeUndefined();
+    expect(request).toHaveBeenCalledTimes(5);
+    const pages = request.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(pages.map(body => body.marker)).toEqual([undefined, 'second', 'second', 'second', undefined]);
+    expect(pages.at(-1).parent_file_id).toBe('sub');
+  });
+
+  it('checkpoints exhausted Baidu retries and resumes the original offset with HTTP-date and network backoff', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    const root = { id: 'd', name: 'dir', folder: true, size: null, meta: { path: '/dir' } };
+    const list = Array.from({ length: 1000 }, (_, fs_id) => ({ fs_id, filename: String(fs_id) }));
+    const request = vi.fn<(url: URL) => Promise<Response>>()
+      .mockResolvedValueOnce(Response.json({ errno: 0, list }))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(new Response(null, { status: 502, headers: { 'Retry-After': 'Thu, 01 Jan 2026 00:00:05 GMT' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ errno: 0, list: [{ fs_id: 1, filename: 'dup' }, { fs_id: 1000, filename: 'last' }] }));
+    const ctx = { page: new URL('https://pan.baidu.com/disk/main'), storage: { baidu_access_token: 'token' }, request };
+    const initial = adapters.baidu.expandPage!([root], ctx);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(request).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(request).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    const first = await initial;
+    expect(first.items).toHaveLength(1000);
+    expect(first.cursor).toMatchObject({ pages: 1, entries: 1000, found: true, pending: [{ start: 1000 }] });
+    const next = adapters.baidu.expandPage!([], ctx, first.cursor);
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(request).toHaveBeenCalledTimes(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await next).toMatchObject({ items: [{ name: 'last' }] });
+    expect(request.mock.calls.map(([url]) => url.searchParams.get('start'))).toEqual(['0', '1000', '1000', '1000', '1000']);
+  });
+
+  it('never retries a permanent folder denial and continues to the next selection', async () => {
+    const root = { id: 'd', name: 'dir', folder: true, size: null, meta: { path: '/dir' } };
+    const request = vi.fn(async () => new Response(null, { status: 403, headers: { 'Retry-After': '30' } }));
+    const ctx = { page: new URL('https://pan.baidu.com/disk/main'), storage: { baidu_access_token: 'token' }, request };
+    const other = { id: 'ok', name: 'other', size: null };
+    expect(await adapters.baidu.expandPage!([root, other], ctx)).toMatchObject({ items: [{ error: 'AUTH_REQUIRED' }, other] });
+    expect(request).toHaveBeenCalledOnce();
+  });
+
   it('resumes Baidu breadth-first traversal and retains MD5 while discarding malformed hashes', async () => {
     const root = { id: 'd', name: 'folder', folder: true, size: null, meta: { path: '/root' } };
     const request = vi.fn(async (url: URL) => {
@@ -401,6 +686,37 @@ describe('incremental folder listings', () => {
       progress: { offset: 3, total: 5 }, rows: [{ name: 'one' }, { name: 'two' }, { name: 'three' }],
     });
     expect(fetcher).toHaveBeenCalledTimes(6);
+  });
+
+  it('keeps the reserved row through a long mid-listing Retry-After and a worker restart', async () => {
+    const { send, page, listing, restart, fetcher } = await worker();
+    page.url = page.tab.url = 'https://alipan.com/drive';
+    listing.files = [{ id: 'root', name: 'folder', folder: true, size: null }];
+    listing.storage.token = JSON.stringify({ access_token: 'token', default_drive_id: 'disk' });
+    const markers: string[] = [];
+    fetcher.mockImplementation(async (url, init) => {
+      const body = JSON.parse(String(init.body));
+      if (!url.endsWith('/list')) return Response.json({ url: 'https://cdn.alipan.com/' + body.file_id });
+      markers.push(body.marker ?? '');
+      if (markers.length === 5) return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+      const n = Number(body.marker ?? 0) + 1;
+      return Response.json({ items: [{ file_id: String(n), name: 'file' + n }], next_marker: n < 5 ? String(n) : '' });
+    });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const first = await send({ type: 'resolve', files: [] }, page);
+    if (!first.ok || !first.progress) throw new Error('Missing progress');
+    const next = { type: 'resolve.next', id: first.progress.id, offset: 3 };
+    vi.setSystemTime(Date.now() + 1000);
+    expect(await send(next, page)).toMatchObject({ rows: [], progress: { offset: 3, delay: 60_000 } });
+    await restart();
+    vi.setSystemTime(Date.now() + 5000);
+    expect(await send(next, page)).toMatchObject({ rows: [], progress: { offset: 3, delay: 55_000 } });
+    expect(markers).toEqual(['', '1', '2', '3', '4']);
+    vi.setSystemTime(Date.now() + 55_000);
+    const last = await send(next, page);
+    expect(last).toMatchObject({ rows: [{ name: 'file4' }, { name: 'file5' }] });
+    expect(await send(next, page)).toEqual(last);
+    expect(markers).toEqual(['', '1', '2', '3', '4', '4']);
   });
 
   it('restarts Aliyun enumeration with fresh credentials and replays commits without repeating listing calls', async () => {

@@ -13,55 +13,126 @@ export const faultModes = Object.freeze([
 const validModes = new Set(faultModes);
 export const aliyunShareBlocked = 'share-blocked';
 
+export class FaultCapacityError extends Error {}
+
 // ?scenario= isolates a run, ?job= distinguishes simultaneous transfers of
 // the same file. An origin cooldown applies to every file in that scenario.
 export class FaultScenarios {
   #runs = new Map();
+  #maxRuns;
+  #maxEntries;
+  #idleMs;
+  #now;
+
+  constructor({ maxRuns = 128, maxEntries = 256, idleMs = 10 * 60_000, now = Date.now } = {}) {
+    if (![maxRuns, maxEntries, idleMs].every(n => Number.isSafeInteger(n) && n > 0)) {
+      throw new RangeError('Invalid fault scenario limits');
+    }
+    this.#maxRuns = maxRuns;
+    this.#maxEntries = maxEntries;
+    this.#idleMs = idleMs;
+    this.#now = now;
+  }
 
   reset(scenario) {
     if (scenario === undefined) this.#runs.clear();
     else this.#runs.delete(scenario);
   }
 
-  get(scenario) {
-    let run = this.#runs.get(scenario);
-    if (!run) {
-      run = { jobs: new Map(), origins: new Map(), changed: new Set(), resolved: new Set() };
-      this.#runs.set(scenario, run);
+  // Map order tracks recency. Expire lazily, skipping open responses and
+  // Retry-After windows. Apply the same policy to each per-run collection.
+  #entry(map, key, held, create) {
+    const now = this.#now();
+    const limit = map === this.#runs ? this.#maxRuns : this.#maxEntries;
+    let oldest;
+    for (const [id, entry] of map) {
+      if (entry.active || entry.deadline > now) continue;
+      if (now - Math.max(entry.last, entry.deadline) >= this.#idleMs) map.delete(id);
+      else oldest ??= id;
     }
-    return run;
+    let entry = map.get(key);
+    if (!entry) {
+      if (!create) return;
+      if (map.size >= limit) {
+        if (oldest === undefined) throw new FaultCapacityError('All fault slots are active');
+        map.delete(oldest);
+      }
+      entry = { active: 0, deadline: 0, ...create() };
+    }
+    map.delete(key);
+    map.set(key, entry);
+    entry.last = now;
+    if (held) {
+      entry.active++;
+      held.push({ map, key, entry });
+    }
+    return entry;
   }
 
-  request(url, request, mode) {
+  #run(scenario, response) {
+    const held = [];
+    // ServerResponse emits close on both successful completion and abort.
+    response?.once('close', () => {
+      const now = this.#now();
+      for (const { map, key, entry } of held) {
+        entry.active--;
+        entry.last = now;
+        // A reset during transfer may already have replaced this entry.
+        if (!entry.active && map.get(key) === entry) {
+          map.delete(key);
+          map.set(key, entry);
+        }
+      }
+    });
+    const pins = response && !response.destroyed ? held : undefined;
+    const run = this.#entry(this.#runs, scenario, pins, () => ({
+      jobs: new Map(), origins: new Map(), changed: new Map(), resolved: new Map(),
+    }));
+    return { run, pins };
+  }
+
+  // One resolver response can contain many files. Share a single close listener.
+  renewals(scenario, response) {
+    const { run, pins } = this.#run(scenario, response);
+    return key => {
+      const ticket = this.#entry(run.resolved, key, pins, () => ({ issued: false }));
+      const renewed = ticket.issued;
+      ticket.issued = true;
+      return renewed;
+    };
+  }
+
+  request(url, request, mode, response) {
     const params = url.searchParams;
-    const run = this.get(params.get('scenario') ?? '');
+    const { run, pins } = this.#run(params.get('scenario') ?? '', response);
     const resource = url.origin + url.pathname;
     const key = JSON.stringify([resource, mode, params.get('job') ?? '']);
-    const job = run.jobs.get(key) ?? { phase: 'initial', deadline: 0 };
-    const now = Date.now();
-    const originDeadline = run.origins.get(url.origin) ?? 0;
-    const remaining = Math.max(job.deadline, originDeadline) - now;
-    if (remaining > 0) return { retryAfter: Math.ceil(remaining / 1000) };
+    const now = this.#now();
+    const origin = this.#entry(run.origins, url.origin, pins, null);
+    if (origin?.deadline > now) return { retryAfter: Math.ceil((origin.deadline - now) / 1000) };
 
     const get = request.method === 'GET';
+    const job = this.#entry(run.jobs, key, pins, get ? () => ({ phase: 'initial' }) : null);
+    if (job?.deadline > now) return { retryAfter: Math.ceil((job.deadline - now) / 1000) };
     const probe = get && job.phase === 'initial' && request.headers['if-range'] === undefined &&
       /^bytes=0-0$/i.test(request.headers.range ?? '');
     if (get && job.phase !== 'transfer') {
-      job.phase = probe ? 'probed' : 'transfer';
-      run.jobs.set(key, job);
-      if (!probe && mode === 'transient-503') return { outage: true };
-      if (!probe && mode === 'etag-change') run.changed.add(resource);
       if (!probe && mode === 'rate-limited') {
-        // Inject once per selected scope. An expired origin deadline marks a spent fault.
+        // An expired origin deadline marks a spent fault.
         const shared = params.get('scope') === 'origin';
-        if (!shared || !originDeadline) {
-          if (shared) run.origins.set(url.origin, now + 1000);
-          else job.deadline = now + 1000;
+        if (!shared || !origin) {
+          const scope = shared ? this.#entry(run.origins, url.origin, pins, () => ({})) : job;
+          run.deadline = scope.deadline = now + 1000;
+          job.phase = 'transfer';
           return { retryAfter: 1 };
         }
       }
+      job.phase = probe ? 'probed' : 'transfer';
+      if (!probe && mode === 'transient-503') return { outage: true };
     }
-    return { probe, changed: mode === 'etag-change' && run.changed.has(resource) };
+    const changed = mode === 'etag-change' &&
+      Boolean(this.#entry(run.changed, resource, pins, get && !probe ? () => ({}) : null));
+    return { probe, changed };
   }
 }
 
@@ -147,7 +218,7 @@ export async function handleFile(request, response, url, context, cross) {
   if (url.searchParams.get('outage') === stage) return send(response, 503, 'Fixture offline');
 
   const size = Number(file.size);
-  const { probe, changed, retryAfter, outage } = context.faults.request(url, request, mode);
+  const { probe, changed, retryAfter, outage } = context.faults.request(url, request, mode, response);
   if (outage) return send(response, 503, 'Simulated outage');
   if (retryAfter) return send(response, 429, 'Simulated rate limit', undefined, { 'retry-after': String(retryAfter) });
   const etag = changed ? `"${file.sha256}-changed"` : `"${file.sha256}"`;

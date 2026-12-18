@@ -62,7 +62,8 @@ export function directoryControl(
   feedback.setAttribute('role', 'status');
   wrapper.append(field, button, recent, feedback);
 
-  function setRecent(dirs: string[]) {
+  function setRecent(value: unknown) {
+    const dirs = Array.isArray(value) ? value.filter((dir): dir is string => typeof dir === 'string' && dir.length > 0) : [];
     recent.replaceChildren();
     for (const [text, path] of [['最近使用的目录', ''], ...dirs.map((dir) => [dir, dir])]) {
       const option = doc.createElement('option');

@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { FaultScenarios, faultModes, handleFile } from './faults.mjs';
+import { FaultCapacityError, FaultScenarios, faultModes, handleFile } from './faults.mjs';
 import { fixtureIds, getFixture } from './files.mjs';
 import { htmlHeaders, htmlType, redirect, send } from './http.mjs';
 import { brandSvg, oauth, sessionCookie } from './oauth.mjs';
@@ -150,13 +150,54 @@ function listener(context, cross) {
     void route(request, response, context, cross).catch((error) => {
       if (response.writableEnded || response.destroyed) return;
       if (response.headersSent) response.destroy();
+      else if (error instanceof FaultCapacityError) send(response, 503, 'Fault capacity busy');
       else if (error instanceof RangeError) send(response, 413, 'Fixture request body too large');
       else send(response, 400, 'Invalid fixture request');
     });
   });
 }
 
-export async function startMockDrive({ port = 0, crossPort = 0, mountDelayMs = 100, slowDelayMs = 22 } = {}) {
+// Local test control only. Match the provider's actual cursor or file request.
+class PaginationGate {
+  #gate;
+
+  /** @param {string} provider @param {string} path @param {Record<string, string>} fields */
+  hold(provider, path, fields) {
+    if (this.#gate) throw new Error('Pagination already held');
+    const reached = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    const gate = { provider, path, fields, reached, released };
+    this.#gate = gate;
+    return {
+      reached: reached.promise,
+      release: () => {
+        if (this.#gate === gate) this.release();
+      },
+    };
+  }
+
+  async wait(provider, path, body, response) {
+    const gate = this.#gate;
+    if (response.destroyed || !gate || gate.provider !== provider || gate.path !== path ||
+        !Object.entries(gate.fields).every(([key, value]) => body[key] === value)) return;
+    gate.reached.resolve();
+    const abort = () => {
+      if (this.#gate === gate) this.release();
+    };
+    response.once('close', abort);
+    await gate.released.promise;
+    response.off('close', abort);
+  }
+
+  release() {
+    this.#gate?.released.resolve();
+    this.#gate = undefined;
+  }
+}
+
+export async function startMockDrive({
+  port = 0, crossPort = 0, mountDelayMs = 100, slowDelayMs = 22, faultLimits = {},
+} = {}) {
   for (const number of [port, crossPort]) {
     if (!Number.isInteger(number) || number < 0 || number > 65535) throw new RangeError('Invalid listener port');
   }
@@ -190,7 +231,8 @@ export async function startMockDrive({ port = 0, crossPort = 0, mountDelayMs = 1
   /** @type {Array<'ok' | 'reject' | 'malformed' | 'timeout' | 'http'>} */
   const rpcFaults = [];
   const context = {
-    records, rpcFaults, assets: { script, style, callback }, faults: new FaultScenarios(), consents: new Map(), authCodes: new Map(),
+    records, rpcFaults, pagination: new PaginationGate(), assets: { script, style, callback },
+    faults: new FaultScenarios(faultLimits), consents: new Map(), authCodes: new Map(),
     mountDelayMs, slowDelayMs, slow: Object.assign(new EventEmitter(), { permits: Infinity }),
     origin: '', crossOrigin: '', aliyunFiles: new Map(),
   };
@@ -208,6 +250,7 @@ export async function startMockDrive({ port = 0, crossPort = 0, mountDelayMs = 1
     origin: context.origin,
     crossOrigin: context.crossOrigin,
     records: history,
+    holdPagination: context.pagination.hold.bind(context.pagination),
     rpcFaults,
     /** @param {string} [scenario] */
     resetFaults(scenario) {
@@ -219,6 +262,7 @@ export async function startMockDrive({ port = 0, crossPort = 0, mountDelayMs = 1
       context.slow.emit('release');
     },
     close() {
+      context.pagination.release();
       closing ??= Promise.all([stop(primaryServer), stop(crossServer)]).then(() => undefined);
       return closing;
     },

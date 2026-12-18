@@ -105,13 +105,18 @@ for (const scenario of ['denied', 'state mismatch', 'expired request', 'expired 
   test(`requires fresh Baidu consent after ${scenario}`, async ({ drive, extension }) => {
     const { context, worker } = extension;
     const page = await context.newPage();
-    const tokenKey = `linkswift.oauth.token.baidu.${drive.origin}`;
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: drive.origin });
+    await page.goto(`${drive.origin}/ui/baidu/home`);
+    const storeId = await worker.evaluate(async url => {
+      const [tab] = await chrome.tabs.query({ url });
+      return (await chrome.cookies.getAllCookieStores()).find(store => store.tabIds.includes(tab.id!))?.id;
+    }, page.url());
+    expect(storeId).toBeDefined();
+    const tokenKey = `linkswift.oauth.token.baidu.${drive.origin}.${storeId}`;
     const token = () => worker.evaluate(async (key) => {
       const data = await chrome.storage.session.get<Record<string, { token: string; expires: number }>>(key);
       return data[key];
     }, tokenKey);
-    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: drive.origin });
-    await page.goto(`${drive.origin}/ui/baidu/home`);
     await page.locator('[data-file-id=unicode]').getByRole('checkbox').check();
 
     async function begin() {

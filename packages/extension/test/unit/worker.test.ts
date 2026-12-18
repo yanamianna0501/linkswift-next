@@ -82,17 +82,17 @@ describe('settings migration and serialized writes', () => {
     const store = new SettingsStore(local, session);
     const patch = { externalDownloader: 'idm' };
     await expect(store.update(patch)).rejects.toThrow('IDM Client ID');
-    await expect(store.update(patch, { key: 'idm', value: 'invalid/id' })).rejects.toThrow('IDM Client ID');
+    await expect(store.update(patch, { key: 'idm', value: 'invalid/id', origin: 'http://127.0.0.1:1001' })).rejects.toThrow('IDM Client ID');
     expect(local.set).not.toHaveBeenCalled();
     expect(session.set).not.toHaveBeenCalled();
 
-    await expect(store.update(patch, { key: 'idm', value: 'valid-id_12' })).resolves.toMatchObject(patch);
+    await expect(store.update(patch, { key: 'idm', value: 'valid-id_12', origin: 'http://127.0.0.1:1001' })).resolves.toMatchObject(patch);
     expect(local.set).toHaveBeenCalledExactlyOnceWith({
       'linkswift.settings': expect.objectContaining(patch), 'linkswift.secret.idm': 'valid-id_12',
     });
     await expect(store.update({ ...patch, persistRpcSecrets: false })).resolves.toMatchObject(patch);
     await expect(store.getSecret('idm')).resolves.toBe('valid-id_12');
-    await expect(store.update({}, { key: 'idm', value: '' })).rejects.toThrow('IDM Client ID');
+    await expect(store.update({}, { key: 'idm', value: '', origin: 'http://127.0.0.1:1001' })).rejects.toThrow('IDM Client ID');
   });
 
   it.each(['http://localhost:6800', 'http://127.1:80', 'http://127.0.0.1:0', 'http://127.0.0.1/a?token',
@@ -101,7 +101,8 @@ describe('settings migration and serialized writes', () => {
       const local = area();
       const store = new SettingsStore(local, area());
       expect(probeProfile('aria2', (await store.get()).rpc.aria2, { endpoint })).toBeNull();
-      await expect(store.update({ rpc: { aria2: { endpoint } } }, { key: 'aria2', value: 'new' })).rejects.toThrow('RPC');
+      await expect(store.update({ rpc: { aria2: { endpoint } } },
+        { key: 'aria2', value: 'new', origin: 'http://127.0.0.1:16800' })).rejects.toThrow('RPC');
       expect(local.set).not.toHaveBeenCalled();
     });
 
@@ -111,7 +112,8 @@ describe('settings migration and serialized writes', () => {
     const store = new SettingsStore(local, session);
     local.set.mockRejectedValueOnce(new Error('quota'));
     await expect(store.update({ rpc: { aria2: { endpoint: 'http://127.0.0.1:9999/' } } },
-      [{ key: 'aria2', value: 'new' }, { key: 'motrix', value: 'new' }])).rejects.toThrow('quota');
+      [{ key: 'aria2', value: 'new', origin: 'http://127.0.0.1:9999', previousOrigin: 'http://127.0.0.1:16800' },
+        { key: 'motrix', value: 'new', origin: 'http://127.0.0.1:16800' }])).rejects.toThrow('quota');
     expect(session.state).toEqual({ 'linkswift.secret.aria2': 'old' });
     expect((await store.get()).rpc.aria2.endpoint).toContain('16800');
   });
@@ -143,6 +145,123 @@ describe('settings migration and serialized writes', () => {
 });
 
 describe('Baidu OAuth', () => {
+  const cookies = {
+    getAllCookieStores: async () => [{ id: '0', tabIds: [5, 9] }],
+    get: async () => null,
+  };
+  async function oauthFixture(live = false) {
+    vi.resetModules();
+    vi.stubGlobal('__LINKSWIFT_PROFILE__', live ? 'live' : 'classroom');
+    const { beginOAuth, completeOAuth, cachedOAuth } = await import('../../src/worker/oauth');
+    const route = live ? detectRoute('https://pan.baidu.com/disk/main', 'live')! :
+      detectRoute('http://127.0.0.1:2345/ui/mockdrive/home')!;
+    const stores = [{ id: '0', tabIds: [5, 9] }, { id: '1', tabIds: [6, 10] }];
+    const values = new Map([['0', 'private-session'], ['1', 'private-session']]);
+    const get = vi.fn(async ({ storeId, name }: chrome.cookies.CookieDetails) => {
+      const value = values.get(storeId!);
+      return value && name === (live ? 'BDUSS' : 'mock_session') ? { value } : null;
+    });
+    const session = area();
+    const create = vi.fn(async ({ windowId }: chrome.tabs.CreateProperties) => ({ id: windowId === 2 ? 10 : 9 }));
+    const sendMessage = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('chrome', {
+      cookies: { getAllCookieStores: async () => stores, get, getAll: async () => [] },
+      tabs: { create, sendMessage }, storage: { session },
+    });
+    async function start(tab = 5) {
+      const windowId = tab === 5 ? 1 : 2;
+      const consent = tab + 4;
+      expect(await beginOAuth(route, '', { tab, windowId, document: 'original' })).toBe(true);
+      expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ windowId }));
+      const { state } = session.state['linkswift.oauth.pending.' + consent] as { state: string };
+      const url = new URL(live ? 'https://openapi.baidu.com/oauth/2.0/login_success' : '/oauth/callback', route.page);
+      url.hash = 'state=' + state + '&access_token=token-' + tab;
+      return () => completeOAuth(consent, url);
+    }
+    const read = (tab = 5, page = route) => cachedOAuth(page, cookieDiscovery(chrome.cookies, tab));
+    return { start, read, session, values, get, route, stores, sendMessage };
+  }
+
+  it('isolates identical sessions by store, provider and origin and never reads the legacy global slot', async () => {
+    const { start, read, route, session, sendMessage } = await oauthFixture();
+    session.state['linkswift.oauth.token.mockdrive.' + route.page.origin] = { token: 'legacy', expires: Date.now() + 60000 };
+    expect(await read()).toBeUndefined();
+    const finish = await start();
+    expect(JSON.stringify(session.state)).not.toContain('private-session');
+    expect(await Promise.all([finish(), finish()])).toEqual([true, false]);
+    expect(await read(6)).toBeUndefined();
+    expect(await read(99)).toBeUndefined();
+    expect(await read(5, detectRoute('http://127.0.0.1:2345/ui/baidu/home')!)).toBeUndefined();
+    expect(await read(5, detectRoute('http://127.0.0.1:2346/ui/mockdrive/home')!)).toBeUndefined();
+    expect(await (await start(6))()).toBe(true);
+    expect(await read(6)).toBe('token-6');
+    expect(await read()).toBe('token-5');
+    expect(JSON.stringify(session.state)).not.toContain('private-session');
+    expect(JSON.stringify(sendMessage.mock.calls)).not.toMatch(/token-|private-session/);
+  });
+
+  it('revalidates the login before provider requests and evicts tokens on logout or account change', async () => {
+    const { start, route, session, values } = await oauthFixture();
+    values.clear();
+    const finish = await start();
+    values.set('0', 'signed-in');
+    expect(await finish()).toBe(true);
+    const { resolveProvider } = await import('../../src/worker/provider');
+    async function authorization() {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ items: [] }));
+      await resolveProvider(route, 5, { files: [], storage: {}, share: {} }, [{ id: '1', name: 'file', size: null }], fetcher);
+      return new Headers(fetcher.mock.calls[0]![1]?.headers).get('Authorization');
+    }
+    expect(await authorization()).toBe('Bearer token-5');
+    values.set('0', 'different-login');
+    expect(await authorization()).toBeNull();
+    expect(session.state).toEqual({});
+    values.set('0', 'signed-in');
+    expect(await authorization()).toBeNull();
+    expect(await (await start())()).toBe(true);
+    values.clear();
+    expect(await authorization()).toBeNull();
+    expect(session.state).toEqual({});
+  });
+
+  it('evicts the prior account even if another login interrupts consent and later switches back', async () => {
+    const { start, read, values } = await oauthFixture(true);
+    expect(await (await start())()).toBe(true);
+    const finish = await start();
+    values.set('0', 'other-login');
+    expect(await finish()).toBe(false);
+    values.set('0', 'private-session');
+    expect(await read()).toBeUndefined();
+  });
+
+  it.each(['logout', 'switched login', 'different store', 'closed source', 'missing login'])(
+    'rejects consent with an unverifiable context (%s)', async scenario => {
+      const { start, values, stores, session, sendMessage } = await oauthFixture();
+      if (scenario === 'missing login') values.clear();
+      const finish = await start();
+      if (scenario === 'logout') values.clear();
+      if (scenario === 'switched login') values.set('0', 'other');
+      if (scenario === 'different store') stores[1].tabIds.push(stores[0].tabIds.pop()!);
+      if (scenario === 'closed source') stores[0].tabIds.shift();
+      expect(await finish()).toBe(false);
+      expect(session.state).toEqual({});
+      expect(sendMessage).toHaveBeenCalledWith(5, { type: 'oauth.result', ok: false }, { documentId: 'original' });
+    });
+
+  it('uses Baidu login cookies only in the initiating store and fails closed on lookup errors or expiry', async () => {
+    const { start, read, get, session } = await oauthFixture(true);
+    expect(await (await start())()).toBe(true);
+    expect(await read()).toBe('token-5');
+    expect(get).toHaveBeenCalledWith({ name: 'BDUSS', storeId: '0', url: 'https://pan.baidu.com/' });
+    expect(JSON.stringify(session.state)).not.toContain('private-session');
+    get.mockRejectedValueOnce(new Error('private-session'));
+    expect(await read()).toBeUndefined();
+    const record = Object.values(session.state)[0] as { expires: number };
+    record.expires = Date.now() - 1;
+    expect(await read()).toBeUndefined();
+    expect(session.state).toEqual({});
+  });
+
   it.each([
     { clientId: '', expected: 'omiOnr2tYnN9vSyDErcVFWpPU2mZA7YO' },
     { clientId: ' \t ', expected: 'omiOnr2tYnN9vSyDErcVFWpPU2mZA7YO' },
@@ -154,9 +273,9 @@ describe('Baidu OAuth', () => {
     const route = detectRoute('https://pan.baidu.com/disk/main', 'live')!;
     const create = vi.fn<(options: { url: string }) => Promise<{ id: number }>>().mockResolvedValue({ id: 9 });
     const session = area();
-    vi.stubGlobal('chrome', { tabs: { create }, storage: { session } });
+    vi.stubGlobal('chrome', { cookies, tabs: { create }, storage: { session } });
 
-    expect(await beginOAuth(route, clientId)).toBe(true);
+    expect(await beginOAuth(route, clientId, { tab: 5 })).toBe(true);
     const target = new URL(create.mock.calls[0]![0].url);
     expect(target.origin + target.pathname).toBe('https://openapi.baidu.com/oauth/2.0/authorize');
     expect(target.searchParams.get('client_id')).toBe(expected);
@@ -172,7 +291,7 @@ describe('Baidu OAuth', () => {
     const route = detectRoute('http://127.0.0.1:1234/ui/mockdrive/home')!;
     const sendMessage = vi.fn().mockResolvedValue(undefined);
     const tabs = { create: async () => ({ id: 9 }), sendMessage };
-    vi.stubGlobal('chrome', { tabs, storage: { session: area() } });
+    vi.stubGlobal('chrome', { cookies, tabs, storage: { session: area() } });
     await beginOAuth(route, '', { tab: 5, document: 'original' });
     const callback = new URL('/oauth/callback#state=bad&access_token=private', route.page);
     expect(await completeOAuth(9, callback)).toBe(false);
@@ -184,9 +303,9 @@ describe('Baidu OAuth', () => {
     const { beginOAuth } = await import('../../src/worker/oauth');
     const route = detectRoute('http://127.0.0.1:2345/ui/mockdrive/home')!;
     const create = vi.fn<(options: { url: string }) => Promise<{ id: number }>>().mockResolvedValue({ id: 9 });
-    vi.stubGlobal('chrome', { tabs: { create }, storage: { session: area() } });
+    vi.stubGlobal('chrome', { cookies, tabs: { create }, storage: { session: area() } });
 
-    expect(await beginOAuth(route, 'custom-client')).toBe(true);
+    expect(await beginOAuth(route, 'custom-client', { tab: 5 })).toBe(true);
     const target = new URL(create.mock.calls[0]![0].url);
     expect(target.origin + target.pathname).toBe(route.page.origin + '/oauth/authorize');
     expect(target.searchParams.get('client_id')).toBe('linkswift-classroom');
@@ -528,7 +647,8 @@ describe('native IPC and the queue', () => {
     await create().submit(route, 1, jobId, { id: 'file', name: 'f', size: '1', meta }, source);
     expect(await create().control(jobId, 'resume')).toBe(true);
     const safe = provider === '123pan' ? meta : { shareDigest: expect.stringMatching(/^[a-f0-9]{64}$/) };
-    expect(refresh).toHaveBeenCalledWith(expect.anything(), 1, expect.objectContaining({ meta: safe }));
+    expect(refresh).toHaveBeenCalledWith(expect.anything(), 1, expect.objectContaining({ meta: safe }),
+      provider === '123pan' ? undefined : expect.objectContaining({ projection: expect.objectContaining({ share: { pwd_id: 'key' } }) }));
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ op: 'subscribe', afterSeq: '2' }));
   });
 
@@ -558,7 +678,8 @@ describe('native IPC and the queue', () => {
     expect(refresh).not.toHaveBeenCalled();
     query.mockResolvedValue([{ id: 18, url: route.page.href }]);
     expect(await cold.control(jobId, 'resume')).toBe(true);
-    expect(refresh).toHaveBeenCalledWith(expect.anything(), 18, expect.objectContaining({ meta: { shareDigest: expect.any(String) } }));
+    expect(refresh).toHaveBeenCalledWith(expect.anything(), 18, expect.objectContaining({ meta: { shareDigest: expect.any(String) } }),
+      expect.objectContaining({ projection: expect.objectContaining({ share: { pwd_id: 'private' } }) }));
     expect(send.mock.calls.filter(([request]) => request.op === 'submit')).toHaveLength(1);
     await cold.event({ v: 1, event: 'progress', snapshot: snapshot('4', 'completed') });
     expect(storage.local.state).toEqual({});
@@ -902,7 +1023,8 @@ describe('directory settings, secret persistence, header policy and RPC push', (
     const store = new SettingsStore(local, session);
     expect((await store.get()).persistRpcSecrets).toBe(true);
 
-    const updated = await store.update({ engine: { downloadDir: '/tmp/downloads' } }, { key: 'aria2', value: 'secret-token' });
+    const updated = await store.update({ engine: { downloadDir: '/tmp/downloads' } },
+      { key: 'aria2', value: 'secret-token', origin: 'http://127.0.0.1:16800' });
     expect(updated.engine.downloadDir).toBe('/tmp/downloads');
     expect(updated.recentDirs).toEqual(['/tmp/downloads']);
     expect(local.state['linkswift.secret.aria2']).toBe('secret-token');
@@ -972,7 +1094,7 @@ describe('directory settings, secret persistence, header policy and RPC push', (
     await expect(send({
       type: 'settings.update',
       patch: { externalDownloader: 'motrix', forwardCredentials: 'always', rpc: { motrix: { endpoint, directory: '/tmp/motrix' } } },
-      secret: { key: 'motrix', value: 'motrix-token' },
+      secret: { key: 'motrix', value: 'motrix-token', origin: new URL(endpoint).origin, previousOrigin: 'http://127.0.0.1:16800' },
     }, popupSender)).resolves.toMatchObject({ ok: true });
     await expect(send({ type: 'rpc.test', target: 'motrix' }, popupSender))
       .resolves.toEqual({ ok: true, connection: 'Motrix · Aria2 1.37.0' });
@@ -1212,7 +1334,7 @@ describe('concurrent recovery and native liveness', () => {
   });
 
   it('waits for durable cancellation and surfaces a failed write before retry', async () => {
-    const send = vi.fn(async () => ack(snapshot('2', 'canceled')));
+    const send = vi.fn(async () => ack(snapshot('3', 'canceled')));
     const queue = recover(send, undefined, snapshot('1'));
     await queue.event({ v: 1, event: 'progress', snapshot: snapshot('1') });
     const write = Promise.withResolvers<void>();
@@ -1226,9 +1348,53 @@ describe('concurrent recovery and native liveness', () => {
     expect(send).not.toHaveBeenCalled();
     write.reject(new Error('unavailable'));
     expect(await cancel).toBe(false);
-    expect(await queue.list()).toMatchObject([{ problem: 'storage' }]);
+    await queue.event({ v: 1, event: 'progress', snapshot: snapshot('2') });
+    expect(await queue.list()).toMatchObject([{ cancelRequested: true, problem: 'cancelStorage' }]);
     expect(send).not.toHaveBeenCalled();
     expect(await queue.control(jobId, 'cancel')).toBe(true);
+    expect(await queue.list()).toMatchObject([{ problem: undefined, snapshot: { phase: 'canceled' } }]);
+  });
+
+  it('keeps the cancel error through failed background saves until progress durably commits the intent', async () => {
+    vi.useFakeTimers();
+    try {
+      const send = vi.fn(async () => ack(snapshot('5', 'canceled')));
+      const queue = recover(send, undefined, snapshot('1'));
+      await queue.event({ v: 1, event: 'progress', snapshot: snapshot('1') });
+      const write = vi.mocked(chrome.storage.local.set);
+      const save = write.getMockImplementation()!;
+      write.mockRejectedValue(new Error('full'));
+      expect(await queue.control(jobId, 'cancel')).toBe(false);
+      for (const seq of ['2', '3']) {
+        await queue.event({ v: 1, event: 'progress', snapshot: snapshot(seq) });
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(await queue.list()).toMatchObject([{ problem: 'cancelStorage', cancelRequested: true }]);
+        expect(send).not.toHaveBeenCalled();
+      }
+      write.mockImplementation(save);
+      await queue.event({ v: 1, event: 'progress', snapshot: snapshot('4') });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ op: 'cancel' }));
+      expect(await queue.list()).toMatchObject([{ snapshot: { phase: 'canceled' }, problem: undefined }]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['retry', 'completed', 'failed', 'canceled'] as const)('settles a failed cancel write on %s', async outcome => {
+    vi.useFakeTimers();
+    try {
+      const send = vi.fn(async () => ack(snapshot('4', 'canceled')));
+      const queue = recover(send, undefined, snapshot('1'));
+      await queue.event({ v: 1, event: 'progress', snapshot: snapshot('1') });
+      vi.mocked(chrome.storage.local.set).mockRejectedValueOnce(new Error('full'));
+      expect(await queue.control(jobId, 'cancel')).toBe(false);
+      expect(queue.problemFor(jobId)).toBe('cancelStorage');
+      if (outcome !== 'retry') await queue.event({ v: 1, event: 'progress', snapshot: snapshot('3', outcome) });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(send).toHaveBeenCalledTimes(outcome === 'retry' ? 1 : 0);
+      if (outcome === 'retry') expect(send).toHaveBeenCalledWith(expect.objectContaining({ op: 'cancel' }));
+      expect(queue.problemFor(jobId)).not.toBe('cancelStorage');
+      expect((await queue.list())[0].cancelRequested).toBeFalsy();
+    } finally { vi.useRealTimers(); }
   });
 
   it('allows resume after a transitional cancel ends in failed IO', async () => {
@@ -1282,6 +1448,118 @@ describe('concurrent recovery and native liveness', () => {
     expect(await queue.control(inputs[0].id, 'pause')).toBe(true);
     gate.resolve();
     expect(peak).toBe(8);
+  });
+
+  it.each(['paused', 'needs_source', 'failed'] as const)('releases a %s subscription and resumes on a new native port', async phase => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('chrome', { storage: { session: area() }, tabs: { get: async () => ({ url: route.page.href }) } });
+      const disconnect = vi.fn();
+      const offline = vi.fn();
+      let receive!: (value: unknown) => void;
+      const postMessage = vi.fn((request: Request) => {
+        const seq = request.op === 'resume' || (request.op === 'subscribe' && request.afterSeq === '3') ? '3' : '1';
+        receive({ ...ack(snapshot(seq)), id: request.id });
+      });
+      const connect = vi.fn(() => ({
+        onMessage: { addListener: (fn: typeof receive) => { receive = fn; } },
+        onDisconnect: { addListener: vi.fn() }, postMessage, disconnect,
+      } as unknown as chrome.runtime.Port));
+      const transport = new NativeTransport(connect, event => void queue.event(event), offline);
+      const queue = new JobQueue(async () => transport, async () => source);
+      expect(await queue.submit(route, 1, jobId, { id: 'file', name: 'f', size: '1' }, source)).toBe('submitted');
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(disconnect).not.toHaveBeenCalled();
+      receive({ v: 1, event: 'progress', snapshot: snapshot('2', phase) });
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(disconnect).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transport.connection).toBeNull();
+      expect(disconnect).toHaveBeenCalledOnce();
+      expect(offline).not.toHaveBeenCalled();
+      expect(await queue.list()).toMatchObject([{ snapshot: { phase }, problem: undefined }]);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(connect).toHaveBeenCalledOnce();
+      expect(await queue.control(jobId, 'resume')).toBe(true);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(connect).toHaveBeenCalledTimes(2);
+      expect(postMessage.mock.lastCall![0]).toMatchObject({ op: 'subscribe', afterSeq: '3' });
+      expect(disconnect).toHaveBeenCalledOnce();
+      transport.close();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('ignores an old subscription failure after a pause and resume', async () => {
+    vi.useFakeTimers();
+    try {
+      const old = Promise.withResolvers<Reply>();
+      const send = vi.fn(async (request: Request) => {
+        if (request.op === 'subscribe' && request.afterSeq === '1') return old.promise;
+        return ack(snapshot('3'));
+      });
+      const queue = recover(send, undefined, snapshot('1'));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ op: 'subscribe', afterSeq: '1' }));
+      await queue.event({ v: 1, event: 'progress', snapshot: snapshot('2', 'paused') });
+      expect(await queue.control(jobId, 'resume')).toBe(true);
+      expect(send.mock.lastCall![0]).toMatchObject({ op: 'subscribe', afterSeq: '3' });
+      old.reject(new Error('late'));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await queue.list()).toMatchObject([{ problem: undefined, snapshot: { seq: '3' } }]);
+      expect(send).toHaveBeenCalledTimes(3);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('cancels idle release on fresh progress but ignores stale and repeated stationary events', async () => {
+    vi.useFakeTimers();
+    try {
+      const disconnect = vi.fn();
+      let receive!: (value: unknown) => void;
+      const client = new NativeTransport(() => ({
+        onMessage: { addListener: (fn: typeof receive) => { receive = fn; } },
+        onDisconnect: { addListener: vi.fn() }, postMessage: vi.fn(), disconnect,
+      } as unknown as chrome.runtime.Port), vi.fn());
+      const subscribed = client.send({ v: 1, id, op: 'subscribe', afterSeq: '0', jobId });
+      receive(ack(snapshot('2', 'paused')));
+      await subscribed;
+      await vi.advanceTimersByTimeAsync(14_000);
+      receive({ v: 1, event: 'progress', snapshot: snapshot('3', 'queued') });
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(disconnect).not.toHaveBeenCalled();
+      receive({ v: 1, event: 'progress', snapshot: snapshot('4', 'paused') });
+      await vi.advanceTimersByTimeAsync(14_000);
+      receive({ v: 1, event: 'progress', snapshot: snapshot('3') });
+      receive({ v: 1, event: 'progress', snapshot: snapshot('5', 'paused') });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(disconnect).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps a mixed queue alive and rejects a stale subscribe reply overtaken by a pause', async () => {
+    vi.useFakeTimers();
+    try {
+      const other = crypto.randomUUID();
+      const disconnect = vi.fn();
+      let receive!: (value: unknown) => void;
+      const client = new NativeTransport(() => ({
+        onMessage: { addListener: (fn: typeof receive) => { receive = fn; } },
+        onDisconnect: { addListener: vi.fn() }, postMessage: vi.fn(), disconnect,
+      } as unknown as chrome.runtime.Port), vi.fn());
+      const subscribe = (jobId: string) => client.send({ v: 1, id, op: 'subscribe', afterSeq: '0', jobId });
+      const a = subscribe(jobId);
+      receive({ v: 1, event: 'progress', snapshot: snapshot('2', 'paused') });
+      receive(ack(snapshot('1')));
+      await a;
+      const b = subscribe(other);
+      receive(ack({ ...snapshot('4', 'verifying'), jobId: other }));
+      await b;
+      receive({ v: 1, event: 'progress', snapshot: { ...snapshot('3', 'paused'), jobId: other } });
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(disconnect).not.toHaveBeenCalled();
+      receive({ v: 1, event: 'progress', snapshot: { ...snapshot('5', 'needs_source'), jobId: other } });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(disconnect).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
   });
 
   it('rejects mismatched RPC operations and job IDs and releases idle ports only after completion', async () => {
@@ -1531,6 +1809,54 @@ describe('queue persistence and identity', () => {
     expect(session.state['linkswift.job.' + jobId]).toMatchObject({ renewed: true });
   });
 
+  it('keeps unrelated progress on its original 500ms deadline during immediate saves and retries', async () => {
+    vi.useFakeTimers();
+    try {
+      const session = area();
+      vi.stubGlobal('chrome', { storage: { session } });
+      const store = new JobStore();
+      const other = crypto.randomUUID();
+      const progress = (seq: string) => store.save({ ...job, spec: { ...job.spec, jobId: other },
+        snapshot: { ...snapshot(seq), jobId: other } }, true);
+      progress('2');
+      await vi.advanceTimersByTimeAsync(200);
+      session.set.mockRejectedValueOnce(new Error('unavailable'));
+      await expect(store.save(job)).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(100);
+      progress('3');
+      await store.saveMany([{ ...job, snapshot: snapshot('2', 'paused') }]);
+      await vi.advanceTimersByTimeAsync(199);
+      expect(session.set).toHaveBeenCalledTimes(3);
+      for (const [values] of session.set.mock.calls) expect(Object.keys(values)).toEqual(['linkswift.job.' + jobId]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(session.set).toHaveBeenCalledTimes(4);
+      expect(session.set.mock.lastCall![0]).toEqual({ ['linkswift.job.' + other]: expect.objectContaining({
+        snapshot: expect.objectContaining({ seq: '3' }),
+      }) });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('promotes only the target ID, preserves newer progress and never replays it after removal', async () => {
+    vi.useFakeTimers();
+    try {
+      const session = area();
+      vi.stubGlobal('chrome', { storage: { session } });
+      const store = new JobStore();
+      const key = 'linkswift.job.' + jobId;
+      store.save({ ...job, snapshot: snapshot('3') }, true);
+      await store.save({ ...job, snapshot: snapshot('2') });
+      expect(session.state[key]).toMatchObject({ revision: 1, snapshot: { seq: '3' } });
+      store.save({ ...job, snapshot: snapshot('4') }, true);
+      await store.save({ ...job, snapshot: snapshot('5', 'paused') });
+      expect(session.state[key]).toMatchObject({ revision: 3, snapshot: { seq: '5', phase: 'paused' } });
+      store.save({ ...job, snapshot: snapshot('6') }, true);
+      await store.remove(jobId);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(session.set).toHaveBeenCalledTimes(2);
+      expect(session.state[key]).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('acknowledges normal saves independently of a failed terminal group', async () => {
     vi.useFakeTimers();
     try {
@@ -1736,7 +2062,8 @@ describe('queue persistence and identity', () => {
       close: vi.fn(), send: async request => ({ v: 1, id: request.id, ok: true, snapshot: snapshot('2') }),
     }), refresh);
     expect(await queue.control(jobId, 'resume')).toBe(true);
-    expect(refresh).toHaveBeenCalledExactlyOnceWith(expect.anything(), 3, expect.anything());
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(expect.anything(), 3, expect.anything(),
+      expect.objectContaining({ tab: 3, projection: expect.objectContaining({ files: [expect.objectContaining({ meta: bound.fileMeta })] }) }));
   });
 
   it('reserves active destinations across overlapping clicks, drives, subfolders, overrides and restart', async () => {

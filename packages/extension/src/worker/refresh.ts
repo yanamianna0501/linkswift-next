@@ -61,17 +61,21 @@ export async function matchFiles(route: Route, projection: Projection, files: Se
   }));
 }
 
-export async function verifySourceTab(route: Route, tab: number, job: StoredJob) {
+export type VerifiedProjection = { route: Route; tab: number; fileId: string; projection: Projection };
+
+export async function verifySourceTab(route: Route, tab: number, job: StoredJob): Promise<{ verified?: VerifiedProjection } | undefined> {
   const { fileMeta: meta, spec } = job;
-  if (!owner(meta).accountId && !owner(meta).driveId && !meta.shareDigest) return true;
+  if (!owner(meta).accountId && !owner(meta).driveId && !meta.shareDigest) return {};
   const projection = await loadProjection(route, tab, undefined, true, [spec.fileId]);
   const [match] = await matchFiles(route, projection, [{ id: spec.fileId, name: spec.fileName, size: null, meta }]);
-  return !!match;
+  return match ? { verified: { route, tab, fileId: spec.fileId, projection } } : undefined;
 }
 
 export async function refreshFiles(route: Route, tab: number, document: string | undefined, files: Selection[],
-  fetcher: typeof fetch, refresh = true): Promise<Resolution[]> {
-  const projection = await loadProjection(route, tab, document, true, files.map(file => file.id));
+  fetcher: typeof fetch, refresh = true, verified?: VerifiedProjection): Promise<Resolution[]> {
+  const projection = verified && verified.route === route && verified.tab === tab && document === undefined &&
+    files.length === 1 && files[0].id === verified.fileId
+    ? verified.projection : await loadProjection(route, tab, document, true, files.map(file => file.id));
   const matched = await matchFiles(route, projection, files);
   const valid = matched.filter(file => file !== undefined);
   const results = valid.length ? await resolveProvider(route, tab, projection, valid, fetcher, { refresh }) : [];

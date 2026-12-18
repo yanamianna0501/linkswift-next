@@ -71,11 +71,10 @@ export async function handleProviderApi(request, response, url, context, provide
     const job = url.searchParams.get('job') ?? '';
     const scope = url.searchParams.get('scope');
     const expiresAtMs = Date.now() + 60_000;
+    const renew = mode === 'expired' && context.faults.renewals(scenario, response);
     const items = [...new Set(body.ids)].filter((id) => getFixture(id)).map((id) => {
       const key = JSON.stringify([provider, id, job]);
-      const resolved = mode === 'expired' && context.faults.get(scenario).resolved;
-      const renewed = resolved && resolved.has(key);
-      if (resolved) resolved.add(key);
+      const renewed = renew && renew(key);
       return {
         id, expiresAtMs, url: outputUrl(context, id, provider, { case: mode, auth, scenario, job, scope, ticket: renewed ? 'renewed' : '' }),
       };
@@ -252,6 +251,8 @@ export async function handleReplay(request, response, url, context, provider, pa
     query: Object.fromEntries(url.searchParams), body,
   });
   if (!replayAuth(provider, request, body, url)) return json(response, 401, { code: 'invalid_credentials' });
+  if (context.pagination) await context.pagination.wait(provider, path, body, response);
+  if (response.destroyed) return;
   if (provider === 'baidu') return baiduReplay(request, response, url, context, path, body);
   const method = request.method;
   const urlFor = (id) => typeof id === 'string' && getFixture(id) ? outputUrl(context, id, provider) : null;

@@ -18,7 +18,7 @@ export interface RpcConfig {
   timeoutMs?: number
 }
 
-export type RpcError = 'configuration' | 'timeout' | 'network' | 'http' | 'malformed' | 'rejected'
+export type RpcError = 'configuration' | 'timeout' | 'unreachable' | 'network' | 'http' | 'malformed' | 'rejected'
 export type RpcResult<Value> = { ok: true; value: Value } | { ok: false; error: RpcError }
 
 export type Fetcher = (input: URL, init: RequestInit) => Promise<Response>
@@ -93,6 +93,21 @@ export async function postRpc<Value>(
   return rpcRequest(config, url, { ...init, method: 'POST' }, read, fetcher, defaultTimeout)
 }
 
+export function canFailover(error: RpcError) {
+  return error === 'configuration' || error === 'unreachable' || error === 'http' || error === 'rejected'
+}
+
+// A generic fetch rejection can also mean the socket closed after the POST.
+function unreachable(error: unknown) {
+  const reason = error instanceof Error ? error.cause : undefined
+  return [error, reason].some(value => {
+    if (!value || typeof value !== 'object') return false
+    const code = 'code' in value ? String(value.code) : ''
+    const message = value instanceof Error ? value.message : ''
+    return /\b(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABLE|connection refused)\b/i.test(code + ' ' + message)
+  })
+}
+
 export async function rpcRequest<Value>(
   config: RpcConfig, url: URL | null, init: Pick<RequestInit, 'method' | 'body' | 'headers'>,
   read: (response: Response) => Promise<RpcResult<Value>>, fetcher: Fetcher = fetch,
@@ -104,11 +119,14 @@ export async function rpcRequest<Value>(
   let response: Response
   try {
     response = await fetcher(url, { ...init, credentials: 'omit', redirect: 'error', signal })
-  } catch {
-    return fail(signal.aborted ? 'timeout' : 'network')
+  } catch (error) {
+    if (signal.aborted || (error instanceof Error && error.name === 'TimeoutError')) return fail('timeout')
+    return fail(unreachable(error) ? 'unreachable' : 'network')
   }
   if (response.status === 401 || response.status === 403) return fail('rejected')
-  if (!response.ok && response.status !== acceptStatus) return fail('http')
+  if (!response.ok && response.status !== acceptStatus) {
+    return fail(response.status >= 400 && response.status < 600 ? 'http' : 'network')
+  }
   try {
     return await read(response)
   } catch {

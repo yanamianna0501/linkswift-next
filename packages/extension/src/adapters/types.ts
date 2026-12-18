@@ -42,6 +42,7 @@ export interface Resolution {
   source: Source | null
   expiresAt?: number
   error?: AdapterCode
+  retryAfterMs?: number
   requiredHeaders?: RequiredHeader[]
   mirror?: string[]
   mirrors?: string[]
@@ -71,6 +72,7 @@ export interface ExpansionCursor {
   pending: Folder[]
   seen: string[]
   found: boolean
+  retryAt?: number
   pages: number
   entries: number
 }

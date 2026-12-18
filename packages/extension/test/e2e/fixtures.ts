@@ -9,7 +9,8 @@ import { chromium } from 'playwright';
 import type { BrowserContext, Page, Worker } from 'playwright';
 import { startMockDrive } from '../../../../mock-drive/src/server.mjs';
 
-const engineBin = fileURLToPath(new URL('../../../../engine/bin/linkswift-host', import.meta.url));
+const engineBin = process.env.LINKSWIFT_TEST_HOST ||
+  fileURLToPath(new URL('../../../../engine/bin/linkswift-host', import.meta.url));
 export const outsideHost = 'outside.linkswift.test';
 
 type Extension = {
@@ -28,12 +29,13 @@ function shellArgument(value: string) {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
-async function registerHost({ root, hostName, id, worker }: Extension) {
+async function registerHost({ root, hostName, id, worker }: Extension, build: 'classroom' | 'live') {
   const downloadDir = join(root, 'downloads');
   const binary = join(root, 'linkswift-host-bin');
   await copyFile(engineBin, binary);
   const wrapper = join(root, 'linkswift-host');
   const args = [binary, '--state-dir', join(root, 'state'), '--download-dir', downloadDir];
+  if (build === 'classroom') args.push('--allow-loopback');
   await writeFile(wrapper, '#!/bin/sh\nexec ' + args.map(shellArgument).join(' ') + ' "$@"\n', { mode: 0o700 });
   const contents = JSON.stringify({
     name: hostName, description: 'LinkSwift E2E download engine', path: wrapper, type: 'stdio',
@@ -170,12 +172,12 @@ export const test = base.extend<{
       }
     }
   },
-  nativeHost: async ({ extension }, use) => {
+  nativeHost: async ({ extension, build }, use) => {
     test.skip(!['darwin', 'linux'].includes(process.platform), 'Native host isolation requires a POSIX manifest directory.');
     await access(engineBin, constants.X_OK).catch(() => {
       throw new Error('Build the native host with npm run build:engine before running E2E tests.');
     });
-    await use(await registerHost(extension));
+    await use(await registerHost(extension, build));
   },
 });
 
@@ -238,32 +240,6 @@ export async function clickToolbar(worker: Worker, page: Page, selector: string)
   } finally {
     await activation.dispose();
   }
-}
-
-// Playwright's page clock does not cover the extension's isolated world.
-// Hold the next one-second pagination timer until the test has clicked Pause.
-export async function holdPagination(worker: Worker, page: Page) {
-  const tabId = await worker.evaluate(async url => (await chrome.tabs.query({ url }))[0].id!, page.url());
-  await worker.evaluate(async tabId => {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: () => {
-        const browser: Window = window;
-        const original = browser.setTimeout;
-        browser.setTimeout = (handler, ms, ...args) => {
-          if (ms !== 1000 || typeof handler !== 'function') return original.call(browser, handler, ms, ...args);
-          browser.setTimeout = original;
-          window.addEventListener('linkswift-test-tick', () => handler(...args), { once: true });
-          document.documentElement.dataset.timerHeld = 'true';
-          return -1;
-        };
-      },
-    });
-  }, tabId);
-  return async () => {
-    await expect(page.locator('html')).toHaveAttribute('data-timer-held', 'true');
-    await page.evaluate(() => window.dispatchEvent(new Event('linkswift-test-tick')));
-  };
 }
 
 export { expect };

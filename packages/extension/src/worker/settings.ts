@@ -117,7 +117,18 @@ export class InvalidIdmClientId extends Error {
   }
 }
 
-export type SecretUpdate = { key: RpcExporter | 'debug'; value: string };
+type Secret = { key: RpcExporter | 'debug'; value: string };
+export type SecretUpdate = Secret & { origin: string; previousOrigin?: string };
+
+export class InvalidSecretOrigin extends Error {
+  constructor() {
+    super('连接地址已更改，请核对地址后重新输入密钥。');
+  }
+}
+
+function secretOrigin(settings: Settings, key: Secret['key']) {
+  return key === 'debug' ? settings.debug.origin : new URL(settings.rpc[key].endpoint).origin;
+}
 
 export class InvalidRpcEndpoint extends Error {
   constructor() {
@@ -230,7 +241,7 @@ function validPatch(raw: unknown, normalized: unknown, path = ''): boolean {
     Object.hasOwn(object(normalized), key) && validPatch(value, object(normalized)[key], path ? path + '.' + key : key));
 }
 
-export type SettingsBackup = Settings & { secrets?: SecretUpdate[] };
+export type SettingsBackup = Settings & { secrets?: Secret[] };
 
 export class SettingsStore {
   private cached?: Settings;
@@ -302,7 +313,7 @@ export class SettingsStore {
     return this.serialize(async () => {
       const settings = structuredClone(await this.read());
       if (!includeSecrets) return settings;
-      const secrets: SecretUpdate[] = [];
+      const secrets: Secret[] = [];
       for (const key of [...rpcExporters, 'debug'] as const) {
         const value = await this.readSecret(key, settings.persistRpcSecrets);
         if (value) secrets.push({ key, value });
@@ -316,13 +327,17 @@ export class SettingsStore {
     if (object(data) !== data) throw new InvalidSettings();
     const { secrets = [], ...patch } = object(data);
     if (!Array.isArray(secrets) || !Object.keys(patch).length) throw new InvalidSettings();
+    const current = await this.get();
     const updates: SecretUpdate[] = [];
     for (const raw of secrets) {
       const { key, value } = object(raw);
       if (Object.keys(object(raw)).length !== 2 || (!rpcExporter(key) && key !== 'debug') ||
           !validSecret(value) || updates.some(item => item.key === key) ||
           (key === 'idm' && value && !validIdmClientId(value))) throw new InvalidSettings();
-      updates.push({ key, value });
+      // A backup carries destinations in the settings, never in its secret list.
+      const endpoint = key === 'debug' ? object(patch.debug).origin : object(object(patch.rpc)[key]).endpoint;
+      if (typeof endpoint !== 'string') throw new InvalidSettings();
+      updates.push({ key, value, origin: new URL(endpoint).origin, previousOrigin: secretOrigin(current, key) });
     }
     return this.update(patch, updates);
   }
@@ -369,10 +384,18 @@ export class SettingsStore {
       };
       const next = migrateSettings(merged);
       if (!validPatch(value, next)) throw new InvalidSettings();
-      // Never redirect a previously saved credential to a newly configured host.
+      // Compare both the client's starting point and its intended destination
+      // inside the serialized write, before staging any credentials.
+      for (const { key, origin, previousOrigin } of secrets) {
+        if (origin !== secretOrigin(next, key) || (previousOrigin ?? origin) !== secretOrigin(current, key)) {
+          throw new InvalidSecretOrigin();
+        }
+      }
       for (const key of [...rpcExporters, 'debug'] as const) {
-        const origin = (settings: Settings) => key === 'debug' ? settings.debug.origin : new URL(settings.rpc[key].endpoint).origin;
-        if (origin(current) !== origin(next) && !secrets.some(item => item.key === key)) secrets.push({ key, value: '' });
+        const origin = secretOrigin(next, key);
+        if (secretOrigin(current, key) !== origin && !secrets.some(item => item.key === key)) {
+          secrets.push({ key, value: '', origin });
+        }
       }
       const idm = secrets.find(({ key }) => key === 'idm');
       if ((next.externalDownloader === 'idm' || Object.values(next.providerRoutes).includes('idm')) &&

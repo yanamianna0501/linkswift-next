@@ -24,6 +24,40 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('live provider selection projection', () => {
+  it('bounds the Baidu share walk and stops early at a selectable list', () => {
+    history.replaceState({}, '', '/s/link');
+    const root = document.createElement('div');
+    root.id = 'app';
+    root.innerHTML = '<span>text</span>'.repeat(4100);
+    document.body.append(root);
+    const fullScan = vi.spyOn(root, 'querySelectorAll');
+    const create = document.createTreeWalker.bind(document);
+    const visit = vi.fn();
+    vi.spyOn(document, 'createTreeWalker').mockImplementation((node, mask, filter) => {
+      const walker = create(node, mask, filter);
+      if (node === root) {
+        const next = walker.nextNode.bind(walker);
+        walker.nextNode = () => { visit(); return next(); };
+      }
+      return walker;
+    });
+    const list = { __vueParentComponent: { type: { name: 'ListView' }, props: {
+      files: [{ fs_id: 'hit', filename: 'inside' }], isSelected: () => true,
+    } } };
+    Object.assign(root.children[4096], list);
+    expect(project('baidu').files).toEqual([]);
+    expect(visit).toHaveBeenCalledTimes(4095);
+    expect(fullScan).not.toHaveBeenCalled();
+    visit.mockClear();
+    Object.assign(root.children[1], list);
+    expect(project('baidu').files).toMatchObject([{ id: 'hit' }]);
+    expect(visit).toHaveBeenCalledTimes(2);
+    visit.mockClear();
+    Object.assign(root, list);
+    expect(project('baidu').files).toHaveLength(1);
+    expect(visit).not.toHaveBeenCalled();
+  });
+
   it('only falls back to a single Baidu file', () => {
     const files = [{ fs_id: 1, filename: 'first' }, { fs_id: 2, filename: 'second' }];
     vi.stubGlobal('yunData', { FILEINFO: files });

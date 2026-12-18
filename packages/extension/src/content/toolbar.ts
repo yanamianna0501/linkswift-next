@@ -815,7 +815,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   shadow.append(style, root);
 
   type Action = { label: string; run: () => void };
-  type Row = { item: PublicRow; checked: boolean; done?: boolean; result?: string; failed?: boolean };
+  type Row = { item: PublicRow; checked: boolean; ambiguous?: boolean; done?: boolean; result?: string; failed?: boolean };
   let batchRows: Row[] = [];
   let plan: DownloadPlan = { mode: 'auto', target: 'engine' };
   let running = false;
@@ -1325,9 +1325,10 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
   async function exportScript(rowIds: string[], format: BatchFormat, save: boolean, confirmed = false) {
     const session = dialogSession;
     const parts: string[] = [];
-    // The worker accepts up to 1,000 IDs. Do not write anything until every group is cleared.
+    // Only the current 1,000 rows require fresh links. Publish after every chunk is cleared.
     for (let i = 0; i < rowIds.length; i += 1000) {
       const reply = await send({ type: 'cli.batchExport', rowIds: rowIds.slice(i, i + 1000), format,
+        ...(i > 0 && { previousRowIds: rowIds.slice(0, i) }),
         ...(confirmed ? { confirmed: true } : {}) });
       if (!active || session !== dialogSession || !dialog.open) return;
       if (reply.ok && reply.sensitive) {
@@ -1490,6 +1491,16 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
 
   async function execute(entries: Row[], batch: boolean, options: DownloadOptions = {}) {
     if (!entries.length) return;
+    if (entries.some(row => row.ambiguous)) {
+      report('请先检查外部下载器队列，避免重复下载。', 'error', [
+        { label: '已确认任务不存在，重试', run: () => run(async () => {
+          for (const row of entries) delete row.ambiguous;
+          await execute(entries, batch, options);
+        }) },
+        { label: '取消', run: hideFeedback },
+      ]);
+      return;
+    }
     const session = dialogSession;
     const { selectionId = crypto.randomUUID(), browserFailures, allowDuplicate } = options;
     // Browser credential preflight must cover the entire selection before dispatch.
@@ -1525,7 +1536,7 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
       plan = outcome.plan;
       const { target, mode } = plan;
       const repeated = new Set(outcome.duplicateRowIds);
-      const failed = new Map(outcome.failed.map(({ id, error }) => [id, error]));
+      const failed = new Map(outcome.failed.map(item => [item.id, item]));
       if (target === 'copy') {
         links.push(outcome.links!);
         continue;
@@ -1540,14 +1551,19 @@ export function mountToolbar(anchor: Element, route: Route, send: Send): () => v
         target === 'browser' ? '已交给浏览器下载' : t('已推送至') + ' ' + rpcNames[target];
       for (const row of group) {
         const id = row.item.id;
-        const error = failed.get(id);
+        const failure = failed.get(id);
         if (repeated.has(id)) {
           duplicates.push(row);
           if (batch) setRowResult(row, '重复任务，已在下载队列中', false);
-        } else if (error !== undefined) {
+        } else if (failure) {
           failures.push(row);
-          errors.add(error);
-          if (batch) setRowResult(row, error, false);
+          errors.add(failure.error);
+          row.ambiguous = failure.ambiguous;
+          if (batch && row.ambiguous && row.checked) {
+            row.checked = false;
+            if (matches(row)) count--;
+          }
+          if (batch) setRowResult(row, failure.error, false);
         } else {
           succeeded++;
           if (batch) setRowResult(row, success, true);

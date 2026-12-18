@@ -10,8 +10,29 @@ const codes: readonly AdapterCode[] = [
 ]
 
 export class AdapterError extends Error {
-  constructor(readonly code: AdapterCode) {
+  constructor(readonly code: AdapterCode, readonly retryable = false, readonly retryAfterMs?: number) {
     super(code)
+  }
+}
+
+export function transientHttpError(response: Response) {
+  const { status } = response
+  if (status !== 408 && status !== 429 && (status < 500 || status >= 600)) return
+  const header = response.headers.get('Retry-After')?.trim()
+  let delay: number | undefined
+  if (header) {
+    const ms = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now()
+    if (Number.isFinite(ms)) delay = Math.max(0, ms)
+  }
+  return new AdapterError(status === 429 ? 'QUOTA' : 'PROVIDER_ERROR', true, delay)
+}
+
+export async function providerRequest(ctx: AdapterContext, url: URL, init?: RequestInit) {
+  try {
+    return await ctx.request(url, init)
+  } catch (error) {
+    if (error instanceof AdapterError) throw error
+    throw new AdapterError('PROVIDER_ERROR', true)
   }
 }
 
@@ -105,13 +126,16 @@ export function downloadUrl(value: unknown, base?: URL): URL | undefined {
 export async function readJsonResponse(
   response: Response, parse: (response: Response) => Promise<unknown> = response => response.json(),
 ): Promise<Record<string, unknown>> {
+  const transient = transientHttpError(response)
+  if (transient) throw transient
   if ([401, 403].includes(response.status)) throw new AdapterError('AUTH_REQUIRED')
   if (!response.ok) throw new AdapterError(response.status === 404 ? 'NOT_FOUND' : 'PROVIDER_ERROR')
-  return record(await parse(response))
+  try { return record(await parse(response)) }
+  catch { throw new AdapterError('PROVIDER_ERROR', true) }
 }
 
 export async function json(ctx: AdapterContext, url: URL, init?: RequestInit): Promise<Record<string, unknown>> {
-  return readJsonResponse(await ctx.request(url, init))
+  return readJsonResponse(await providerRequest(ctx, url, init))
 }
 
 export function post(body: unknown, headers: Record<string, string> = {}): RequestInit {
@@ -136,7 +160,8 @@ export function success(file: Selection, url: URL, headers: Header[] = [], cooki
 
 export function failure(file: Selection, reason: AdapterCode | unknown): Resolution {
   const code = codes.find(code => code === reason) ?? 'PROVIDER_ERROR'
-  return { file, source: null, error: reason instanceof AdapterError ? reason.code : code }
+  return { file, source: null, error: reason instanceof AdapterError ? reason.code : code,
+    ...(reason instanceof AdapterError && reason.retryable && { retryAfterMs: reason.retryAfterMs ?? 1000 }) }
 }
 
 export function failAll(files: Selection[], code: AdapterCode): Resolution[] {

@@ -6,8 +6,9 @@ import type { Settings } from '../worker/settings';
 
 import type { Chunk, ErrorCode, HashAlgorithm, Phase, Snapshot } from '@linkswift/protocol';
 import { engineInstallGuide } from '../shared/engine-install';
-import type { PublicJob, QueueUpdate, ReplyData, SettingsDirectoryUpdate, UIMessage } from '../shared/messages';
-import { migrateSettings, settingsKey } from '../worker/settings';
+import { apiMismatchReply, isQueueChanges, isReadOnlyRequest, WORKER_API_VERSION } from '../shared/messages';
+import type { PublicJob, ReplyData, SettingsDirectoryUpdate, UIMessage } from '../shared/messages';
+import { settingsKey } from '../worker/settings';
 import { loadSettings } from './settings';
 import type { SettingsPanel } from './settings';
 
@@ -31,6 +32,7 @@ const chunkStates: Record<Chunk['state'], string> = {
 const problems: Record<NonNullable<PublicJob['problem']>, string> = {
   engine: '正在等待下载引擎响应',
   offline: '引擎连接已断开',
+  cancelStorage: '取消请求保存失败，请重试取消',
   storage: '扩展无法保存任务状态，请检查浏览器存储空间',
   source: '请打开原网盘或分享页，登录后点击继续',
 };
@@ -74,7 +76,15 @@ function svgIcon(paths: string[], size = 14) {
   return svg;
 }
 
-const send = (message: UIMessage): Promise<ReplyData> => chrome.runtime.sendMessage(message);
+async function send(message: UIMessage): Promise<ReplyData> {
+  const readOnly = isReadOnlyRequest(message.type);
+  if (reloadRequired && !readOnly) return apiMismatchReply();
+  const request = readOnly ? message : { ...message, clientApiVersion: WORKER_API_VERSION };
+  const reply: ReplyData = await chrome.runtime.sendMessage(request);
+  // Poll replies must pass the connection generation check first.
+  if (message.type !== 'queue') checkWorkerVersion(reply);
+  return reply;
+}
 const action = (label: string, run: () => void) => {
   const node = element('button', label);
   node.type = 'button';
@@ -109,9 +119,22 @@ status.setAttribute('role', 'status');
 let restoreError = '';
 let pollError = '';
 let actionError = '';
+let reloadRequired = false;
+let queueDetail = '';
+const reconnect = action('', () => {
+  disconnectQueue();
+  connectQueue();
+});
 function syncBanner() {
-  const message = [restoreError, actionError || pollError].filter(Boolean).map(t).join(' ');
-  if (status.textContent !== message) status.textContent = message;
+  const messages = reloadRequired
+    ? ['扩展界面与后台服务版本不匹配。请在浏览器扩展管理页（chrome://extensions）重新加载 LinkSwift，然后重新打开弹窗或侧边栏。', restoreError]
+    : [restoreError, actionError || pollError, queueDetail];
+  const canReconnect = !reloadRequired && !!(pollError || queueDetail);
+  const message = messages.filter(Boolean).map(t).join(' ') + (canReconnect ? ' ' : '');
+  if (canReconnect) reconnect.textContent = t('立即重连');
+  if (status.firstChild?.textContent === message && reconnect.isConnected === canReconnect) return;
+  status.textContent = message;
+  if (canReconnect) status.append(reconnect);
 }
 
 const header = element('header');
@@ -204,7 +227,6 @@ badge.className = 'count';
 badge.hidden = true;
 badge.setAttribute('aria-hidden', 'true');
 tabs[0].append(badge);
-activateTab(new URLSearchParams(location.search).get('tab') === 'settings' || location.hash === '#settings' ? 1 : 0);
 
 const jobList = element('div');
 jobList.className = 'jobs';
@@ -388,7 +410,7 @@ function renderControls(item: ReturnType<typeof createJob>) {
     command('resubmit', '重新提交', '正在重新提交…');
     command('remove', '移除', '正在移除…', true);
   } else if (job.cancelRequested) {
-    if (job.problem === 'storage') command('cancel', '重试取消', '正在取消…', true);
+    if (job.problem === 'cancelStorage') command('cancel', '重试取消', '正在取消…', true);
     else desired.push({ key: 'cancel', label: '正在取消…', disabled: true, run: () => undefined });
   } else {
     if (phase && pausable.has(phase)) command('pause', '暂停', '正在暂停…');
@@ -512,19 +534,34 @@ chunkRetry.hidden = true;
 const first = action('返回首页', () => undefined);
 const previous = action('上一页', () => undefined);
 const next = action('下一页', () => undefined);
-for (const button of [first, previous, next]) button.className = 'ghost-button';
+const pagination = [first, previous, next];
+for (const button of pagination) button.className = 'ghost-button';
 const close = action('关闭', () => chunkDialog.close());
 for (const node of [chunkTitle, chunkRetry, first, previous, next, close]) ui.label(node, node.textContent!);
 chunkFooter.append(chunkPage, chunkRetry, first, previous, next, close);
 chunkDialog.append(chunkHeader, chunkStatus, chunkOverview, chunkList, chunkFooter);
 document.body.append(chunkDialog);
 let chunkRequest = 0;
+let chunkPages: number[] = [];
+let chunkTimer: number | undefined;
+let chunkLoading = false;
+let chunkDirty = false;
+let displayedJob: PublicJob | undefined;
+const chunkRows = new Map<number, ReturnType<typeof createChunk>>();
 let chunkJobId: string | undefined;
 let chunkOpener: HTMLButtonElement | null = null;
 
+function stopChunkRefresh() {
+  window.clearTimeout(chunkTimer);
+  chunkTimer = undefined;
+  chunkRequest++;
+  displayedJob = undefined;
+  chunkJobId = undefined;
+}
+
 chunkDialog.addEventListener('close', () => {
   if (chunkDialog.open) return;
-  chunkJobId = undefined;
+  stopChunkRefresh();
   if (chunkOpener?.isConnected) chunkOpener.focus();
   chunkOpener = null;
 });
@@ -532,7 +569,6 @@ chunkDialog.addEventListener('close', () => {
 function openChunks(job: PublicJob, opener: HTMLButtonElement | null) {
   chunkOpener = opener;
   chunkJobId = job.id;
-  updateChunkSummary(job);
   void loadChunks(job.id, [0]);
 }
 
@@ -543,22 +579,57 @@ function formatChunkCounts(counts: Snapshot['chunkCounts'], overview = false) {
 }
 
 function updateChunkSummary(job: PublicJob) {
+  displayedJob = job;
   const counts = job.snapshot?.chunkCounts;
   setText(chunkSubtitle, job.name + (counts ? ' · ' + formatChunkCounts(counts, true) : ''));
 }
 
-async function loadChunks(jobId: string, pages: number[]) {
+function scheduleChunkRefresh() {
+  if (chunkLoading || chunkTimer !== undefined) return;
+  chunkTimer = window.setTimeout(() => {
+    chunkTimer = undefined;
+    if (chunkJobId && chunkDialog.open) void loadChunks(chunkJobId, chunkPages, true);
+  }, 500);
+}
+
+function updateChunks(job: PublicJob, previous?: PublicJob) {
+  const before = previous?.snapshot;
+  const after = job.snapshot;
+  const a = before?.chunkCounts;
+  const b = after?.chunkCounts;
+  if (before?.phase !== after?.phase || before?.committedBytes !== after?.committedBytes ||
+      before?.totalBytes !== after?.totalBytes || a?.committed !== b?.committed ||
+      a?.pending !== b?.pending || a?.inFlight !== b?.inFlight) {
+    chunkDirty = true;
+    scheduleChunkRefresh();
+  }
+  // Publish the counts together with their page, including during a slow refresh.
+  if ((!chunkDirty && !chunkLoading) || !chunkRows.size) updateChunkSummary(job);
+}
+
+async function loadChunks(jobId: string, pages: number[], refresh = false) {
+  window.clearTimeout(chunkTimer);
+  chunkTimer = undefined;
+  chunkPages = pages;
+  chunkDirty = false;
+  chunkLoading = true;
   const request = ++chunkRequest;
+  const job = allJobs.get(jobId)!;
   const from = pages[pages.length - 1];
-  ui.bind(chunkPage, () => { chunkPage.textContent = ui.en ? `Page ${pages.length}` : `第 ${pages.length} 页`; });
-  chunkOverview.replaceChildren();
-  chunkList.replaceChildren();
-  chunkList.scrollTop = 0;
-  ui.label(chunkStatus, '正在加载分片…');
-  chunkStatus.dataset.tone = '';
-  chunkRetry.hidden = true;
+  const focused = pagination.findIndex(button => button === document.activeElement);
+  if (!refresh) {
+    ui.bind(chunkPage, () => { chunkPage.textContent = ui.en ? `Page ${pages.length}` : `第 ${pages.length} 页`; });
+    chunkRows.clear();
+    chunkOverview.replaceChildren();
+    chunkList.replaceChildren();
+    chunkList.scrollTop = 0;
+    updateChunkSummary(job);
+    ui.label(chunkStatus, '正在加载分片…');
+    chunkStatus.dataset.tone = '';
+    chunkRetry.hidden = true;
+    first.disabled = previous.disabled = next.disabled = true;
+  }
   chunkList.setAttribute('aria-busy', 'true');
-  first.disabled = previous.disabled = next.disabled = true;
   if (!chunkDialog.open) {
     chunkDialog.showModal();
     close.focus();
@@ -570,46 +641,91 @@ async function loadChunks(jobId: string, pages: number[]) {
     result = { ok: false, error: '无法获取分片详情。' };
   }
   if (request !== chunkRequest || !chunkDialog.open) return;
+  chunkLoading = false;
   chunkList.removeAttribute('aria-busy');
+  if (chunkDirty) scheduleChunkRefresh();
   const chunks = result.ok ? result.chunks ?? [] : [];
   ui.label(chunkStatus, !result.ok ? result.error : chunks.length ? '' : '暂无分片信息');
   chunkStatus.dataset.tone = result.ok ? '' : 'error';
   chunkRetry.hidden = result.ok;
   chunkRetry.onclick = () => void loadChunks(jobId, pages);
-  chunkOverview.replaceChildren(...chunks.map(({ start, end, state }) => {
-    const segment = element('span');
-    segment.dataset.state = state;
-    segment.style.flexGrow = String(BigInt(end) - BigInt(start) + 1n);
-    return segment;
-  }));
-  chunkList.replaceChildren(...chunks.map(showChunk));
-
+  patchChunks(chunks);
+  updateChunkSummary(chunkDirty && chunks.length ? job : allJobs.get(jobId)!);
   first.disabled = previous.disabled = pages.length === 1;
   first.onclick = () => void loadChunks(jobId, [0]);
   previous.onclick = () => void loadChunks(jobId, pages.slice(0, -1));
   const cursor = result.ok ? result.next : null;
+  next.disabled = typeof cursor !== 'number' || cursor <= from;
   if (typeof cursor === 'number' && cursor > from) {
-    next.disabled = false;
     next.onclick = () => void loadChunks(jobId, [...pages, cursor]);
+  }
+  if (focused >= 0 && (document.activeElement === document.body || document.activeElement === pagination[focused])) {
+    const nearest = pagination.filter(button => !button.disabled)
+      .sort((a, b) => Math.abs(pagination.indexOf(a) - focused) - Math.abs(pagination.indexOf(b) - focused))[0];
+    (nearest ?? (result.ok ? close : chunkRetry)).focus({ preventScroll: true });
   }
 }
 
-function showChunk(chunk: Chunk) {
+function createChunk(index: number) {
   const node = element('li');
-  const index = element('span', `#${chunk.index}`);
-  index.className = 'chunk-index';
-  const range = element('span', `${chunk.start}–${chunk.end}`);
+  const label = element('span', `#${index}`);
+  label.className = 'chunk-index';
+  const range = element('span');
   range.className = 'chunk-range';
   const state = element('span');
-  ui.label(state, chunkStates[chunk.state]);
   state.className = 'pill';
-  state.dataset.phase = { pending: 'queued', in_flight: 'downloading', committed: 'completed' }[chunk.state];
   const retries = element('span');
-  const n = Math.max(0, chunk.attempts - 1);
-  ui.bind(retries, () => { retries.textContent = ui.en ? `Retries: ${n}` : `已重试 ${n} 次`; });
   retries.className = 'chunk-retries';
-  node.append(index, separator(), range, separator(), state, separator(), retries);
-  return node;
+  node.append(label, separator(), range, separator(), state, separator(), retries);
+  const segment = element('span');
+  let previous: Chunk | undefined;
+  function patch(chunk: Chunk) {
+    if (previous?.start !== chunk.start || previous.end !== chunk.end) {
+      setText(range, `${chunk.start}–${chunk.end}`);
+      segment.style.flexGrow = String(BigInt(chunk.end) - BigInt(chunk.start) + 1n);
+    }
+    if (previous?.state !== chunk.state) {
+      segment.dataset.state = chunk.state;
+      ui.label(state, chunkStates[chunk.state]);
+      state.dataset.phase = { pending: 'queued', in_flight: 'downloading', committed: 'completed' }[chunk.state];
+    }
+    if (previous?.attempts !== chunk.attempts) {
+      const n = Math.max(0, chunk.attempts - 1);
+      ui.bind(retries, () => { retries.textContent = ui.en ? `Retries: ${n}` : `已重试 ${n} 次`; });
+    }
+    previous = chunk;
+  }
+  return { node, segment, patch };
+}
+
+function patchChunks(chunks: Chunk[]) {
+  const scroll = chunkList.scrollTop;
+  const ids = new Set(chunks.map(chunk => chunk.index));
+  for (const [id, row] of chunkRows) {
+    if (ids.has(id)) continue;
+    row.node.remove();
+    row.segment.remove();
+    chunkRows.delete(id);
+  }
+  for (const [i, chunk] of chunks.entries()) {
+    const row = chunkRows.get(chunk.index) ?? createChunk(chunk.index);
+    chunkRows.set(chunk.index, row);
+    row.patch(chunk);
+    if (chunkList.children[i] !== row.node) {
+      chunkList.insertBefore(row.node, chunkList.children[i] ?? null);
+      chunkOverview.insertBefore(row.segment, chunkOverview.children[i] ?? null);
+    }
+  }
+  chunkList.scrollTop = scroll;
+}
+
+function showCount() {
+  const count = activeCount;
+  badge.hidden = count === 0;
+  badge.title = ui.en ? `${count} active` : `${count} 个活动任务`;
+  setText(badge, String(count));
+  if (count) tabs[0].setAttribute('aria-description', badge.title);
+  else tabs[0].removeAttribute('aria-description');
 }
 
 function showJobs(jobs: PublicJob[]) {
@@ -620,12 +736,7 @@ function showJobs(jobs: PublicJob[]) {
     item.node.remove();
     history.delete(key);
   }
-  const count = [...allJobs.values()].filter(({ snapshot, missing }) => !missing && (!snapshot || !terminal.has(snapshot.phase))).length;
-  badge.hidden = count === 0;
-  badge.title = ui.en ? `${count} active` : `${count} 个活动任务`;
-  badge.textContent = String(count);
-  if (count) tabs[0].setAttribute('aria-description', badge.title);
-  else tabs[0].removeAttribute('aria-description');
+  showCount();
   empty.hidden = jobs.length > 0;
   setText(empty.querySelector('h2')!, t(allJobs.size ? '没有匹配的任务' : '当前队列为空'));
   setText(empty.querySelector('p')!, allJobs.size ? '' : t('在网盘页面勾选文件，然后点击 LinkSwift 添加下载。'));
@@ -745,7 +856,7 @@ function onRuntimeMessage(message: SettingsDirectoryUpdate, sender: chrome.runti
 }
 function onStorageChange(changes: Record<string, chrome.storage.StorageChange>, area: string) {
   if (area === 'local' && changes[settingsKey]) {
-    settings.onlinkswiftSettings?.(migrateSettings(changes[settingsKey].newValue));
+    settings.onlinkswiftSettings?.(changes[settingsKey].newValue);
   }
 }
 
@@ -756,10 +867,8 @@ function applyPreferences(prefs: Settings) {
   syncBanner();
   for (const { job } of history.values()) renderJob(job, true);
   if (skeleton.hidden) renderQueue();
-  const current = chunkJobId && allJobs.get(chunkJobId);
-  if (current) updateChunkSummary(current);
+  if (displayedJob) updateChunkSummary(displayedJob);
 }
-void loadSettings(settings, send, engine, applyPreferences);
 
 const allJobs = new Map<string, PublicJob>();
 const isHistory = (job: PublicJob) => job.snapshot?.phase === 'completed' || job.snapshot?.phase === 'canceled';
@@ -784,87 +893,198 @@ function matches(job: PublicJob, query: string) {
   return filter === phase || (filter === 'paused' && phase === 'needs_source');
 }
 
+const active = (job: PublicJob) => !job.missing && (!job.snapshot || !terminal.has(job.snapshot.phase));
+let activeCount = 0;
+let matchingHistory = 0;
+const changedRows = new Map<string, PublicJob>();
+let layoutFrame: number | undefined;
+
 function renderQueue() {
-  let past = 0;
+  if (layoutFrame !== undefined) cancelAnimationFrame(layoutFrame);
+  layoutFrame = undefined;
+  changedRows.clear();
   const query = search.value.trim().toLowerCase();
-  showJobs([...allJobs.values()].reverse().filter(job => matches(job, query) && (!isHistory(job) || ++past <= visibleHistory)));
-  more.hidden = past <= visibleHistory;
-  const remaining = Math.max(0, past - visibleHistory);
-  more.textContent = ui.en ? `Show more history (${remaining} left)` : `显示更多历史任务（剩余 ${remaining} 个）`;
+  const jobs: PublicJob[] = [];
+  matchingHistory = 0;
+  for (const job of allJobs.values()) {
+    if (!matches(job, query)) continue;
+    if (isHistory(job)) matchingHistory++;
+    jobs.push(job);
+  }
+  let past = 0;
+  jobs.reverse();
+  showJobs(matchingHistory > visibleHistory ? jobs.filter(job => !isHistory(job) || ++past <= visibleHistory) : jobs);
+  more.hidden = matchingHistory <= visibleHistory;
+  const remaining = Math.max(0, matchingHistory - visibleHistory);
+  setText(more, ui.en ? `Show more history (${remaining} left)` : `显示更多历史任务（剩余 ${remaining} 个）`);
 }
 
-function updateQueue(update: QueueUpdate) {
+function flushRows() {
+  layoutFrame = undefined;
+  // Compare the first and last state of each row, ignoring intermediate phases.
+  const query = search.value.trim().toLowerCase();
+  let historyDelta = 0;
+  let historyChanged = false;
+  for (const [id, old] of changedRows) {
+    const job = allJobs.get(id)!;
+    if (old.snapshot?.phase === job.snapshot?.phase && old.missing === job.missing && old.provider === job.provider &&
+        (!query || (old.name === job.name && old.allocatedName === job.allocatedName &&
+          old.relativePath === job.relativePath && old.snapshot?.relativePath === job.snapshot?.relativePath))) continue;
+    const included = matches(job, query);
+    if (included !== matches(old, query)) return renderQueue();
+    if (included && isHistory(old) !== isHistory(job)) {
+      historyChanged = true;
+      historyDelta += isHistory(job) ? 1 : -1;
+    }
+  }
+  if (historyChanged && Math.max(matchingHistory, matchingHistory + historyDelta) > visibleHistory) return renderQueue();
+  matchingHistory += historyDelta;
+  for (const id of changedRows.keys()) {
+    if (history.has(id)) renderJob(allJobs.get(id)!);
+  }
+  changedRows.clear();
+  if (badge.textContent !== String(activeCount)) showCount();
+}
+
+function updateQueue(update: unknown, source: 'port' | 'poll') {
+  if (!isQueueChanges(update)) return false;
+  if (update.reset) {
+    window.clearTimeout(queueTimer);
+    queueTimer = undefined;
+    retryDelay = initialRetryDelay;
+    queueDetail = '';
+  }
   if (pollError || update.reset || update.restoreError !== undefined) {
     pollError = '';
     if (update.reset || update.restoreError !== undefined) restoreError = update.restoreError ?? '';
     syncBanner();
   }
-  let layout = update.reset || update.removed.length > 0;
-  if (update.reset) allJobs.clear();
-  for (const id of update.removed) allJobs.delete(id);
-  for (const job of update.jobs) {
+  const previousChunkJob = chunkJobId ? allJobs.get(chunkJobId) : undefined;
+  let structural = !!update.reset;
+  let phaseChanged = false;
+  if (update.reset) {
+    allJobs.clear();
+    activeCount = 0;
+  }
+  for (const id of update.removed) {
+    const old = allJobs.get(id);
+    if (!old) continue;
+    if (active(old)) activeCount--;
+    allJobs.delete(id);
+    structural = true;
+  }
+  for (let i = 0; i < update.jobs.length; i++) {
+    // Poll returns newest first. Keep the map in creation order for both feeds.
+    const job = update.jobs[source === 'poll' ? update.jobs.length - 1 - i : i];
     const old = allJobs.get(job.id);
-    if (!old || old.snapshot?.phase !== job.snapshot?.phase || old.missing !== job.missing || old.provider !== job.provider ||
-        (search.value && (old.name !== job.name || old.allocatedName !== job.allocatedName ||
-          old.relativePath !== job.relativePath || old.snapshot?.relativePath !== job.snapshot?.relativePath))) layout = true;
     allJobs.set(job.id, job);
+    activeCount += Number(active(job)) - Number(!!old && active(old));
+    if (!old) structural = true;
+    if (structural || !old) continue;
+    if (!changedRows.has(job.id)) changedRows.set(job.id, old);
+    phaseChanged ||= old.snapshot?.phase !== job.snapshot?.phase;
   }
   if (chunkDialog.open && chunkJobId) {
     const job = allJobs.get(chunkJobId);
     if (!job || job.missing) chunkDialog.close();
-    else if (update.jobs.includes(job)) updateChunkSummary(job);
+    else if (job !== previousChunkJob) updateChunks(job, previousChunkJob);
   }
-  if (layout) renderQueue();
-  else for (const job of update.jobs) if (history.has(job.id)) renderJob(job);
+  if (structural) renderQueue();
+  else if (phaseChanged) layoutFrame ??= requestAnimationFrame(flushRows);
+  else if (layoutFrame === undefined) flushRows();
+  return true;
 }
 
 let started = false;
 let port: chrome.runtime.Port | undefined;
-let retryTimer: number | undefined;
+let queueTimer: number | undefined;
 let generation = 0;
+const initialRetryDelay = 1000;
+const maxRetryDelay = 30_000;
+let retryDelay = initialRetryDelay;
+const snapshotTimeout = 10_000;
+
+function checkWorkerVersion(reply: unknown) {
+  if (!reply || typeof reply !== 'object' || !('workerApiVersion' in reply)) return;
+  const version = reply.workerApiVersion;
+  if (!Number.isSafeInteger(version) || version === WORKER_API_VERSION || reloadRequired) return;
+  reloadRequired = true;
+  disconnectQueue();
+  skeleton.hidden = true;
+  syncBanner();
+}
+
 function connectQueue() {
-  if (!started || port || document.hidden) return;
-  clearTimeout(retryTimer);
+  if (!started || reloadRequired || port || document.hidden) return;
+  window.clearTimeout(queueTimer);
   const current = ++generation;
-  function retry(error: string) {
+  function retry(error: string, detail = '') {
     if (generation !== current) return;
-    port = undefined;
+    disconnectQueue();
     skeleton.hidden = true;
     empty.hidden = history.size > 0;
     pollError = error;
+    queueDetail = detail;
     syncBanner();
-    retryTimer = window.setTimeout(connectQueue, 1000);
+    queueTimer = window.setTimeout(connectQueue, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, maxRetryDelay);
   }
-  if (!chrome.runtime.connect) {
+  function waitForSnapshot() {
+    queueTimer = window.setTimeout(() => retry('正在重新连接下载队列…', '等待下载队列快照超时。'), snapshotTimeout);
+  }
+  function invalidUpdate() {
+    queueDetail = '下载队列数据格式无效。';
+    syncBanner();
+    // Keep an existing deadline. A dropped delta also needs a fresh snapshot.
+    if (queueTimer === undefined) waitForSnapshot();
+  }
+  waitForSnapshot();
+  if (!chrome.runtime?.connect) {
     void send({ type: 'queue' }).then((reply) => {
       if (current !== generation) return;
-      if (!reply.ok) {
+      checkWorkerVersion(reply);
+      if (reloadRequired) return;
+      if (reply?.ok === false) {
+        if (typeof reply.error !== 'string' || (reply.restoreError !== undefined && typeof reply.restoreError !== 'string')) {
+          return invalidUpdate();
+        }
         if (reply.restoreError) restoreError = reply.restoreError;
         return retry(reply.restoreError ? '' : reply.error);
       }
-      updateQueue({ reset: true, jobs: [...reply.jobs ?? []].reverse(), removed: [] });
-      retryTimer = window.setTimeout(connectQueue, 1000);
-    }).catch(() => retry('LinkSwift 暂不可用。'));
+      if (reply?.ok !== true) return invalidUpdate();
+      const { jobs, workerApiVersion } = reply;
+      if (!updateQueue({ reset: true, jobs, removed: [], workerApiVersion }, 'poll')) return invalidUpdate();
+      queueTimer = window.setTimeout(connectQueue, 1000);
+    }).catch(error => retry('LinkSwift 暂不可用。', String(error)));
     return;
   }
   try {
-    port = chrome.runtime.connect({ name: 'linkswift.queue' });
-    port.onMessage.addListener((update: QueueUpdate) => {
-      if (generation === current) updateQueue(update);
+    const connection = port = chrome.runtime.connect({ name: 'linkswift.queue' });
+    port.onMessage.addListener((update: unknown) => {
+      if (generation !== current) return;
+      checkWorkerVersion(update);
+      if (reloadRequired) return;
+      if (!updateQueue(update, 'port')) return invalidUpdate();
+      if (update && typeof update === 'object' && 'deliveryId' in update && Number.isSafeInteger(update.deliveryId)) {
+        try { connection.postMessage({ ack: update.deliveryId }); }
+        catch { retry('正在重新连接下载队列…'); }
+      }
     });
     port.onDisconnect.addListener(() => {
-      void chrome.runtime.lastError;
-      retry('正在重新连接下载队列…');
+      const detail = chrome.runtime?.lastError?.message;
+      if (generation !== current) return;
+      port = undefined;
+      retry('正在重新连接下载队列…', detail);
     });
-  } catch {
-    retry('LinkSwift 暂不可用。');
+  } catch (error) {
+    retry('LinkSwift 暂不可用。', String(error));
   }
 }
 
 function disconnectQueue() {
   generation++;
-  clearTimeout(retryTimer);
-  port?.disconnect();
+  window.clearTimeout(queueTimer);
+  try { port?.disconnect(); } catch { /* Context already invalidated. */ }
   port = undefined;
 }
 
@@ -876,7 +1096,7 @@ function visibilityChanged() {
 function start() {
   if (started || !app.isConnected) return;
   started = true;
-  chrome.runtime.onMessage?.addListener(onRuntimeMessage);
+  chrome.runtime?.onMessage?.addListener(onRuntimeMessage);
   chrome.storage?.onChanged?.addListener(onStorageChange);
   document.addEventListener('visibilitychange', visibilityChanged);
   if (settings.onlinkswiftSettings) {
@@ -890,9 +1110,18 @@ window.addEventListener('pageshow', start);
 window.addEventListener('pagehide', () => {
   if (!started) return;
   started = false;
+  if (chunkDialog.open) {
+    stopChunkRefresh();
+    chunkDialog.close?.();
+  }
+  if (layoutFrame !== undefined) cancelAnimationFrame(layoutFrame);
+  layoutFrame = undefined;
+  changedRows.clear();
   disconnectQueue();
   document.removeEventListener('visibilitychange', visibilityChanged);
-  chrome.runtime.onMessage?.removeListener(onRuntimeMessage);
+  chrome.runtime?.onMessage?.removeListener(onRuntimeMessage);
   chrome.storage?.onChanged?.removeListener(onStorageChange);
 });
+activateTab(new URLSearchParams(location.search).get('tab') === 'settings' || location.hash === '#settings' ? 1 : 0);
+void loadSettings(settings, send, engine, applyPreferences);
 start();

@@ -55,8 +55,8 @@ export async function findSourceTab(job: StoredJob, rebind = true) {
     if (!route || route.provider !== job.spec.provider || route.page.origin !== job.origin || route.mode !== job.mode) return;
     if (route.mode === 'share' && (job.shareScope ? await shareScope(route) !== job.shareScope :
       route.page.pathname !== job.path || id !== job.providerTab)) return;
-    if (!await verifySourceTab(route, id, job).catch(() => false)) return;
-    return { route, id };
+    const match = await verifySourceTab(route, id, job).catch(() => undefined);
+    if (match) return { route, id, verified: match.verified };
   }
   if (job.providerTab >= 0) {
     const current = await chrome.tabs.get(job.providerTab).catch(() => undefined);
@@ -119,12 +119,16 @@ const urgent = ({ job }: Mutation) =>
 
 export class JobStore {
   private dirty: Group = new Map();
+  private immediate = new Set<string>();
+  private deferred = new Set<string>();
   private indexed = new Map<string, string>();
   private revision = 0;
   private queued?: Promise<Set<string>>;
   private timer?: ReturnType<typeof setTimeout>;
   private retries = new Map<boolean, ReturnType<typeof setTimeout>>();
   private tail: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly onCancelSaved?: (id: string) => void) {}
 
   async load() {
     const { session, local } = chrome.storage;
@@ -188,9 +192,14 @@ export class JobStore {
 
   save(job: StoredJob, defer = false) {
     const id = job.spec.jobId;
-    this.stage(id, job);
+    this.stage(id, job, defer);
     if (!defer) return this.flush([id]);
-    this.timer ??= setTimeout(() => void this.flush([]), 500);
+    if (this.deferred.size) this.timer ??= setTimeout(() => {
+      this.timer = undefined;
+      for (const id of this.deferred) this.immediate.add(id);
+      this.deferred.clear();
+      void this.flush([]);
+    }, 500);
   }
 
   remove(id: string) {
@@ -198,11 +207,20 @@ export class JobStore {
     return this.flush([id]);
   }
 
-  private stage(id: string, job: StoredJob | null) {
+  private stage(id: string, job: StoredJob | null, defer = false) {
+    // Keep a single latest revision per ID, even when a transition promotes progress.
+    if (defer && !this.immediate.has(id)) this.deferred.add(id);
+    else {
+      this.immediate.add(id);
+      if (this.deferred.delete(id) && !this.deferred.size) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
+    }
     const previous = this.dirty.get(id)?.job?.snapshot;
     if (job && !job.missing && previous && (!job.snapshot || BigInt(previous.seq) > BigInt(job.snapshot.seq))) {
       // Explicit saves can retry an exhausted write but cannot replace newer progress.
-      this.dirty.get(id)!.attempts = 0;
+      this.dirty.set(id, { ...this.dirty.get(id)!, attempts: 0 });
       return;
     }
     const revision = ++this.revision;
@@ -215,10 +233,6 @@ export class JobStore {
   }
 
   private async flush(ids: string[], retryGroup?: boolean) {
-    if (retryGroup === undefined) {
-      clearTimeout(this.timer);
-      this.timer = undefined;
-    }
     // Coalesce synchronous callers, then acknowledge only their own group.
     let pending = this.queued;
     if (!pending || retryGroup !== undefined) {
@@ -235,14 +249,19 @@ export class JobStore {
 
   private async drain(only?: boolean) {
     const failed = new Set<string>();
-    const entries = [...this.dirty].filter(([, item]) => only === undefined ?
-      item.attempts === 0 : item.attempts > 0 && item.attempts <= 3);
+    const entries = only === undefined
+      ? Array.from(this.immediate, id => [id, this.dirty.get(id)!] as const)
+      : [...this.dirty].filter(([, item]) => item.attempts > 0 && item.attempts <= 3);
+    if (only === undefined) this.immediate.clear();
     for (const priority of only === undefined ? [true, false] : [only]) {
       const group = new Map(entries.filter(([, item]) => urgent(item) === priority));
       if (!group.size) continue;
       try {
         await this.write(group);
-        for (const [id, item] of group) if (this.dirty.get(id) === item) this.dirty.delete(id);
+        for (const [id, item] of group) {
+          if (this.dirty.get(id) === item) this.dirty.delete(id);
+          if (item.job?.cancelRequested) this.onCancelSaved?.(id);
+        }
       } catch {
         let delay = Infinity;
         for (const [id, item] of group) {

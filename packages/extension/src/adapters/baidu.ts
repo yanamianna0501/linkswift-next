@@ -3,7 +3,7 @@ import type { Expansion, ExpansionCursor } from './types'
 import { owner } from '../shared/identity'
 import {
   AdapterError, cookieHeader, downloadUrl, expectedHash, failAll, failure, hasAsciiWhitespaceOrControl, id, isShare, pathSegment,
-  readJsonResponse, record, records, resolveEach, str, success, uint, urlWith,
+  providerRequest, readJsonResponse, record, records, resolveEach, str, success, uint, urlWith,
 } from './common'
 import type { Adapter, AdapterContext, Resolution, Selection } from './common'
 
@@ -46,7 +46,7 @@ function providerError(response: Record<string, unknown>): AdapterError {
 }
 
 async function json(ctx: AdapterContext, url: URL, init?: RequestInit) {
-  return readJsonResponse(await ctx.request(url, init), async response => {
+  return readJsonResponse(await providerRequest(ctx, url, init), async response => {
     const raw = await response.text()
     // Match other JSON strings as whole tokens so their contents stay untouched.
     return JSON.parse(raw.replace(/("fs_id"\s*:\s*)(-?[1-9]\d{15,})(?=\s*[,}])|"(?:[^"\\]|\\.)*"/g,
@@ -75,7 +75,7 @@ async function baiduDownload(file: Selection, value: unknown, token: string, ctx
   return success(file, url, [['user-agent', userAgent]], cookies)
 }
 
-async function expandPage(files: Selection[], ctx: AdapterContext, cursor?: ExpansionCursor, limit?: number): Promise<Expansion> {
+async function expandPage(files: Selection[], ctx: AdapterContext, cursor?: ExpansionCursor, limit?: number | 'all'): Promise<Expansion> {
   const token = str(ctx.storage?.baidu_access_token)
   if (!token || isShare(ctx)) {
     if (cursor) throw new AdapterError('AUTH_REQUIRED')
@@ -128,7 +128,7 @@ async function expandPage(files: Selection[], ctx: AdapterContext, cursor?: Expa
 }
 
 async function expand(files: Selection[], ctx: AdapterContext) {
-  return (await expandPage(files, ctx, undefined, 256)).items
+  return (await expandPage(files, ctx, undefined, 'all')).items
 }
 
 async function home(files: Selection[], token: string, ctx: AdapterContext): Promise<Resolution[]> {

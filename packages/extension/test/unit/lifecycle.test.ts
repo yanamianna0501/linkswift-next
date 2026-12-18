@@ -769,6 +769,51 @@ describe('toolbar submission and recovery', () => {
     view.unmount();
   });
 
+  it('requires confirmation before resubmitting an ambiguous external download', async () => {
+    const plan = { mode: 'auto', target: 'aria2' } as const;
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: rows(2), downloadPlan: plan })
+      .mockResolvedValueOnce({ ok: true, download: { plan, failed: [
+        { id: 'row1', error: '请检查下载器队列', ambiguous: true },
+      ] } })
+      .mockResolvedValueOnce({ ok: true, download: { plan, failed: [] } });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    view.click('[data-action=download-all]');
+    await flush();
+    expect(view.dialog.querySelector('.batch-count')?.textContent).toBe('已选 0 / 1');
+    view.click('[data-row=row1] input');
+    view.click('[data-action=download-all]');
+    await flush();
+    expect(view.status()).toContain('避免重复下载');
+    expect(send).toHaveBeenCalledTimes(2);
+    view.button('已确认任务不存在，重试').click();
+    await flush();
+    expect(send.mock.lastCall![0]).toMatchObject({ type: 'download', rowIds: ['row1'] });
+    view.unmount();
+  });
+
+  it('carries the entire earlier selection into the next 1,000-item script chunk', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const selected = rows(1001);
+    const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
+      .mockResolvedValueOnce({ ok: true, rows: selected })
+      .mockResolvedValueOnce({ ok: true, copy: 'first' })
+      .mockResolvedValueOnce({ ok: true, copy: 'last' });
+    const view = mountTestToolbar(send);
+    view.click('button.primary');
+    await flush();
+    view.click('.scripts summary');
+    view.click('[data-format=bash]');
+    await flush();
+    expect(send.mock.lastCall![0]).toEqual({ type: 'cli.batchExport', format: 'bash', rowIds: ['row1000'],
+      previousRowIds: selected.slice(0, 1000).map(row => row.id) });
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('firstlast');
+    view.unmount();
+  });
+
   it('continues after row errors across 1,000-row groups and confirms only structured duplicates', async () => {
     const send = vi.fn<(message: PageMessage) => Promise<ReplyData>>()
       .mockResolvedValueOnce({ ok: true, rows: rows(1002), downloadPlan: engine })

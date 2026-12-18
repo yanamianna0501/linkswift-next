@@ -4,6 +4,8 @@ import type { Resolution, Selection } from '../../src/adapters';
 import type { ProjectionOptions, projectPage } from '../../src/bridge/project';
 import type { PageMessage, ReplyData, UIMessage } from '../../src/shared/messages';
 import { loadProjection, resolveProvider } from '../../src/worker/provider';
+import { refreshFiles } from '../../src/worker/refresh';
+import { detectRoute } from '../../src/shared/routes';
 import { sendAria2 } from '../../src/exports';
 
 vi.mock(import('../../src/worker/provider'), async (original) => ({
@@ -47,7 +49,7 @@ async function worker(path = '/ui/mockdrive/home') {
   const send = (message: PageMessage | UIMessage, sender: chrome.runtime.MessageSender = page) =>
     new Promise<ReplyData>((respond) => listener(message, sender, respond));
   await send({ type: 'settings.update', patch: { externalDownloader: 'aria2' },
-    secrets: [{ key: 'aria2', value: 'token' }] }, popup);
+    secrets: [{ key: 'aria2', value: 'token', origin: 'http://127.0.0.1:16800' }] }, popup);
   async function resolve(...items: Resolution[]) {
     vi.mocked(resolveProvider).mockResolvedValueOnce(items);
     const reply = await send({ type: 'resolve', files: [] });
@@ -58,6 +60,7 @@ async function worker(path = '/ui/mockdrive/home') {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.resetAllMocks();
   vi.unstubAllGlobals();
 });
@@ -116,13 +119,37 @@ describe('worker row recovery', () => {
     query.mockResolvedValue([{ id: 9, url: page.url, active: false }]);
     listing.selection = [];
     querySelector.mockReturnValueOnce(null);
+    vi.mocked(loadProjection).mockClear();
     expect(await send(resume, popup)).toEqual({ ok: true });
+    expect(loadProjection).toHaveBeenCalledExactlyOnceWith(expect.anything(), 9, undefined, true, ['large']);
+    expect(vi.mocked(resolveProvider).mock.lastCall![2]).toBe(await vi.mocked(loadProjection).mock.results[0].value);
     expect(engine.mock.calls.filter(([request]) => request.op === 'submit')).toHaveLength(1);
     expect(engine).toHaveBeenCalledWith(expect.objectContaining({
       op: 'resume', jobId, source: result(large, 'tab-9').source,
     }));
     expect(data['linkswift.job.' + jobId]).toMatchObject({ providerTab: 9, snapshot: { phase: 'completed' } });
     expect(disk['linkswift.resume.' + jobId]).toBeUndefined();
+  });
+
+  it('rechecks account identity and only reuses a projection for the verified route, tab and file', async () => {
+    const route = detectRoute(origin + '/ui/mockdrive/home')!;
+    const selected = { ...file('one'), meta: { accountId: 'owner', driveId: 'disk' } };
+    const other = { ...selected, meta: { ...selected.meta, accountId: 'other' } };
+    const projection = { files: [selected], storage: {}, share: {} };
+    const verified = { route, tab: 9, fileId: selected.id, projection };
+    vi.mocked(loadProjection).mockResolvedValue({ files: [other], storage: {}, share: {} });
+    const refresh = (tab: number, document?: string, page = route, item = selected) =>
+      refreshFiles(page, tab, document, [item], fetch, true, verified);
+    for (const operation of [
+      () => refresh(10), () => refresh(9, 'new-document'), () => refresh(9, undefined, { ...route }),
+      () => refresh(9, undefined, route, { ...selected, id: 'two' }),
+    ]) {
+      expect(await operation()).toMatchObject([{ source: null, error: 'INVALID_SELECTION' }]);
+    }
+    expect(loadProjection).toHaveBeenCalledTimes(4);
+    expect(await refresh(9, undefined, route, other)).toMatchObject([{ source: null, error: 'INVALID_SELECTION' }]);
+    expect(loadProjection).toHaveBeenCalledTimes(4);
+    expect(resolveProvider).not.toHaveBeenCalled();
   });
 
   it('recreates bound rows from file metadata without storing signed URLs or download headers', async () => {
@@ -159,7 +186,7 @@ describe('worker row recovery', () => {
     const request = await resolve(...['one', 'two', 'three'].map((id) => result(file(id))));
     const endpoint = 'http://127.0.0.1:9999/jsonrpc';
     await send({ type: 'settings.update', patch: { rpc: { aria2: { endpoint } } },
-      secrets: [{ key: 'aria2', value: 'changed' }] }, popup);
+      secrets: [{ key: 'aria2', value: 'changed', origin: new URL(endpoint).origin, previousOrigin: 'http://127.0.0.1:16800' }] }, popup);
     const stale = await send({ type: 'download', ...request });
     expect(stale).toMatchObject({ ok: false, downloadPlan: { target: 'aria2' } });
     expect(sendAria2).not.toHaveBeenCalled();
@@ -411,13 +438,92 @@ describe('parse and dispatch boundaries', () => {
     expect(await send({ type: 'copy_direct', rowIds })).toMatchObject({ ok: false });
   });
 
+  it.each(['aliyun', 'quark', 'uc'] as const)('paces stale %s downloads across groups and concurrent clicks', async provider => {
+    const { resolve, send } = await worker('/ui/' + provider + '/home');
+    const size = provider === 'aliyun' ? 3 : 15;
+    const meta = provider === 'aliyun' ? { driveId: 'disk' } : {};
+    vi.mocked(loadProjection).mockResolvedValue({ files: [{ ...file('one'), meta }], share: {},
+      storage: { token: '{"access_token":"test","default_drive_id":"disk"}' } });
+    const stale = Array.from({ length: size + 2 }, (_, i) =>
+      ({ ...result({ ...file(String(i)), meta }), expiresAt: Date.now() - 1 }));
+    const { rowIds } = await resolve(...stale);
+    vi.useFakeTimers();
+    const started: number[] = [];
+    vi.mocked(resolveProvider).mockImplementation(async (_route, _tab, _projection, files) => {
+      started.push(Date.now());
+      return files.map(item => result(item));
+    });
+    vi.mocked(sendAria2).mockResolvedValue({ ok: true, value: '0123456789abcdef' });
+    const first = send({ type: 'download', rowIds: rowIds.slice(0, -1) });
+    const second = send({ type: 'copy_direct', rowIds: rowIds.slice(-1) });
+    await vi.waitFor(() => expect(started).toHaveLength(1));
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => expect(started).toHaveLength(2));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await first).toMatchObject({ download: { failed: [] } });
+    expect(await second).toMatchObject({ ok: true });
+    expect(started).toHaveLength(3);
+    expect(started[1] - started[0]).toBeGreaterThanOrEqual(1000);
+    expect(started[2] - started[1]).toBeGreaterThanOrEqual(1000);
+  });
+
+  it.each([429, 503, 401])('does not bisect a whole group after HTTP %i', async status => {
+    const { send, resolve } = await worker();
+    const { readJsonResponse } = await import('../../src/adapters/common');
+    const { rowIds } = await resolve(...Array.from({ length: 12 }, (_, i) =>
+      ({ ...result(file(String(i))), expiresAt: Date.now() - 1 })));
+    vi.mocked(resolveProvider).mockClear().mockImplementation(async () => {
+      await readJsonResponse(new Response(null, { status }));
+      return [];
+    });
+    const reply = await send({ type: 'download', rowIds });
+    expect(reply).toMatchObject({ download: { failed: rowIds.map(id => ({ id })) } });
+    expect(resolveProvider).toHaveBeenCalledOnce();
+    expect(sendAria2).not.toHaveBeenCalled();
+  });
+
+  it('retains provider cooldown when a rate limit is returned as failed rows', async () => {
+    const { paceRefresh } = await import('../../src/worker/batches');
+    const { failure, readJsonResponse } = await import('../../src/adapters/common');
+    const route = detectRoute(origin + '/ui/uc/home')!;
+    vi.useFakeTimers();
+    const error = await readJsonResponse(new Response(null, { status: 429, headers: { 'Retry-After': '5' } })).catch(e => e);
+    await paceRefresh(route, async () => [failure(file('a'), error)]);
+    const run = vi.fn(async () => []);
+    const next = paceRefresh(route, run);
+    await paceRefresh({ ...route, provider: 'quark' }, async () => []);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(run).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await next;
+    expect(run).toHaveBeenCalledOnce();
+  });
+
+  it('reconstructs script path reservations from prior row IDs across a worker restart', async () => {
+    const { send, resolve, restart, popup } = await worker();
+    await send({ type: 'settings.update', patch: { subdirTemplate: 'provider' } }, popup);
+    const inputs = Array.from({ length: 1001 }, (_, i) => result({ ...file(String(i)), name: 'same.bin' }));
+    const { rowIds } = await resolve(...inputs);
+    const batch = { type: 'cli.batchExport', format: 'bash' } as const;
+    const previousRowIds = rowIds.slice(0, 1000);
+    expect(await send({ ...batch, rowIds: previousRowIds })).toMatchObject({ copy: expect.stringContaining(" -o 'same (1000).bin'") });
+    await restart();
+    vi.mocked(resolveProvider).mockImplementation(async (_route, _tab, _projection, files) => files.map(item => result(item)));
+    const last = { ...batch, rowIds: rowIds.slice(-1) };
+    expect(await send({ ...last, previousRowIds })).toMatchObject({ copy: expect.stringContaining(" -o 'same (1001).bin'") });
+    expect(vi.mocked(resolveProvider).mock.lastCall![3]).toHaveLength(1);
+    expect(await send(last)).toMatchObject({ copy: expect.stringContaining(' -o same.bin') });
+    expect(await send({ ...last, previousRowIds: [crypto.randomUUID()] })).toMatchObject({ ok: false });
+  });
+
   it('isolates a thrown refresh and rechecks a previously valid link before its turn', async () => {
     const { send, resolve } = await worker();
     const now = Date.now();
+    const { AdapterError } = await import('../../src/adapters/common');
     const request = await resolve(...['bad', 'good', 'later'].map((name, i) =>
       ({ ...result(file(name), 'old'), expiresAt: now + (i === 2 ? 60_000 : -1) })));
     vi.mocked(resolveProvider).mockImplementation(async (_route, _tab, _projection, group) => {
-      if (group.some(item => item.id === 'bad')) throw new Error('provider failure');
+      if (group.some(item => item.id === 'bad')) throw new AdapterError('INVALID_SELECTION');
       return group.map(item => result(item));
     });
     vi.mocked(sendAria2).mockImplementation(async () => {

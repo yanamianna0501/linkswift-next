@@ -4,7 +4,7 @@ import { identifier, owner } from '../shared/identity'
 import { isSha256 } from '@linkswift/protocol'
 import {
   AdapterError, authHeader, downloadUrl, expectedHash, expirationMs, failure, hasAsciiWhitespaceOrControl,
-  id, isShare, parseRecord, pathSegment, post, record, resolveEach, shareId, str, success, uint,
+  id, isShare, parseRecord, pathSegment, post, providerRequest, record, resolveEach, shareId, str, success, transientHttpError, uint,
 } from './common'
 import type { Adapter, AdapterContext, Selection, TempSaved } from './types'
 
@@ -47,14 +47,19 @@ class AliyunApiError extends AdapterError {
 async function aliyunRequest(ctx: AdapterContext, authorization: string, path: string, body: Params, shareToken?: string) {
   const page = new URL(ctx.page)
   page.hash = ''
-  const response = await ctx.request(new URL(apiBase(page) + path), post(body, {
+  const response = await providerRequest(ctx, new URL(apiBase(page) + path), post(body, {
     Authorization: authorization,
     'X-Canary': canary,
     Origin: page.origin,
     Referer: shareToken ? page.href : page.origin + '/',
     ...(shareToken ? { 'x-share-token': shareToken } : {}),
   }))
-  const result = record(await response.json().catch(() => null))
+  const transient = transientHttpError(response)
+  if (transient) throw transient
+  const result = record(await response.json().catch(() => {
+    if (response.ok) throw new AdapterError('PROVIDER_ERROR', true)
+    return null
+  }))
   const code = (str(result.code) ?? str(result.error_code) ?? str(result.error) ?? '').toLowerCase()
   if (response.ok && (!code || code === 'success')) {
     if (!Object.keys(result).length || result.success === false || result.error || result.error_code ||
@@ -70,7 +75,7 @@ async function aliyunRequest(ctx: AdapterContext, authorization: string, path: s
   const directShare = path === '/v2/file/get_share_link_download_url'
   throw new AliyunApiError(response.status, code, auth ? 'AUTH_REQUIRED' :
     directShare && (response.status === 403 || blockedCodes.has(code)) ? 'SHARE_SAVE_REQUIRED' :
-      response.status === 404 ? 'NOT_FOUND' : response.status === 429 ? 'QUOTA' : 'PROVIDER_ERROR')
+      response.status === 404 ? 'NOT_FOUND' : 'PROVIDER_ERROR')
 }
 
 type RequestApi = (path: string, body: Params, shareToken?: string) => Promise<Params>
@@ -78,7 +83,7 @@ type Share = { shareId: string; token: string }
 type ListBudget = { pages: number; entries: number }
 
 async function listPage(request: RequestApi, folder: Folder, driveId: string | undefined, budget: ListBudget, share?: Share) {
-  const markers = folder.markers ??= []
+  const markers = folder.markers ?? []
   const marker = markers.at(-1)
   const result = await request(share ? '/adrive/v2/file/list_by_share' : '/adrive/v3/file/list', {
     parent_file_id: folder.id, limit: 100, ...(marker ? { marker } : {}),
@@ -89,7 +94,7 @@ async function listPage(request: RequestApi, folder: Folder, driveId: string | u
   if (budget.entries > maxEntries) throw new AdapterError('QUOTA')
   const next = str(result.next_marker)
   if (next && (next.length > 4096 || markers.includes(next))) throw new AdapterError('PROVIDER_ERROR')
-  if (next) markers.push(next)
+  if (next) folder.markers = [...markers, next]
   return { items: result.items.map(record), more: !!next }
 }
 
@@ -170,7 +175,7 @@ function connection(ctx: AdapterContext) {
 }
 
 function expandPage(files: Selection[], ctx: AdapterContext, api: ReturnType<typeof connection>,
-  cursor?: ExpansionCursor, limit?: number) {
+  cursor?: ExpansionCursor, limit?: number | 'all') {
   const { request, token, share, shareKey, shareMode } = api
   return expandFolders(files, {
     prepare(file) {
@@ -210,7 +215,7 @@ function expandPage(files: Selection[], ctx: AdapterContext, api: ReturnType<typ
 }
 
 async function expand(files: Selection[], ctx: AdapterContext, api: ReturnType<typeof connection>) {
-  return (await expandPage(files, ctx, api, undefined, maxPages)).items
+  return (await expandPage(files, ctx, api, undefined, 'all')).items
 }
 
 export function createAliyunAdapter(): Adapter {

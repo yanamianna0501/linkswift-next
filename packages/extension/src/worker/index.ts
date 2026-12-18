@@ -1,16 +1,18 @@
 import { isUUID } from '@linkswift/protocol';
 import type { Event, Provider } from '@linkswift/protocol';
 import type { Resolution, TempSaved } from '../adapters';
-import { expirationMs } from '../adapters/common';
+import { AdapterError, expirationMs } from '../adapters/common';
 import {
   buildCliBatch, buildCliCommand, sendAbdm, sendAria2, sendBitComet, createIdmExporter,
   getAria2Version, pingAbdm, probeBitComet, probeIdm,
 } from '../exports';
+import { canFailover } from '../exports/common';
 import type { ExportFile, RpcError } from '../exports';
+import { apiMismatchReply, isReadOnlyRequest, WORKER_API_VERSION, type QueueChanges, type QueueUpdate } from '../shared/messages';
 import type { DirectLinks, DownloadOutcome, DownloadPlan, PublicRow, ReplyData, SelectionError, SettingsDirectoryUpdate } from '../shared/messages';
 import type { Route } from '../shared/routes';
 import { profile, safeUrl } from '../shared/routes';
-import { boundTo, firstGroup, limits, nextGroup, resolveItems, stopBatch } from './batches';
+import { boundTo, firstGroup, limits, nextGroup, paceRefresh, resolveItems, stopBatch } from './batches';
 import type { PageBinding } from './batches';
 import { browserDownload, requiresDownloadHeaders } from './browser-download';
 import { exportHeaders } from './export-headers';
@@ -26,7 +28,7 @@ import { beginOAuth, completeOAuth, forgetOAuth } from './oauth';
 import { cleanupTempFiles, expandSelection, isDownload, loadProjection, resolveProvider, selections } from './provider';
 import { contentSender, oauthSender, uiSender } from './sender';
 import {
-  directoryTarget, InvalidIdmClientId, InvalidRpcEndpoint, InvalidSettings, invalidDirectoryPatch, object,
+  directoryTarget, InvalidIdmClientId, InvalidRpcEndpoint, InvalidSecretOrigin, InvalidSettings, invalidDirectoryPatch, object,
   probeProfile, rpcExporter, settingsKey, SettingsStore, validIdmClientId, validSecret, validSpeed,
 } from './settings';
 import type { RpcExporter, SecretUpdate, Settings } from './settings';
@@ -43,11 +45,13 @@ const fail = (error: string): ReplyData => ({ ok: false, error });
 const exportErrors: Record<RpcError, string> = {
   configuration: '导出失败：导出器配置无效。',
   timeout: '导出失败：连接超时。',
+  unreachable: '导出失败：无法连接到本地导出器。',
   network: '导出失败：无法连接到本地导出器。',
   http: '导出失败：导出器返回异常状态码。',
   malformed: '导出失败：导出器响应格式无效。',
   rejected: '导出失败：请求被导出器拒绝。',
 };
+const ambiguousRpc = '无法确认外部下载器是否已接收任务。请先检查下载器队列，确认任务不存在后再重试。';
 type ResolvedRow = { id: string; result: Resolution; expires?: number; planVersion?: string };
 const generations = new Map<number, symbol>();
 const allocations = new Map<number, { key: string; destinations: Destinations }>();
@@ -241,8 +245,9 @@ async function notifyJob(phase: 'completed' | 'failed', name: string) {
   });
 }
 
-const queue = new JobQueue(jobTransport, async (route, tab, file) => {
-  const [result] = await refreshFiles(route, tab, undefined, [file], fetcher);
+const queue = new JobQueue(jobTransport, async (route, tab, file, verified) => {
+  const [result] = await refreshFiles(route, tab, undefined, [file], fetcher, true, verified);
+  if (result?.error && result.retryAfterMs !== undefined) throw new AdapterError(result.error, true, result.retryAfterMs);
   const expiry = result && linkExpiry(result);
   return result?.file.id === file.id && (!expiry || expiry > Date.now()) ? result.source : null;
 }, (phase, name) => { void notifyJob(phase, name).catch(() => log('worker_error')); });
@@ -320,6 +325,7 @@ async function testRpc(target: unknown, draftValue?: unknown): Promise<ReplyData
   const draft = object(draftValue);
   const config = probeProfile(target, settings.rpc[target], draft);
   if (!config || (draft.secret !== undefined && !validSecret(draft.secret))) return fail('连接配置无效。请输入有效的接口地址和密钥。');
+  if (draft.secret && draft.origin !== new URL(config.endpoint).origin) return fail(new InvalidSecretOrigin().message);
   if (!await hasRpcPermission(config.endpoint)) {
     return fail('请先在扩展设置中授予该 RPC 地址访问权限。');
   }
@@ -368,12 +374,12 @@ function containsCredentials(url: URL) {
 }
 
 function exportFile(entry: Resolution, route: Route, settings: Settings, exporter: RpcExporter | 'cli',
-  destinations: Destinations): ExportFile {
+  destinations?: Destinations): ExportFile {
   const url = entry.source && safeUrl(entry.source.url);
   if (!entry.source || !url || !isDownload(route, url, profile === 'classroom')) throw new Error('Invalid source');
   const saveDir = exporter === 'idm' ? undefined :
     (exporter === 'cli' ? settings.engine.downloadDir : settings.rpc[exporter].directory);
-  const relativePath = settings.subdirTemplate === 'none' ? entry.file.relativePath : destinations.directory(entry.file);
+  const relativePath = !destinations || settings.subdirTemplate === 'none' ? entry.file.relativePath : destinations.directory(entry.file);
   if (relativePath === null) throw new Error('Invalid directory');
   return {
     url: entry.source.url, name: entry.file.name, headers: exportHeaders(entry, settings.forwardCredentials),
@@ -384,10 +390,16 @@ function exportFile(entry: Resolution, route: Route, settings: Settings, exporte
 }
 
 function exportCli(rows: ResolvedRow[], route: Route, settings: Settings, page: PageBinding,
-  message: Record<string, unknown>): ReplyData {
+  message: Record<string, unknown>, previous: (ResolvedEntry | undefined)[]): ReplyData {
   const destinations = new Destinations(settings.subdirTemplate, route.provider, page.date);
   try {
-    const files = rows.map(row => exportFile(row.result, route, settings, 'cli', destinations));
+    // Rebuild reservations from bound descriptors, even after an MV3 restart.
+    // Earlier chunks need neither fresh links nor access to their credentials.
+    for (const entry of previous) {
+      if (!entry || !destinations.allocate(entry.result.file)) return fail(exportErrors.configuration);
+    }
+    const files = rows.map(row => exportFile(row.result, route, settings, 'cli',
+      message.type === 'copy_cli' ? destinations : undefined));
     if (message.confirmed !== true && files.some(file =>
       containsCredentials(new URL(file.url)) || file.headers?.cookie || file.headers?.authorization)) {
       return { ok: true, sensitive: true };
@@ -396,18 +408,23 @@ function exportCli(rows: ResolvedRow[], route: Route, settings: Settings, page: 
     if (message.type === 'copy_cli') return { ok: true, copy: buildCliCommand(files[0], tool, shell) };
     const { format } = message;
     if (format !== 'bash' && format !== 'powershell' && format !== 'aria2c') return fail(exportErrors.configuration);
-    return { ok: true, copy: buildCliBatch(files, format, tool) };
+    return { ok: true, copy: buildCliBatch(files, format, tool, destinations) };
   } catch {
     return fail(exportErrors.configuration);
   }
 }
 
 async function exportRow(entry: Resolution, route: Route, settings: Settings, exporter: RpcExporter,
-  destinations: Destinations, secret?: string): Promise<ReplyData> {
-  const file = exportFile(entry, route, settings, exporter, destinations);
+  destinations: Destinations, secret?: string) {
+  let file: ExportFile;
+  try {
+    file = exportFile(entry, route, settings, exporter, destinations);
+  } catch {
+    return { error: exportErrors.configuration };
+  }
   const target = settings.rpc[exporter];
   if (!await hasRpcPermission(target.endpoint)) {
-    return fail('请先在扩展设置中授予该 RPC 地址访问权限。');
+    return { error: '请先在扩展设置中授予该 RPC 地址访问权限。' };
   }
   const base = { endpoint: target.endpoint };
   const result = await {
@@ -417,8 +434,9 @@ async function exportRow(entry: Resolution, route: Route, settings: Settings, ex
     idm: () => exportIdm(target.endpoint, secret ?? '', file),
     bitcomet: () => sendBitComet({ ...base, username: target.username, password: secret }, file, fetcher),
   }[exporter]();
-  if (!result.ok) log('export_error', { provider: route.provider });
-  return result.ok ? { ok: true } : fail(exportErrors[result.error]);
+  if (result.ok) return;
+  log('export_error', { provider: route.provider });
+  return canFailover(result.error) ? { error: exportErrors[result.error] } : { error: ambiguousRpc, ambiguous: true };
 }
 
 function directLinks(rows: ResolvedRow[], route: Route, confirmed = false): DirectLinks | undefined {
@@ -441,10 +459,12 @@ async function refreshRows(route: Route, page: PageBinding, rows: ResolvedRow[],
   async function refresh(group: ResolvedRow[]) {
     let fresh: Resolution[] = [];
     try {
-      fresh = await refreshFiles(route, page.tab, page.document, group.map(row => row.result.file), fetcher);
-    } catch {
-      // A provider that throws for one item must not poison its siblings.
-      if (group.length > 1) {
+      fresh = await paceRefresh(route, () =>
+        refreshFiles(route, page.tab, page.document, group.map(row => row.result.file), fetcher));
+    } catch (error) {
+      // Splitting transport, quota, authentication or unknown failures multiplies requests.
+      if (group.length > 1 && error instanceof AdapterError && !error.retryable &&
+          ['INVALID_SELECTION', 'NOT_FOUND', 'FOLDER'].includes(error.code)) {
         const half = Math.floor(group.length / 2);
         await refresh(group.slice(0, half));
         await refresh(group.slice(half));
@@ -548,19 +568,18 @@ async function downloadRows(route: Route, page: PageBinding, rows: ResolvedRow[]
       const retry: ResolvedRow[] = [];
       for (const row of group) {
         const { id } = row;
-        let error: string;
-        try {
-          const result = await prepare(row);
-          if (!result) {
-            failed.push({ id, error: refreshError });
-            continue;
-          }
-          row.result = result;
-          const reply = await exportRow(result, route, settings, target, destinations, secret);
-          if (reply.ok) continue;
-          error = reply.error;
-        } catch {
-          error = exportErrors.network;
+        const result = await prepare(row);
+        if (!result) {
+          failed.push({ id, error: refreshError });
+          continue;
+        }
+        row.result = result;
+        const failure = await exportRow(result, route, settings, target, destinations, secret)
+          .catch(() => ({ error: ambiguousRpc, ambiguous: true }));
+        if (!failure) continue;
+        if (failure.ambiguous) {
+          failed.push({ id, error: failure.error, ambiguous: true });
+          continue;
         }
         if (settings.autoFailoverToEngine && settings.downloadMode === 'auto') {
           available ??= engineStatus().then(status => status.connected, () => false);
@@ -569,7 +588,7 @@ async function downloadRows(route: Route, page: PageBinding, rows: ResolvedRow[]
             continue;
           }
         }
-        failed.push({ id, error });
+        failed.push({ id, error: failure.error });
       }
       if (retry.length) {
         log('failover', { provider: route.provider, count: retry.length });
@@ -579,7 +598,7 @@ async function downloadRows(route: Route, page: PageBinding, rows: ResolvedRow[]
   }
   const failedIds = new Set(failed.map(({ id }) => id));
   const fallback = rows.filter(({ id }) => failedIds.has(id) && !duplicates.has(id));
-  const links = fallback.length === failed.length ? directLinks(fallback, route) : undefined;
+  const links = !failed.some(row => row.ambiguous) && fallback.length === failed.length ? directLinks(fallback, route) : undefined;
   return { ok: true, download: { plan, failed, links, ...(duplicates.size && { duplicateRowIds: [...duplicates] }) } };
 }
 
@@ -595,7 +614,7 @@ async function fromPage(message: Record<string, unknown>, sender: chrome.runtime
       await chrome.tabs.create({ url: login.href });
       return { ok: true };
     }
-    return await beginOAuth(route, (await prefs.get()).baiduClientId, { tab, document: sender.documentId })
+    return await beginOAuth(route, (await prefs.get()).baiduClientId, { tab, document: sender.documentId, windowId: sender.tab!.windowId })
       ? { ok: true } : fail('无法打开百度网盘授权页面。');
   }
   // Claim the generation before the first await, including the URL digest.
@@ -614,8 +633,8 @@ async function fromPage(message: Record<string, unknown>, sender: chrome.runtime
     }
     try {
       const result = await nextGroup(page, message.id, message.offset, items =>
-        resolveItems(items, files => refreshFiles(route, tab, page.document, files, fetcher,
-          route.mode === 'share' && (route.provider === 'uc' || route.provider === 'quark'))),
+        resolveItems(items, files => paceRefresh(route, () => refreshFiles(route, tab, page.document, files, fetcher,
+          route.mode === 'share' && (route.provider === 'uc' || route.provider === 'quark')))),
       (results, version, commit) => rememberRows(results.map(result => ({ id: crypto.randomUUID(), result })),
         page, route.page, version, commit, valid),
       async cursor => {
@@ -698,7 +717,11 @@ async function fromPage(message: Record<string, unknown>, sender: chrome.runtime
     const rows = await refreshRows(route, page, requested, failed);
     if (failed.length) return fail(refreshError);
     if (message.type === 'copy_cli' || message.type === 'cli.batchExport') {
-      return exportCli(rows, route, await prefs.get(), page, message);
+      const previous = message.type === 'cli.batchExport' ? message.previousRowIds ?? [] : [];
+      if (!Array.isArray(previous) || previous.length + ids.length > 10_000 || !previous.every(isUUID)) {
+        return fail('文件引用无效。');
+      }
+      return exportCli(rows, route, await prefs.get(), page, message, await entriesFor(previous, page));
     }
     const links = directLinks(rows, route, message.confirmed === true);
     return links ? { ok: true, links } : fail('直链地址无效。');
@@ -742,9 +765,9 @@ async function updateTempFile(
     return fail('请重新解析分享文件后再试。');
   }
   const projection = await loadProjection(route, page.tab, page.document, false);
-  const results = await resolveProvider(route, page.tab, projection, [entry.result.file], fetcher, {
+  const results = await paceRefresh(route, () => resolveProvider(route, page.tab, projection, [entry.result.file], fetcher, {
     saveShareToDrive: true, refresh: true,
-  });
+  }));
   if (!results.length) return fail('未能解析转存文件。');
   const rows = await rememberRows(results.map((result, index) => ({
     id: index === 0 ? id : crypto.randomUUID(), result,
@@ -761,6 +784,11 @@ async function dispatch(value: unknown, sender: chrome.runtime.MessageSender): P
   const route = contentSender(sender, chrome.runtime.id);
   if (route) return fromPage(message, sender, route);
   if (!uiSender(sender, chrome.runtime.id)) return fail('未识别的请求来源。');
+  // Legacy clients omit the version. Reject explicit mismatches before any side effects.
+  if (message.clientApiVersion !== undefined && message.clientApiVersion !== WORKER_API_VERSION &&
+      !isReadOnlyRequest(message.type)) {
+    return apiMismatchReply();
+  }
   if (message.type === 'engine.probe' || message.type === 'engine.status' || message.type === 'engine.info') {
     return { ok: true, engine: await engineStatus(message.type !== 'engine.probe') };
   }
@@ -802,16 +830,20 @@ async function dispatch(value: unknown, sender: chrome.runtime.MessageSender): P
     if (!Array.isArray(updates)) return fail('连接密钥无效。');
     const secrets: SecretUpdate[] = [];
     for (const update of updates) {
-      const { key, value } = object(update);
+      const { key, value, origin, previousOrigin } = object(update);
       if ((!rpcExporter(key) && key !== 'debug') || !validSecret(value) || secrets.some((item) => item.key === key)) {
         return fail('连接密钥无效。');
       }
-      secrets.push({ key, value });
+      if (typeof origin !== 'string' || (previousOrigin !== undefined && typeof previousOrigin !== 'string')) {
+        return fail(new InvalidSecretOrigin().message);
+      }
+      secrets.push({ key, value, origin, previousOrigin });
     }
     try {
       return saved(await prefs.update(message.patch, secrets));
     } catch (error) {
-      if (error instanceof InvalidIdmClientId || error instanceof InvalidRpcEndpoint || error instanceof InvalidSettings) return fail(error.message);
+      if (error instanceof InvalidIdmClientId || error instanceof InvalidRpcEndpoint ||
+          error instanceof InvalidSecretOrigin || error instanceof InvalidSettings) return fail(error.message);
       throw error;
     }
   }
@@ -828,10 +860,11 @@ async function dispatch(value: unknown, sender: chrome.runtime.MessageSender): P
   if (message.type === 'control' && (message.action === 'pause' || message.action === 'cancel' || message.action === 'resume' ||
       message.action === 'resubmit' || message.action === 'remove')) {
     if (await queue.control(message.jobId, message.action)) return { ok: true };
-    if (queue.problemFor(message.jobId) === 'storage') {
+    const problem = queue.problemFor(message.jobId);
+    if (problem === 'storage' || problem === 'cancelStorage') {
       return { ok: false, retryable: true, error: '任务状态保存失败，请检查扩展存储空间后重试。' };
     }
-    return fail(queue.problemFor(message.jobId) === 'source'
+    return fail(problem === 'source'
       ? '请打开原网盘或分享页，确认已登录，再点击继续。' : '引擎无法更新该任务状态。');
   }
   return fail('无效操作。');
@@ -844,21 +877,65 @@ chrome.runtime.onConnect?.addListener((port) => {
   }
   let closed = false;
   let stop: (() => void) | undefined;
-  const close = () => {
+  let deliveryId = 0;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const pending = new Set<string>();
+  let reset = false;
+
+  function close() {
     closed = true;
+    clearTimeout(deadline);
+    pending.clear();
     stop?.();
-  };
-  port.onDisconnect.addListener(close);
-  void queue.watch((update) => {
+  }
+  function disconnect() {
+    close();
+    try { port.disconnect(); } catch { /* Already closed. */ }
+  }
+  function send(update: QueueChanges) {
     if (closed) return;
-    try { port.postMessage(update); } catch { close(); }
-  }).then((unwatch) => {
+    // Chrome's postMessage has no drain signal. Allow one unacknowledged
+    // delivery and retain only IDs, falling back to a snapshot on overflow.
+    if (deadline !== undefined) {
+      reset ||= !!update.reset;
+      if (!reset) {
+        for (const { id } of update.jobs) pending.add(id);
+        for (const id of update.removed) pending.add(id);
+        reset = pending.size > 1024;
+      }
+      if (reset) pending.clear();
+      return;
+    }
+    deadline = setTimeout(disconnect, 30_000);
+    try {
+      port.postMessage({ ...update, workerApiVersion: WORKER_API_VERSION, deliveryId: ++deliveryId } satisfies QueueUpdate);
+    } catch { disconnect(); }
+  }
+  port.onDisconnect.addListener(close);
+  port.onMessage.addListener((message: unknown) => {
+    if (closed || deadline === undefined || object(message).ack !== deliveryId) return;
+    clearTimeout(deadline);
+    deadline = undefined;
+    if (!reset && !pending.size) return;
+    const update = queue.updates(reset ? undefined : pending);
+    pending.clear();
+    reset = false;
+    send(update);
+  });
+  void queue.watch(send).then((unwatch) => {
     if (closed) unwatch();
     else stop = unwatch;
-  }).catch(() => port.disconnect());
+  }).catch(disconnect);
 });
 
-chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
+chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+  const { type } = object(message);
+  function respond(reply: ReplyData) {
+    if (type === 'settings' || type === 'queue' || (reply.ok ? reply.settings : reply.reason === 'api_version_mismatch')) {
+      reply.workerApiVersion = WORKER_API_VERSION;
+    }
+    sendResponse(reply);
+  }
   void dispatch(message, sender).then(respond).catch(() => {
     if (queue.restoreError) {
       respond({ ok: false, retryable: true, restoreError: queue.restoreError, error: queue.restoreError });

@@ -41,7 +41,9 @@ export function selectionDate(now = new Date()) {
   return [now.getFullYear(), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0')].join('-');
 }
 
-export function directory(file: Selection, prefix: string[] = []) {
+type FilePath = Pick<Selection, 'name' | 'relativePath'>;
+
+export function directory(file: FilePath, prefix: string[] = []) {
   const parts = file.relativePath?.split(/[/\\]/).map((part, i) => portable(part, i === 0));
   if (parts?.some((part) => !part)) return null;
   const relativePath = prefix.length ? [...prefix, ...(parts ?? [])].join('/') : parts?.join('/');
@@ -67,7 +69,7 @@ export class Destinations {
     });
   }
 
-  directory(file: Selection) {
+  directory(file: FilePath) {
     return directory(file, this.prefix);
   }
 
@@ -86,7 +88,7 @@ export class Destinations {
     return name;
   }
 
-  allocate(file: Selection, relativePath = this.directory(file)) {
+  allocate<T extends FilePath>(file: T, relativePath = this.directory(file)) {
     const base = portable(file.name, !relativePath);
     if (!base || relativePath === null) return;
     let parent = '';

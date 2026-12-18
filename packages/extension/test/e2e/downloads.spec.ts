@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Locator, Page, Worker } from 'playwright';
 import { getFixture, type startMockDrive } from '../../../../mock-drive/src/server.mjs';
-import { clickToolbar, expect, holdPagination, test, toolbar } from './fixtures';
+import { clickToolbar, expect, test, toolbar } from './fixtures';
 
 const large = getFixture('large')!;
 const one = getFixture('one')!;
@@ -279,19 +279,24 @@ test('resolves an Aliyun folder in stages and exports only the current selection
   for (const file of ['large', 'empty', 'multi', 'folder']) {
     await page.locator('[data-file-id="' + file + '"]').getByRole('checkbox').check();
   }
-  const tick = await holdPagination(worker, page);
-  await clickToolbar(worker, page, 'button.primary');
+  // The first folder child belongs to the second batch of download links.
+  const gate = drive.holdPagination('aliyun', '/v2/file/get_download_url', { file_id: 'one' });
   const text = async (selector: string) => (await toolbar(worker, page, selector))?.text;
-  await expect.poll(() => text('.resolution span')).toBe('已解析 3 / 5');
-  await clickToolbar(worker, page, '.resolution button:first-of-type');
-  await expect.poll(() => text('.resolution span')).toBe('已暂停 3 / 5');
-  await tick();
-  await clickToolbar(worker, page, 'li:first-child input');
-  await clickToolbar(worker, page, '.batch-bar button');
-  await expect.poll(() => text('.status')).toBe('已推送至 Aria2：2 个文件');
-  expect(await text('.resolution span')).toBe('已暂停 3 / 5');
-  expect(drive.records.replay.filter(({ path }) => path === '/v2/file/get_download_url')).toHaveLength(3);
-  await clickToolbar(worker, page, '.resolution button:first-of-type');
+  try {
+    await clickToolbar(worker, page, 'button.primary');
+    await gate.reached;
+    await expect.poll(() => text('.resolution span')).toBe('已解析 3 / 5');
+    await clickToolbar(worker, page, '.resolution button:first-of-type');
+    await expect.poll(() => text('.resolution span')).toBe('已暂停 3 / 5');
+    await clickToolbar(worker, page, 'li:first-child input');
+    await clickToolbar(worker, page, '.batch-bar button');
+    await expect.poll(() => text('.status')).toBe('已推送至 Aria2：2 个文件');
+    expect(await text('.resolution span')).toBe('已暂停 3 / 5');
+    expect(drive.records.rpc).toHaveLength(2);
+    await clickToolbar(worker, page, '.resolution button:first-of-type');
+  } finally {
+    gate.release();
+  }
   await expect.poll(() => text('dialog h2')).toBe('批量下载（5 个文件）');
   expect(await text('.batch-count')).toBe('已选 2 / 3');
   await clickToolbar(worker, page, '.batch-bar button');

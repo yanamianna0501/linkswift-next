@@ -2,14 +2,16 @@ import { isSpec } from '@linkswift/protocol';
 import type { ConflictPolicy, Event, JobPriority, Request, Source, Spec, Snapshot } from '@linkswift/protocol';
 import type { Selection } from '../adapters';
 import { adapters } from '../adapters';
-import type { PublicJob, QueueUpdate } from '../shared/messages';
+import type { PublicJob, QueueChanges } from '../shared/messages';
 import type { Route } from '../shared/routes';
 import { Semaphore } from './semaphore';
 import { fileIdentity, shareDigest } from '../shared/identity';
+import { paceRefresh } from './batches';
+import type { VerifiedProjection } from './refresh';
 import { Destinations } from './destination';
 import { findSourceTab, finished, JobStore, refreshMetadata, shareScope } from './job-store';
 import type { StoredJob } from './job-store';
-import type { Transport } from './transport';
+import { running, type Transport } from './transport';
 
 const terminal = new Set(['completed', 'failed', 'canceled']);
 const requestId = () => crypto.randomUUID();
@@ -20,7 +22,9 @@ type Job = StoredJob & {
   savingCancel?: boolean;
   cancelWriteFailed?: boolean;
   dispatching?: boolean;
-  problem?: PublicJob['problem']; subscribed: boolean; retryAt?: number;
+  problem?: PublicJob['problem'];
+  subscription?: symbol;
+  retryAt?: number;
 };
 type Body = Request extends infer Msg ? Msg extends Request ? Omit<Msg, 'v' | 'id'> : never : never;
 type Submission = 'duplicate' | 'submitted' | 'offline' | 'rejected' | 'storage';
@@ -39,10 +43,17 @@ export class JobQueue {
   private active = new Map<string, Set<string>>();
   private background = new Semaphore(8);
   private lookups = new Map<string, Promise<'found' | 'missing' | 'unknown'>>();
-  private store = new JobStore();
+  private store = new JobStore(id => {
+    // A deferred progress flush or a storage retry can also commit the intent.
+    const job = this.rows.get(id);
+    if (!job?.cancelWriteFailed || job.savingCancel || !job.cancelRequested) return;
+    delete job.cancelWriteFailed;
+    this.changed(id);
+    void this.cancel(job);
+  });
   private history: string[] = [];
   private renewing = new Set<string>();
-  private watchers = new Set<(update: QueueUpdate) => void>();
+  private watchers = new Set<(update: QueueChanges) => void>();
   private changes = new Set<string>();
   private notification?: ReturnType<typeof setTimeout>;
   private retry?: ReturnType<typeof setTimeout>;
@@ -53,7 +64,7 @@ export class JobQueue {
 
   constructor(
     private readonly transport: () => Promise<Transport>,
-    private readonly refresh: (route: Route, tabId: number, file: Selection) => Promise<Source | null>,
+    private readonly refresh: (route: Route, tabId: number, file: Selection, verified?: VerifiedProjection) => Promise<Source | null>,
     private readonly onTerminal?: (phase: 'completed' | 'failed', name: string) => void,
   ) {
     void this.initialize().catch(() => undefined);
@@ -76,12 +87,12 @@ export class JobQueue {
     this.restoreError = undefined;
     this.backoff = 0;
     for (const row of rows) {
-      const job: Job = { ...row, subscribed: false, generation: 0, checkFailed: row.snapshot?.phase === 'failed' };
+      const job: Job = { ...row, generation: 0, checkFailed: row.snapshot?.phase === 'failed' };
       this.rows.set(row.spec.jobId, job);
       this.index(job);
       if (finished(row)) this.history.push(row.spec.jobId);
       else if (job.missing) this.problem(job, 'engine');
-      else if (job.checkFailed || job.cancelRequested || !row.snapshot || ['queued', 'probing', 'downloading', 'verifying'].includes(row.snapshot.phase)) {
+      else if (job.checkFailed || job.cancelRequested || !row.snapshot || running(row.snapshot.phase)) {
         this.scheduleRetry();
       }
     }
@@ -100,13 +111,13 @@ export class JobQueue {
     return {
       id: job.spec.jobId, provider: job.spec.provider, name: job.displayName ?? job.spec.fileName,
       allocatedName: job.spec.fileName, missing: job.missing, cancelRequested: job.cancelRequested,
-      snapshot: job.snapshot, problem: job.problem,
+      snapshot: job.snapshot, problem: this.problemFor(job.spec.jobId),
       saveDir: job.spec.saveDir ?? job.snapshot?.saveDir,
       relativePath: job.spec.relativePath ?? job.snapshot?.relativePath,
     };
   }
 
-  async watch(notify: (update: QueueUpdate) => void) {
+  async watch(notify: (update: QueueChanges) => void) {
     try {
       await this.initialize();
     } catch {
@@ -114,9 +125,20 @@ export class JobQueue {
       await this.initialize();
     }
     this.watchers.add(notify);
-    notify({ reset: true, jobs: [...this.rows.values()].map((job) => this.publicJob(job)), removed: [] });
+    notify(this.updates());
     this.reconnectJobs();
     return () => this.watchers.delete(notify);
+  }
+
+  updates(ids?: Set<string>): QueueChanges {
+    if (!ids) return { reset: true, jobs: Array.from(this.rows.values(), job => this.publicJob(job)), removed: [] };
+    const update: QueueChanges = { jobs: [], removed: [] };
+    for (const id of ids) {
+      const job = this.rows.get(id);
+      if (job) update.jobs.push(this.publicJob(job));
+      else update.removed.push(id);
+    }
+    return update;
   }
 
   private changed(id: string) {
@@ -124,12 +146,7 @@ export class JobQueue {
     this.changes.add(id);
     this.notification ??= setTimeout(() => {
       this.notification = undefined;
-      const update: QueueUpdate = { jobs: [], removed: [] };
-      for (const id of this.changes) {
-        const job = this.rows.get(id);
-        if (job) update.jobs.push(this.publicJob(job));
-        else update.removed.push(id);
-      }
+      const update = this.updates(this.changes);
       this.changes.clear();
       for (const notify of this.watchers) notify(update);
     }, 200);
@@ -178,7 +195,9 @@ export class JobQueue {
         void this.store.remove(oldest).catch(() => undefined);
       }
     }
-    if (terminal.has(value.phase)) job.subscribed = false;
+    // Idle native ports close silently. Resume must subscribe on the new connection.
+    if (!running(value.phase)) delete job.subscription;
+    if (terminal.has(value.phase)) delete job.cancelWriteFailed;
     this.problem(job, cancelFailed ? 'engine' : undefined);
     this.changed(value.jobId);
     // At most one automatic renewal per job. Cold starts and closed tabs need a user action.
@@ -212,8 +231,8 @@ export class JobQueue {
 
   disconnected() {
     for (const job of this.rows.values()) {
-      job.subscribed = false;
-      if (!job.missing && (!job.snapshot || !terminal.has(job.snapshot.phase))) {
+      delete job.subscription;
+      if (!job.missing && (job.cancelRequested || !job.snapshot || running(job.snapshot.phase))) {
         this.problem(job, 'offline', 1000);
       }
     }
@@ -232,7 +251,7 @@ export class JobQueue {
   private async absent(job: Job) {
     if (job.missing || finished(job) || this.rows.get(job.spec.jobId) !== job) return;
     job.missing = true;
-    job.subscribed = false;
+    delete job.subscription;
     job.snapshot = null;
     this.index(job);
     this.problem(job, 'engine');
@@ -265,13 +284,15 @@ export class JobQueue {
   }
 
   private async subscribe(job: Job) {
-    if (this.rows.get(job.spec.jobId) !== job || job.missing || job.subscribed || (job.retryAt ?? 0) > Date.now() ||
-        (job.snapshot && terminal.has(job.snapshot.phase))) return;
-    job.subscribed = true;
+    if (this.rows.get(job.spec.jobId) !== job || job.missing || job.subscription || (job.retryAt ?? 0) > Date.now() ||
+        (job.snapshot && !running(job.snapshot.phase))) return;
+    // A late reply from before a pause must not tear down a newer subscription.
+    const subscription = Symbol();
+    job.subscription = subscription;
     try {
       const before = job.snapshot;
       const reply = await this.send({ op: 'subscribe', jobId: job.spec.jobId, afterSeq: before?.seq ?? '0' });
-      if (!job.subscribed || this.rows.get(job.spec.jobId) !== job || finished(job)) return;
+      if (job.subscription !== subscription || this.rows.get(job.spec.jobId) !== job || finished(job)) return;
       if (!reply.ok && reply.error === 'NOT_FOUND' && job.snapshot === before) {
         if (job.cancelRequested) await this.drop(job);
         else await this.absent(job);
@@ -281,11 +302,12 @@ export class JobQueue {
         this.problem(job);
         if (this.snapshot(job, reply.snapshot)) await this.saveSnapshot(job);
       } else {
-        job.subscribed = false;
+        delete job.subscription;
         this.problem(job, 'engine', 5000);
       }
     } catch {
-      job.subscribed = false;
+      if (job.subscription !== subscription) return;
+      delete job.subscription;
       this.problem(job, 'offline', 2500);
     }
   }
@@ -293,8 +315,9 @@ export class JobQueue {
   private reconnectJobs() {
     if (this.reconnect) return;
     // Limit concurrent native requests on a cold start with a large queue.
-    const pending = [...this.rows.values()].filter((job) => !job.subscribed && !finished(job) &&
-      !job.missing && !job.savingCancel && !job.cancelWriteFailed && (job.checkFailed || job.cancelRequested || !terminal.has(job.snapshot?.phase ?? '')));
+    const pending = [...this.rows.values()].filter((job) => !job.subscription && !finished(job) &&
+      !job.missing && !job.savingCancel && !job.cancelWriteFailed &&
+      (job.checkFailed || job.cancelRequested || !job.snapshot || running(job.snapshot.phase)));
     const iterator = pending.values();
     const worker = async () => {
       for (const job of iterator) {
@@ -349,7 +372,7 @@ export class JobQueue {
       };
       const job: Job = {
         spec, providerTab: tabId, mode: route.mode, origin: route.page.origin, path: route.page.pathname,
-        fileMeta: refreshMetadata(file), tempSaved: file.tempSaved, snapshot: null, subscribed: false,
+        fileMeta: refreshMetadata(file), tempSaved: file.tempSaved, snapshot: null,
         created: Date.now(), shareScope: scope, incognito, generation: 0, requestedPath: relativePath,
       };
       if (shares[index]) job.fileMeta.shareDigest = shares[index];
@@ -465,6 +488,8 @@ export class JobQueue {
   }
 
   private async cancel(job: Job) {
+    // A reconnect may have selected this job before the cancellation write started.
+    if (!job.cancelRequested || job.savingCancel || job.cancelWriteFailed) return false;
     const { jobId } = job.spec;
     try {
       const reply = await this.send({ op: 'cancel', jobId });
@@ -494,11 +519,11 @@ export class JobQueue {
         return true;
       }
       if (finished(job)) return true;
-      job.subscribed = false;
+      delete job.subscription;
       this.problem(job, 'engine', 5000);
     } catch {
       if (finished(job)) return true;
-      job.subscribed = false;
+      delete job.subscription;
       this.problem(job, 'offline', 2500);
     }
     return false;
@@ -530,11 +555,11 @@ export class JobQueue {
         await this.store.save(job);
         delete job.cancelWriteFailed;
       } catch {
-        job.cancelWriteFailed = true;
-        this.problem(job, 'storage');
+        if (job.cancelRequested) job.cancelWriteFailed = true;
         return false;
       } finally {
         delete job.savingCancel;
+        this.changed(jobId);
       }
       if (finished(job)) return job.snapshot?.phase === 'canceled';
       if (!job.cancelRequested) return false;
@@ -564,22 +589,24 @@ export class JobQueue {
           !['failed', 'paused', 'needs_source'].includes(job.snapshot.phase)) return true;
       let body: Body;
       if (action === 'resume') {
-        const tab = await findSourceTab(job, !automatic).catch(() => undefined);
-        if (!valid()) return false;
-        if (!tab) {
-          this.problem(job, 'source');
-          return false;
-        }
-        const { route, id: tabId } = tab;
         const { fileId: id, fileName: name, expectedBytes: size, expectedSha256: sha256 } = job.spec;
         const file = { id, name: job.displayName ?? name, size, sha256, expectedHash: job.spec.expectedHash ?? undefined, meta: job.fileMeta,
           relativePath: job.spec.relativePath, tempSaved: job.tempSaved };
-        const source = await this.refresh(route, tabId, file).catch(() => null);
+        // Verify after provider throttling so no queued wait separates the page
+        // identity check from use of its projection. Never cache it on the job.
+        const [result] = await paceRefresh({ provider: job.spec.provider, mode: job.mode }, async () => {
+          if (!valid()) return [];
+          const tab = await findSourceTab(job, !automatic);
+          if (!tab || !valid()) return [];
+          const source = await this.refresh(tab.route, tab.id, file, tab.verified);
+          return [{ file, source, tabId: tab.id }];
+        }).catch(() => []);
         if (!valid()) return false;
-        if (!source) {
+        if (!result?.source) {
           this.problem(job, 'source');
           return false;
         }
+        const { source, tabId } = result;
         job.providerTab = tabId;
         if (!job.snapshot) {
           // Recheck after refresh: a timed-out earlier submit may have landed.
@@ -654,7 +681,7 @@ export class JobQueue {
     const reply = await this.send({ op: 'pause_all' });
     if (!reply.ok || !('affected' in reply)) return;
     const active = [...this.rows.values()].filter(job => !job.missing && !job.cancelRequested &&
-      job.snapshot && ['queued', 'probing', 'downloading', 'verifying'].includes(job.snapshot.phase));
+      job.snapshot && running(job.snapshot.phase));
     await Promise.all(active.map(job => this.reconcile(job)));
     return reply.affected;
   }
@@ -670,7 +697,7 @@ export class JobQueue {
 
   async clearHistory() {
     await this.initialize();
-    const history = [...this.rows.values()].filter(job => finished(job) || job.snapshot?.phase === 'failed')
+    const history = [...this.rows.values()].filter(finished)
       .map(job => ({ job, snapshot: job.snapshot, generation: job.generation }));
     const reply = await this.send({ op: 'clear_history' });
     if (!reply.ok || !('cleared' in reply)) return;
@@ -681,7 +708,8 @@ export class JobQueue {
   }
 
   problemFor(jobId: string) {
-    return this.rows.get(jobId)?.problem;
+    const job = this.rows.get(jobId);
+    return job?.cancelWriteFailed ? 'cancelStorage' : job?.problem;
   }
 
   async chunks(jobId: string, from: number) {

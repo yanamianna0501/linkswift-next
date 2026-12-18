@@ -1,4 +1,5 @@
 import type { Expansion, ExpansionCursor, Resolution, Selection } from '../adapters';
+import { AdapterError } from '../adapters/common';
 import { shareDigest } from '../shared/identity';
 import { removeSession, writeSession } from './session';
 import type { BatchProgress, PublicRow } from '../shared/messages';
@@ -27,7 +28,9 @@ function serialize<T>(id: string, work: () => Promise<T>) {
   return next;
 }
 
-export function limits(route: Route) {
+type ProviderRoute = Pick<Route, 'provider' | 'mode'>;
+
+export function limits(route: ProviderRoute) {
   switch (route.provider) {
     case 'aliyun': return { size: 3, delay: 1000 };
     case 'quark':
@@ -36,6 +39,35 @@ export function limits(route: Route) {
     case 'mockdrive': return { size: 100, delay: 0 };
     default: return { size: 12, delay: 0 };
   }
+}
+
+const nextRefresh = new Map<Route['provider'], number>();
+
+// Share a single provider window across tabs, dispatch groups, and job renewals.
+export function paceRefresh<T extends Resolution>(route: ProviderRoute, work: () => Promise<T[]>) {
+  const { provider } = route;
+  const { delay } = limits(route);
+  return serialize('refresh.' + provider, async () => {
+    const wait = (nextRefresh.get(provider) ?? 0) - Date.now();
+    // A timeout larger than the signed 32-bit timer range fires immediately.
+    if (wait > 2_147_483_647) throw new AdapterError('QUOTA', true, wait);
+    if (wait > 0) await new Promise(done => setTimeout(done, wait));
+    let cooldown = delay;
+    try {
+      const results = await work();
+      // Adapters can convert a transport error into individual failed rows.
+      for (const row of results) cooldown = Math.max(cooldown, row.retryAfterMs ?? 0);
+      return results;
+    } catch (error) {
+      if (error instanceof AdapterError && error.retryable) {
+        cooldown = Math.max(delay, error.retryAfterMs ?? 1000);
+      }
+      throw error;
+    } finally {
+      if (cooldown) nextRefresh.set(provider, Date.now() + cooldown);
+      else nextRefresh.delete(provider);
+    }
+  });
 }
 
 export async function resolveItems(items: Item[], resolve: (files: Selection[]) => Promise<Resolution[]>) {
@@ -69,6 +101,12 @@ async function stageDescriptors(cursor: Cursor, items: Item[], start: number) {
   return data;
 }
 
+// Schedule long server cooldowns in the content script so the service worker
+// can sleep. The persisted timestamp also protects against an early resume.
+function listingDelay(delay: number, expansion?: ExpansionCursor) {
+  return Math.max(delay, Math.min(3_600_000, (expansion?.retryAt ?? 0) - Date.now()));
+}
+
 export function firstGroup(route: Route, expanded: Item[] | Expansion) {
   const { size, delay } = limits(route);
   const { items, cursor: expansion } = Array.isArray(expanded) ? { items: expanded, cursor: undefined } : expanded;
@@ -85,7 +123,7 @@ export function firstGroup(route: Route, expanded: Item[] | Expansion) {
       const data = await stageDescriptors(cursor, items.slice(offset), offset);
       data[keyFor(page.tab, cursor.id)] = cursor;
       await writeSession(data, valid);
-      return progress;
+      return { ...progress, delay: listingDelay(delay, expansion) };
     },
   };
 }
@@ -149,16 +187,23 @@ export function nextGroup(
         if (!(await cursorFor(page, id))) return;
         items.push(...next.items);
         cursor.expansion = next.cursor;
-      } while (cursor.expansion && items.length <= 1);
-      cursor.total = offset + items.length;
-      const take = Math.min(cursor.size, items.length - (cursor.expansion ? 1 : 0));
+      } while (cursor.expansion && !cursor.expansion.retryAt && items.length <= 1);
+      cursor.total = offset + Math.max(cursor.expansion ? 1 : 0, items.length);
+      const take = Math.min(cursor.size, Math.max(0, items.length - (cursor.expansion ? 1 : 0)));
       staged = await stageDescriptors(cursor, items.splice(take), offset + take);
     }
     const results = await resolve(items);
     if (!(await cursorFor(page, id))) return;
     const next = offset + items.length;
-    const progress = next < cursor.total ? { id, offset: next, total: cursor.total, delay: cursor.delay,
+    const progress = next < cursor.total ? {
+      id, offset: next, total: cursor.total, delay: listingDelay(cursor.delay, cursor.expansion),
       ...(cursor.expansion && { listingDone: false, totalKnown: false }) } : undefined;
+    if (next === offset && progress) {
+      // Nothing was delivered. Keep the reserve and allow the same offset to
+      // advance after Retry-After, without replaying an empty result forever.
+      await remember([], cursor.version, () => ({ ...staged, [key]: cursor }));
+      return { rows: [], progress };
+    }
     // One session commit publishes the new row bindings and the replay cursor.
     const rows = await remember(results, cursor.version, (rows) => ({
       ...staged,

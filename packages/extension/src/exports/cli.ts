@@ -1,3 +1,4 @@
+import { Destinations } from '../worker/destination'
 import { headerLines, joinSaveDirectory, validFile } from './common'
 import type { ExportFile } from './common'
 
@@ -65,8 +66,15 @@ export function buildCliCommand(file: ExportFile, tool: CliTool, shell: CliShell
 
 export type BatchFormat = 'aria2c' | 'bash' | 'powershell'
 
-export function buildCliBatch(files: readonly ExportFile[], format: BatchFormat, tool: CliTool = 'curl'): string {
-  if (!files.length) throw new RangeError('Empty CLI batch')
+export function buildCliBatch(inputs: readonly ExportFile[], format: BatchFormat, tool: CliTool = 'curl',
+  destinations = new Destinations()): string {
+  if (!inputs.length) throw new RangeError('Empty CLI batch')
+  const files = inputs.map(file => {
+    if (!validFile(file) || joinSaveDirectory(file.saveDir, file.relativePath) === null) throw new RangeError('Invalid CLI input')
+    const destination = destinations.allocate(file)
+    if (!destination) throw new RangeError('Invalid CLI destination')
+    return destination
+  })
   if (format === 'aria2c') {
     return files.map(file => {
       const dir = joinSaveDirectory(file.saveDir, file.relativePath)

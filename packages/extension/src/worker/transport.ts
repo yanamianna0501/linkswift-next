@@ -3,6 +3,10 @@ import type { EngineConfig, Event, Reply, Request } from '@linkswift/protocol';
 import type { EngineDisconnectReason, EngineStatus } from '../shared/messages';
 import { loopback, profile } from '../shared/routes';
 
+export function running(phase: Event['snapshot']['phase']) {
+  return phase === 'queued' || phase === 'probing' || phase === 'downloading' || phase === 'verifying';
+}
+
 export const nativeHostName = 'org.linkswift.engine';
 
 export interface Transport {
@@ -166,7 +170,8 @@ const pickerTimeoutMs = 5 * 60_000;
 export class NativeTransport implements Transport {
   private port: chrome.runtime.Port | null = null;
   private pending = new Map<string, Pending>();
-  private active = new Map<string, bigint>();
+  private subscriptions = new Map<string, bigint>();
+  private active = new Set<string>();
   private idle?: ReturnType<typeof setTimeout>;
   private lastResponse = 0;
   private checking?: chrome.runtime.Port;
@@ -181,29 +186,45 @@ export class NativeTransport implements Transport {
 
   get connection() { return this.port; }
 
-  private releaseIdle() {
+  private cancelIdle() {
     clearTimeout(this.idle);
-    if (this.pending.size || this.active.size || !this.port) return;
+    this.idle = undefined;
+  }
+
+  private releaseIdle() {
+    if (this.pending.size || this.active.size || !this.port || this.idle !== undefined) return;
     this.idle = setTimeout(() => {
+      this.idle = undefined;
       if (this.pending.size || this.active.size) return;
       const port = this.port;
       this.port = null;
+      this.subscriptions.clear();
       try { port?.disconnect(); } catch { /* Already closed. */ }
     }, 15_000);
   }
 
   private observe(snapshot: Event['snapshot'], subscribe = false) {
-    const { jobId, seq, phase } = snapshot;
-    const last = this.active.get(jobId);
-    if (last !== undefined && BigInt(seq) < last) return;
-    if (['completed', 'failed', 'canceled'].includes(phase)) {
-      // Progress can overtake the initial subscription reply on the wire.
-      for (const pending of this.pending.values()) {
-        if (pending.jobId === jobId && pending.op === 'subscribe') pending.endedAt = BigInt(seq);
-      }
-      this.active.delete(jobId);
-    } else if (subscribe || last !== undefined) this.active.set(jobId, BigInt(seq));
-    else return;
+    const { jobId, phase } = snapshot;
+    const seq = BigInt(snapshot.seq);
+    const last = this.subscriptions.get(jobId);
+    if (last !== undefined && seq < last) return;
+    if (running(phase)) {
+      if (!subscribe && last === undefined) return;
+      this.subscriptions.set(jobId, seq);
+      this.active.add(jobId);
+      this.cancelIdle();
+      return;
+    }
+    // A pause can overtake the subscribe reply. Keep the sequence while the
+    // port is open so only a newer resume can make it active again.
+    for (const pending of this.pending.values()) {
+      if (pending.jobId !== jobId || pending.op !== 'subscribe') continue;
+      if (pending.endedAt === undefined || pending.endedAt < seq) pending.endedAt = seq;
+      subscribe = true;
+    }
+    if (phase === 'completed' || phase === 'canceled') this.subscriptions.delete(jobId);
+    else if (subscribe || last !== undefined) this.subscriptions.set(jobId, seq);
+    this.active.delete(jobId);
     this.releaseIdle();
   }
 
@@ -237,7 +258,10 @@ export class NativeTransport implements Transport {
           if (entry.endedAt === undefined || entry.endedAt < BigInt(value.snapshot.seq)) {
             this.observe(value.snapshot, entry.op === 'subscribe');
           }
-        } else if (!value.ok && value.error === 'NOT_FOUND' && entry.jobId) this.active.delete(entry.jobId);
+        } else if (!value.ok && value.error === 'NOT_FOUND' && entry.jobId && entry.endedAt === undefined) {
+          this.subscriptions.delete(entry.jobId);
+          this.active.delete(entry.jobId);
+        }
         this.pending.delete(value.id);
         clearTimeout(entry.timer);
         entry.resolve(value);
@@ -276,7 +300,7 @@ export class NativeTransport implements Transport {
   private async request(request: Request, health: boolean): Promise<Reply> {
     validateRequest(request);
     const port = this.open();
-    clearTimeout(this.idle);
+    this.cancelIdle();
     return new Promise((resolve, reject) => {
       if (this.pending.has(request.id)) return reject(new Error('Duplicate request'));
       const timer = setTimeout(() => {
@@ -304,7 +328,8 @@ export class NativeTransport implements Transport {
     }
     this.pending.clear();
     this.active.clear();
-    clearTimeout(this.idle);
+    this.subscriptions.clear();
+    this.cancelIdle();
   }
 
   close() {

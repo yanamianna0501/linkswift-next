@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import Ajv2020 from 'ajv/dist/2020.js'
 import { describe, expect, it } from 'vitest'
@@ -115,6 +116,17 @@ describe('native messaging frames', () => {
 
     request.spec.fileName += 'é'
     expect(() => encodeFrame(request)).toThrow(RangeError)
+  })
+
+  it('matches Go at the escaped separator boundary and rejects one extra byte', () => {
+    const { id, token, repeat, padding, payloadSha256 } =
+      JSON.parse(readFileSync(new URL('frame-boundary.json', fixtureDir), 'utf8'))
+    const request = { v: 1, id, op: 'pick_directory', title: token.repeat(repeat) + padding }
+    const frame = encodeFrame(request)
+    expect(frame.byteLength).toBe(MAX_FRAME_BYTES + 4)
+    expect(createHash('sha256').update(frame.subarray(4)).digest('hex')).toBe(payloadSha256)
+    expect(decodeFrame(frame)).toEqual(request)
+    expect(() => encodeFrame({ ...request, title: request.title + 'a' })).toThrow(RangeError)
   })
 
   it('rejects outbound non-envelopes', () => {

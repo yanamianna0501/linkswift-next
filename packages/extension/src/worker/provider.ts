@@ -8,6 +8,7 @@ import type { Route } from '../shared/routes';
 import { profile, safeUrl } from '../shared/routes';
 import type { AdapterContext, ExpansionCursor, Resolution, ResolveOptions, Selection, TempSaved } from '../adapters';
 import { cookieDiscovery, requestDestination, scopedCookies } from './cookies';
+import { cachedOAuth } from './oauth';
 import { object } from './settings';
 
 const liveDownloads: Record<Exclude<Provider, 'mockdrive'>, string[]> = {
@@ -63,10 +64,6 @@ export function isDownload(route: Route, url: URL, classroom: boolean) {
     liveDownloads[route.provider].some((suffix) => url.hostname === suffix || url.hostname.endsWith('.' + suffix));
 }
 
-export function oauthKey(provider: Provider, origin: string) {
-  return `linkswift.oauth.token.${provider}.${origin}`;
-}
-
 export async function loadProjection(route: Route, tabId: number, documentId: string | undefined, selection: boolean, fileIds?: string[]) {
   const args = [{ href: route.page.href, exactPage: route.mode === 'share', provider: route.provider, classroom: profile === 'classroom', selection, ...(fileIds ? { fileIds } : {}) }] as const;
   for (const delay of [0, 50, 100, 200, 400, 800]) {
@@ -99,12 +96,11 @@ async function providerContext(
     }
     return scopedCookies(chrome.cookies, route, target, tabId, classroom, lookupOrigin, discovery);
   };
-  const key = oauthKey(route.provider, route.page.origin);
-  const session = object((await chrome.storage.session.get(key))[key]);
+  const token = await cachedOAuth(route, discovery);
   const storage = { ...listing.storage };
-  if (typeof session.token === 'string' && Number(session.expires) > Date.now()) {
-    if (route.provider === 'baidu') storage.baidu_access_token = session.token;
-    if (route.provider === 'mockdrive') storage.mock_access_token = session.token;
+  if (token) {
+    if (route.provider === 'baidu') storage.baidu_access_token = token;
+    if (route.provider === 'mockdrive') storage.mock_access_token = token;
   }
   return {
     page: route.page,
