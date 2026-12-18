@@ -6,7 +6,9 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -234,5 +236,74 @@ func TestRangeValidatorContradictions(t *testing.T) {
 				t.Fatal(failure)
 			}
 		})
+	}
+}
+
+type failedWriter struct{ err error }
+
+func (f failedWriter) WriteAt([]byte, int64) (int, error) { return 0, f.err }
+
+func TestLocalWriteErrorsNeverRotate(t *testing.T) {
+	for _, tc := range []struct {
+		cause error
+		code  string
+	}{
+		{syscall.ENOSPC, "DISK_FULL"}, {syscall.EIO, "IO"}, {nil, "IO"},
+	} {
+		var err error
+		if tc.cause != nil {
+			err = &os.PathError{Op: "write", Path: "part", Err: tc.cause}
+		}
+		n, f := copyAt(t.Context(), failedWriter{err}, strings.NewReader("abc"), 0, 3, nil)
+		if n != 0 || f == nil || f.Code != tc.code || f.CanFailover() || f.Retry {
+			t.Fatal(n, f)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		for _, code := range []syscall.Errno{39, 112, 0xc000007f} {
+			if f := LocalError(&os.PathError{Err: code}); f.Code != "DISK_FULL" {
+				t.Fatal(f)
+			}
+		}
+	}
+}
+
+func TestEndpointClassification(t *testing.T) {
+	for _, tc := range []struct {
+		status        int
+		retry, rotate bool
+	}{
+		{404, false, true}, {416, false, true}, {429, true, true}, {503, true, true},
+		{400, false, false}, {401, false, false}, {403, false, false},
+	} {
+		f := Status(&http.Response{StatusCode: tc.status})
+		if f.Retry != tc.retry || f.CanFailover() != tc.rotate {
+			t.Fatalf("status %d: %+v", tc.status, *f)
+		}
+	}
+	if !RequestError(syscall.ECONNRESET).CanFailover() || RequestError(context.Canceled).CanFailover() ||
+		Fault("RANGE_INVALID").CanFailover() || Fault("IO").CanFailover() {
+		t.Fatal("failed to separate endpoint and terminal failures")
+	}
+}
+
+func TestStatusKeepsOnlyNormalizedRetryOrigin(t *testing.T) {
+	req, err := http.NewRequest("GET", "https://CDN.Example.org/file?token=secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status         int
+		header, origin string
+	}{
+		{429, "", "https://cdn.example.org:443"},
+		{429, "1", "https://cdn.example.org:443"},
+		{503, "1", "https://cdn.example.org:443"},
+		{503, "", ""},
+	} {
+		f := Status(&http.Response{Request: req, StatusCode: tc.status, Header: http.Header{"Retry-After": {tc.header}}})
+		if f.EffectiveOrigin != tc.origin || f.RateLimited != (tc.origin != "") || strings.Contains(f.Error(), "secret") {
+			t.Fatalf("unexpected status metadata %+v", *f)
+		}
 	}
 }

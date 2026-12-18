@@ -34,6 +34,10 @@ func run(m *testing.M) int {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
+		if _, err := exec.LookPath(absolute); err != nil {
+			fmt.Fprintln(os.Stderr, "LINKSWIFT_TEST_HOST:", err)
+			return 1
+		}
 		hostBinary = absolute
 		return m.Run()
 	}
@@ -198,9 +202,15 @@ type host struct {
 	wire   bytes.Buffer
 }
 
-func startHost(t *testing.T, stateDir, downloadDir string) *host {
+func startHost(t *testing.T, stateDir, downloadDir string, extra ...string) *host {
 	t.Helper()
-	return &host{process: startProcess(t, readFrame, hostBinary, "--state-dir", stateDir, "--download-dir", downloadDir)}
+	return startHostWithFlags(t, stateDir, downloadDir, append([]string{"--allow-loopback"}, extra...)...)
+}
+
+func startHostWithFlags(t *testing.T, stateDir, downloadDir string, flags ...string) *host {
+	t.Helper()
+	args := append([]string{"--state-dir", stateDir, "--download-dir", downloadDir}, flags...)
+	return &host{process: startProcess(t, readFrame, hostBinary, args...)}
 }
 
 type hash struct {

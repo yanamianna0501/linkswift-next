@@ -42,17 +42,19 @@ func Origin(u *url.URL) (string, error) {
 		(u.Scheme != "http" && u.Scheme != "https") {
 		return "", ErrDenied
 	}
-	host := strings.ToLower(u.Hostname())
-	if strings.ContainsAny(host, "%/\\@?# \t\r\n\x00") {
-		return "", ErrDenied
-	}
-	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
-		if strings.HasPrefix(u.Host, "[") && !ip.Is6() {
+	// net/http can apply IDNA mappings to Unicode authorities after redirect
+	// checks. Accept only the wire ASCII form, before doing any case folding.
+	host := u.Hostname()
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Zone() != "" || strings.HasPrefix(u.Host, "[") != ip.Is6() {
 			return "", ErrDenied
 		}
 		host = ip.String()
-	} else if strings.ContainsAny(host, ":[]<>^|") || strings.HasPrefix(u.Host, "[") {
-		return "", ErrDenied
+	} else {
+		if strings.HasPrefix(u.Host, "[") || !ipc.ValidDNSHost(host) {
+			return "", ErrDenied
+		}
+		host = strings.ToLower(host)
 	}
 	port := u.Port()
 	if port == "" {
@@ -94,27 +96,35 @@ func Request(ctx context.Context, source ipc.Source) (*http.Request, error) {
 	return req, nil
 }
 
-func redirect(req *http.Request, via []*http.Request) error {
-	if len(via) > 5 {
+func (a Access) redirect(req *http.Request, via []*http.Request) error {
+	// net/http rebuilds headers from the initial request on every hop and
+	// may synthesize Referer. Strip them even on a rejected redirect.
+	for name := range req.Header {
+		if strings.EqualFold(name, "Cookie") || strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "Referer") {
+			delete(req.Header, name)
+		}
+	}
+	if len(via) == 0 || len(via) > 5 {
 		return ErrDenied
 	}
 	next, err := Origin(req.URL)
-	if err != nil {
-		return err
+	if err != nil || !a.allowsHost(req.URL.Hostname()) {
+		return ErrDenied
+	}
+	// A cross-origin hop permanently ends the credential chain.
+	for _, prior := range via {
+		origin, err := Origin(prior.URL)
+		if err != nil {
+			return err
+		}
+		if next != origin {
+			return nil
+		}
 	}
 	previous := via[len(via)-1]
-	last, err := Origin(previous.URL)
-	if err != nil {
-		return err
-	}
-	// Go rebuilds headers from the initial request on each hop and may add
-	// an automatic Referer. Only copy the credentials from the previous hop.
 	for _, name := range []string{"Cookie", "Authorization", "Referer"} {
-		req.Header.Del(name)
-		if next == last {
-			for _, value := range previous.Header.Values(name) {
-				req.Header.Add(name, value)
-			}
+		for _, value := range previous.Header.Values(name) {
+			req.Header.Add(name, value)
 		}
 	}
 	return nil
@@ -122,18 +132,22 @@ func redirect(req *http.Request, via []*http.Request) error {
 
 // Client applies a second origin limit to the actual HTTP requests, including
 // redirected traffic from otherwise unrelated scheduler origins.
-func Client() *http.Client { return ClientWithIdleTimeout(30 * time.Second) }
+func Client() *http.Client { return Access{}.Client() }
+
+func (a Access) Client() *http.Client { return a.client(30 * time.Second) }
 
 // ClientWithIdleTimeout bounds a stalled body independently of transfer duration.
-func ClientWithIdleTimeout(idle time.Duration) *http.Client {
+func ClientWithIdleTimeout(idle time.Duration) *http.Client { return Access{}.client(idle) }
+
+func (a Access) client(idle time.Duration) *http.Client {
 	if idle <= 0 {
 		idle = 30 * time.Second
 	}
-	t := &originTransport{base: newTransport(""), idle: idle, limit: PerOrigin, gates: make(map[string]int), changed: make(chan struct{})}
-	return &http.Client{Transport: t, CheckRedirect: redirect}
+	t := &originTransport{access: a, base: a.newTransport(""), idle: idle, limit: PerOrigin, gates: make(map[string]int), changed: make(chan struct{})}
+	return &http.Client{Transport: t, CheckRedirect: a.redirect}
 }
 
-func newTransport(proxy string) *http.Transport {
+func (a Access) newTransport(proxy string) *http.Transport {
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	base := &http.Transport{
 		DialContext:       dialer.DialContext,
@@ -142,8 +156,16 @@ func newTransport(proxy string) *http.Transport {
 	}
 	switch proxy {
 	case "":
+		base.DialContext = a.directDialer(net.DefaultResolver.LookupNetIP, dialer.DialContext)
 	case "system":
 		base.Proxy = http.ProxyFromEnvironment
+		direct := a.directDialer(net.DefaultResolver.LookupNetIP, dialer.DialContext)
+		base.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if ctx.Value(systemProxyKey{}) == true {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			return direct(ctx, network, addr)
+		}
 	default:
 		u, _ := url.Parse(proxy) // validated by Configure
 		if u.Scheme == "socks5" {
@@ -159,7 +181,10 @@ func newTransport(proxy string) *http.Transport {
 	return base
 }
 
+type systemProxyKey struct{}
+
 type originTransport struct {
+	access    Access
 	base      *http.Transport
 	idle      time.Duration
 	mu        sync.Mutex
@@ -194,7 +219,7 @@ func Configure(c *http.Client, config ipc.EngineConfig) error {
 	defer t.mu.Unlock()
 	if t.proxy != config.ProxyURL {
 		old := t.base
-		t.base = newTransport(config.ProxyURL)
+		t.base = t.access.newTransport(config.ProxyURL)
 		t.proxy = config.ProxyURL
 		old.CloseIdleConnections()
 	}
@@ -218,8 +243,10 @@ func (t *originTransport) CloseIdleConnections() {
 
 func (t *originTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	origin, err := Origin(req.URL)
-	if err != nil {
-		return nil, err
+	// Proxies perform their own DNS resolution. Enforce target authority
+	// rules here for all modes, including reused connections and redirects.
+	if err != nil || !t.access.allowsHost(req.URL.Hostname()) || (req.Host != "" && req.Host != req.URL.Host) {
+		return nil, ErrDenied
 	}
 	t.mu.Lock()
 	for t.gates[origin] >= t.limit {
@@ -232,7 +259,7 @@ func (t *originTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		t.mu.Lock()
 	}
-	base := t.base
+	base, system := t.base, t.proxy == "system"
 	t.gates[origin]++
 	t.mu.Unlock()
 	release := func() {
@@ -250,7 +277,17 @@ func (t *originTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			base.CloseIdleConnections()
 		}
 	}
-	ctx, cancel := context.WithCancel(req.Context())
+	parent := req.Context()
+	if system {
+		// NO_PROXY traffic still requires validated direct dialing.
+		proxy, err := http.ProxyFromEnvironment(req)
+		if err != nil {
+			release()
+			return nil, err
+		}
+		parent = context.WithValue(parent, systemProxyKey{}, proxy != nil)
+	}
+	ctx, cancel := context.WithCancel(parent)
 	res, err := base.RoundTrip(req.WithContext(ctx))
 	if err != nil {
 		cancel()

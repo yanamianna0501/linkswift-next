@@ -12,9 +12,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
@@ -29,18 +31,40 @@ const (
 )
 
 type Failure struct {
-	Code        string
-	Retry       bool
-	After       time.Duration
-	RateLimited bool
-	Canceled    bool
+	Code            string
+	Retry           bool // retrying this endpoint may help
+	Endpoint        bool // another endpoint may serve the requested resource
+	After           time.Duration
+	RateLimited     bool
+	EffectiveOrigin string // normalized origin only, never the signed response URL
+	Canceled        bool
 }
 
 func (f *Failure) Error() string { return f.Code }
 
 func Fault(code string) *Failure { return &Failure{Code: code} }
 
-func transient() *Failure { return &Failure{Code: "RETRY_EXHAUSTED", Retry: true} }
+// LocalError never permits a network retry or mirror rotation.
+func LocalError(err error) *Failure {
+	const (
+		handleDiskFull = syscall.Errno(39)         // ERROR_HANDLE_DISK_FULL
+		diskFull       = syscall.Errno(112)        // ERROR_DISK_FULL
+		statusDiskFull = syscall.Errno(0xc000007f) // STATUS_DISK_FULL from native rename
+	)
+	if errors.Is(err, syscall.ENOSPC) || runtime.GOOS == "windows" &&
+		(errors.Is(err, handleDiskFull) || errors.Is(err, diskFull) || errors.Is(err, statusDiskFull)) {
+		return Fault("DISK_FULL")
+	}
+	return Fault("IO")
+}
+
+func transient() *Failure { return &Failure{Code: "RETRY_EXHAUSTED", Retry: true, Endpoint: true} }
+
+// InvalidRange identifies an unusable range at this endpoint. Protocol
+// violations such as conflicting headers or excess body bytes stay terminal.
+func InvalidRange() *Failure { return &Failure{Code: "RANGE_INVALID", Endpoint: true} }
+
+func (f *Failure) CanFailover() bool { return f != nil && f.Endpoint && !f.Canceled }
 
 func RequestError(err error) *Failure {
 	// Neither the URL (possibly signed) nor the certificate error belongs in IPC.
@@ -75,9 +99,18 @@ func Status(res *http.Response) *Failure {
 	switch code := res.StatusCode; {
 	case code == 401 || code == 403:
 		return Fault("AUTH_EXPIRED")
+	case code == http.StatusNotFound:
+		return &Failure{Code: "IO", Endpoint: true}
+	case code == http.StatusRequestedRangeNotSatisfiable:
+		return InvalidRange()
 	case code == 408 || code == 429 || code >= 500 && code < 600:
-		return &Failure{Code: "RETRY_EXHAUSTED", Retry: true, After: retryAfter(res.Header.Get("Retry-After")),
-			RateLimited: res.StatusCode == http.StatusTooManyRequests}
+		f := transient()
+		f.After = retryAfter(res.Header.Get("Retry-After"))
+		f.RateLimited = code == http.StatusTooManyRequests || f.After > 0
+		if f.RateLimited && res.Request != nil {
+			f.EffectiveOrigin, _ = policy.Origin(res.Request.URL)
+		}
+		return f
 	default:
 		return Fault("IO")
 	}
@@ -152,7 +185,7 @@ func ResponseURL(res *http.Response, req *http.Request) string {
 
 // RangeProgress reports only bytes successfully written at their final offsets.
 // The coordinator defers committing the last unit until EOF validates the range.
-func RangeProgress(ctx context.Context, client *http.Client, source ipc.Source, file *os.File,
+func RangeProgress(ctx context.Context, client *http.Client, source ipc.Source, file io.WriterAt,
 	start, end, size int64, validators Validators, progress func(int64)) (time.Duration, *Failure) {
 	req, err := policy.Request(ctx, source)
 	if err != nil {
@@ -168,7 +201,7 @@ func RangeProgress(ctx context.Context, client *http.Client, source ipc.Source, 
 	}
 	defer res.Body.Close()
 	switch res.StatusCode {
-	case http.StatusOK, http.StatusPreconditionFailed, http.StatusRequestedRangeNotSatisfiable:
+	case http.StatusOK, http.StatusPreconditionFailed:
 		return latency, Fault("SOURCE_CHANGED")
 	case http.StatusPartialContent:
 	default:
@@ -181,17 +214,23 @@ func RangeProgress(ctx context.Context, client *http.Client, source ipc.Source, 
 		return latency, Fault("SOURCE_CHANGED")
 	}
 	ranges := res.Header.Values("Content-Range")
-	if !Identity(res) || len(ranges) != 1 {
+	if !Identity(res) || len(ranges) > 1 {
 		return latency, Fault("RANGE_INVALID")
+	}
+	if len(ranges) == 0 {
+		return latency, InvalidRange()
 	}
 	_, rawTotal, ok := strings.Cut(ranges[0], "/")
 	total, err := ipc.ParseUInt(rawTotal)
 	if !ok || err != nil || int64(total) <= start {
-		return latency, Fault("RANGE_INVALID")
+		return latency, InvalidRange()
 	}
 	// A smaller representation may legally shorten the requested suffix.
 	last := min(end, int64(total)-1)
-	if ranges[0] != ContentRange(start, last, int64(total)) || res.ContentLength >= 0 && res.ContentLength != last-start+1 {
+	if ranges[0] != ContentRange(start, last, int64(total)) {
+		return latency, InvalidRange()
+	}
+	if res.ContentLength >= 0 && res.ContentLength != last-start+1 {
 		return latency, Fault("RANGE_INVALID")
 	}
 	if int64(total) != size {
@@ -206,7 +245,7 @@ func RangeProgress(ctx context.Context, client *http.Client, source ipc.Source, 
 func Stream(ctx context.Context, client *http.Client, source ipc.Source, file *os.File, size int64,
 	progress func(int64)) (int64, *Failure) {
 	if err := file.Truncate(0); err != nil {
-		return 0, Fault("IO")
+		return 0, LocalError(err)
 	}
 	req, err := policy.Request(ctx, source)
 	if err != nil {
@@ -263,7 +302,7 @@ func copyAt(ctx context.Context, file io.WriterAt, body io.Reader, start, size i
 		if used != 0 && (used == limit || err != nil) {
 			n, writeErr := file.WriteAt(buf[:used], start+copied)
 			if writeErr != nil || n != used {
-				return copied, Fault("IO")
+				return copied, LocalError(writeErr)
 			}
 			copied += int64(used)
 			used = 0
@@ -275,9 +314,7 @@ func copyAt(ctx context.Context, file io.WriterAt, body io.Reader, start, size i
 		case err == io.EOF && (size < 0 || size == copied):
 			return copied, nil
 		case err != nil:
-			f := transient()
-			f.Canceled = errors.Is(err, context.Canceled)
-			return copied, f
+			return copied, RequestError(err)
 		}
 	}
 }

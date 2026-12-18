@@ -2,11 +2,15 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"hash"
+	"io"
 	"os"
 	"sync/atomic"
 	"time"
 
+	"github.com/linkswift/linkswift-next/engine/internal/checkpoint"
 	"github.com/linkswift/linkswift-next/engine/internal/fetch"
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
 	"github.com/linkswift/linkswift-next/engine/internal/probe"
@@ -31,6 +35,7 @@ type rangeOwner struct {
 
 type rangeOutcome struct {
 	owner     *rangeOwner
+	digest    [sha256.Size]byte
 	partial   bool
 	preempted bool
 	rangeWork
@@ -118,27 +123,57 @@ func (p *rangePlan) failed(j *job, out rangeOutcome) *fetch.Failure {
 	return nil
 }
 
+// Range writes are sequential within each owner and aligned to chunk
+// boundaries. Hash the exact bytes accepted by WriteAt without rereading disk.
+type chunkWriter struct {
+	file *os.File
+	h    hash.Hash
+}
+
+func (w chunkWriter) WriteAt(p []byte, off int64) (int, error) {
+	n, err := w.file.WriteAt(p, off)
+	if err != nil || n != len(p) {
+		return n, err
+	}
+	if written, err := w.h.Write(p); err != nil {
+		return n, err
+	} else if written != n {
+		return n, io.ErrShortWrite
+	}
+	return n, nil
+}
+
+func (w chunkWriter) finish() (sum [sha256.Size]byte) {
+	w.h.Sum(sum[:0])
+	w.h.Reset()
+	return sum
+}
+
 func (e *Engine) downloadRange(ctx context.Context, id, origin string, source ipc.Source,
 	file *os.File, result probe.Result, work rangeWork, owner *rangeOwner, results chan<- rangeOutcome) {
 	start, _ := fetch.Bounds(work.index, result.Size)
 	end := start + owner.length - 1
-	out := rangeOutcome{owner: owner, rangeWork: work, bytes: owner.length, failure: fetch.Fault("IO")}
+	out := rangeOutcome{owner: owner, rangeWork: work, bytes: owner.length, failure: &fetch.Failure{Code: "RETRY_EXHAUSTED", Canceled: true}}
 	e.slots.do(ctx, id, origin, func() {
 		began := time.Now()
 		owner.began.Store(&began)
 		validators := fetch.Validators{ETag: result.ETag, LastModified: result.LastModified, FinalURL: result.FinalURL}
-		out.latency, out.failure = fetch.RangeProgress(ctx, e.client, source, file, start, end, result.Size, validators, func(n int64) {
+		writer := chunkWriter{file, sha256.New()}
+		out.latency, out.failure = fetch.RangeProgress(ctx, e.client, source, writer, start, end, result.Size, validators, func(n int64) {
 			owner.written.Store(n)
 			// Hold the last unit back until the response ends at exactly the
 			// requested byte. Earlier chunks are immutable even on disconnect.
 			if n%fetch.ChunkSize == 0 && n < out.bytes {
 				unit := out.rangeWork
 				unit.chunks = 1
-				results <- rangeOutcome{owner: owner, partial: true, rangeWork: unit}
+				results <- rangeOutcome{owner: owner, partial: true, rangeWork: unit, digest: writer.finish()}
 				out.index++
 				out.chunks--
 			}
 		})
+		if out.failure == nil {
+			out.digest = writer.finish()
+		}
 		out.preempted = out.failure != nil && out.failure.Canceled && context.Cause(ctx) == errPreempted
 		out.elapsed = time.Since(began)
 		if !out.preempted {
@@ -202,6 +237,18 @@ func (p *rangePlan) wait(ctx context.Context, active map[*rangeOwner]bool, deadl
 	case out = <-results:
 		return out, false
 	}
+}
+
+// Caller holds j.mu. Recompute the contiguous boundary from durable bits
+// before letting the verifier use the state from the previous descriptor.
+func resumeBatch(ctx context.Context, file io.ReaderAt, j *job, saved verify.HashState) rangeBatch {
+	var b rangeBatch
+	for j.record.Has(b.prefix) {
+		b.prefix++
+	}
+	end := min(b.prefix*fetch.ChunkSize, j.record.Size)
+	b.pipeline = verify.ResumeHash(ctx, file, j.record.Spec.ExpectedHash, saved, end)
+	return b
 }
 
 func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origin string, part *partLease,
@@ -271,7 +318,7 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 					break
 				}
 				if err := e.backoff(ctx, part, until); err != nil {
-					failure = fetch.Fault("IO")
+					failure = fetch.LocalError(err)
 					break
 				}
 				if part.pipeline != nil {
@@ -279,11 +326,15 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 				}
 				file = part.file
 				// Finish runs after the range workers have been canceled.
-				part.pipeline = verify.StartHash(parent, file, j.record.Spec.ExpectedHash)
-				batch = rangeBatch{pipeline: part.pipeline}
 				j.mu.Lock()
-				batch.advance(j)
+				if j.record.Generation != generation {
+					j.mu.Unlock()
+					failure = fetch.Fault("SOURCE_CHANGED")
+					break
+				}
+				batch = resumeBatch(parent, file, j, part.saved)
 				j.mu.Unlock()
+				part.pipeline, part.saved = batch.pipeline, verify.HashState{}
 				continue
 			}
 		}
@@ -302,7 +353,7 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 		current := j.record.Generation == generation
 		j.mu.Unlock()
 		if !current {
-			batch.indices = nil
+			batch.chunks = nil
 			failure = fetch.Fault("SOURCE_CHANGED")
 			continue
 		}
@@ -313,20 +364,24 @@ func (e *Engine) ranges(parent context.Context, j *job, source ipc.Source, origi
 			} else {
 				plan.window.observe(out.bytes, out.elapsed, out.latency)
 			}
-			if err := e.stage(j, file, &batch, out.rangeWork); err != nil {
+			if err := e.stage(j, file, &batch, checkpoint.Chunk{Index: out.index, SHA256: out.digest}); err != nil {
 				failure = err
 			}
 		case out.failure.Code == "RANGE_INVALID" || out.failure.Code == "SOURCE_CHANGED":
 			// Structural errors invalidate the response even if another worker
 			// has already triggered cancellation. Never retry with this hash.
 			if err := e.rollback(j, &batch, out.owner.units); err != nil {
-				failure = fetch.Fault("IO")
-			} else if failure == nil || out.failure.Code == "SOURCE_CHANGED" && failure.Code != "IO" {
+				failure = fetch.LocalError(err)
+			} else if failure == nil || failure.CanFailover() && !out.failure.CanFailover() {
 				failure = out.failure
 			}
 		case ctx.Err() != nil:
-			// Only complete units survive cancellation.
-		case part.rotate && out.failure.Retry && !out.preempted:
+			// A worker can still report a real disk or authorization failure
+			// while draining after a different worker requested rotation.
+			if failure.CanFailover() && !out.failure.Canceled && !out.failure.CanFailover() {
+				failure = out.failure
+			}
+		case part.rotate && out.failure.CanFailover() && !out.preempted:
 			failure = out.failure
 		case out.preempted:
 			// Cancellation is not a network retry. Only the drained suffix is

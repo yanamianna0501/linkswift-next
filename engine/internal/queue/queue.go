@@ -19,6 +19,7 @@ import (
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
 	"github.com/linkswift/linkswift-next/engine/internal/policy"
 	"github.com/linkswift/linkswift-next/engine/internal/reveal"
+	"github.com/linkswift/linkswift-next/engine/internal/verify"
 )
 
 const (
@@ -38,12 +39,14 @@ type Engine struct {
 	historyErr      error
 	pruneMu         sync.Mutex
 	syncPublication func(string, string, bool) error
+	saveConfig      func(ipc.EngineConfig) error
 	save            func(*checkpoint.Record, *os.File) error
 	mu              sync.Mutex
 	ctx             context.Context
 	cancel          context.CancelFunc
 	wg              sync.WaitGroup
 	client          *http.Client
+	access          policy.Access
 	configMu        sync.Mutex
 	config          ipc.EngineConfig
 	version         string
@@ -55,12 +58,14 @@ type Engine struct {
 	linkFile        func(string, string) error
 	jobs            map[string]*job
 	sessions        map[*Session]struct{}
+
+	stateRoot, stagingRoot protectedDir
 }
 
 type runResult struct {
 	done     chan struct{}
 	snapshot ipc.Snapshot
-	code     string
+	err      error
 }
 
 type job struct {
@@ -96,11 +101,31 @@ func OpenContext(parent context.Context, stateDir, downloadDir string) (*Engine,
 }
 
 func OpenVersion(parent context.Context, stateDir, downloadDir, version string) (*Engine, error) {
-	store, err := checkpoint.Open(stateDir)
+	return OpenWithAccess(parent, stateDir, downloadDir, version, policy.Access{})
+}
+
+func OpenWithAccess(parent context.Context, stateDir, downloadDir, version string, access policy.Access) (*Engine, error) {
+	stateDir, err := filepath.Abs(stateDir)
 	if err != nil {
 		return nil, err
 	}
-	e, err := open(parent, store, stateDir, downloadDir)
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		return nil, err
+	}
+	state, err := protectDir(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	if inStaging(state.path) {
+		return nil, errReserved
+	}
+	// Pin the store to the resolved path too, so retargeting a CLI symlink
+	// cannot redirect later checkpoint or config writes.
+	store, err := checkpoint.Open(state.path)
+	if err != nil {
+		return nil, err
+	}
+	e, err := open(parent, store, state, downloadDir, access)
 	if err != nil {
 		store.Close()
 	} else {
@@ -109,22 +134,10 @@ func OpenVersion(parent context.Context, stateDir, downloadDir, version string) 
 	return e, err
 }
 
-func open(parent context.Context, store *checkpoint.Store, state, output string) (*Engine, error) {
-	absolute, err := filepath.Abs(state)
-	if err != nil {
-		return nil, err
-	}
-	canonical, err := filepath.EvalSymlinks(absolute)
-	if err != nil {
-		return nil, err
-	}
+func open(parent context.Context, store *checkpoint.Store, state protectedDir, output string, access policy.Access) (*Engine, error) {
 	// Keep independent state roots isolated when they share a Downloads folder.
-	key := sha256.Sum256([]byte(canonical))
-	output, err = filepath.Abs(output)
-	if err != nil {
-		return nil, err
-	}
-	output, err = resolveSaveDir(output)
+	key := sha256.Sum256([]byte(state.path))
+	output, err := filepath.Abs(output)
 	if err != nil {
 		return nil, err
 	}
@@ -134,10 +147,18 @@ func open(parent context.Context, store *checkpoint.Store, state, output string)
 		return nil, err
 	}
 	e := &Engine{
+		stateRoot: state, access: access,
 		unavailable: unavailable, pending: make(map[string]chan struct{}), files: make(chan struct{}, maxGlobalLimit),
-		syncPublication: syncPublication, save: store.Save,
-		client: policy.Client(), slots: newScheduler(), store: store, output: output,
+		syncPublication: syncPublication, save: store.Save, saveConfig: store.SaveConfig,
+		client: access.Client(), slots: newScheduler(), store: store,
 		stateKey: hex.EncodeToString(key[:16]), jobs: make(map[string]*job), sessions: make(map[*Session]struct{}),
+	}
+	if err := e.checkDestination(output); err != nil {
+		return nil, err
+	}
+	e.output, err = resolveSaveDir(output)
+	if err != nil {
+		return nil, err
 	}
 	e.config, err = store.LoadConfig()
 	if err != nil {
@@ -147,7 +168,11 @@ func open(parent context.Context, store *checkpoint.Store, state, output string)
 		return nil, err
 	}
 	e.slots.configure(policy.Preset(e.config.ConcurrencyPreset))
-	if _, err := e.stagingDir(output, true); err != nil {
+	if _, err := e.stagingDir(e.output, true); err != nil {
+		return nil, err
+	}
+	e.stagingRoot, err = protectDir(filepath.Join(e.output, partsDirectory))
+	if err != nil {
 		return nil, err
 	}
 	e.ctx, e.cancel = context.WithCancel(parent)
@@ -188,6 +213,9 @@ func (e *Engine) recover(r checkpoint.Record) error {
 		// Legacy checkpoints used the host download directory for staging and publishing.
 		recovered.SaveDir = e.output
 	}
+	if err := e.checkSpec(recovered.SaveDir, recovered.Spec); err != nil {
+		return err
+	}
 	if _, err := checkedSubdirs(recovered.SaveDir, nil, false); err != nil {
 		return err
 	}
@@ -209,7 +237,7 @@ func (e *Engine) recover(r checkpoint.Record) error {
 		recovered.Phase, recovered.Error = "needs_source", ""
 	}
 	if recovered.Published {
-		recovered.Bitmap = nil
+		recovered.ClearChunks()
 	} else {
 		recovered.PublishName, recovered.Digest = "", ""
 	}
@@ -218,7 +246,7 @@ func (e *Engine) recover(r checkpoint.Record) error {
 		if err := e.removePart(&recovered); err != nil {
 			return err
 		}
-		recovered.Bitmap = nil
+		recovered.ClearChunks()
 	}
 	// An unchanged record has no new observable sequence until its first RPC.
 	seq := recovered.SequenceEnd
@@ -381,29 +409,29 @@ func (j *job) disk(fn func() error) error {
 
 // persist is called with j.mu held and a private record. Bitmap slices are
 // immutable once installed. Store.Save syncs part before publishing any bits.
-func (e *Engine) persist(j *job, r *checkpoint.Record, part *os.File, indices ...int64) error {
+func (e *Engine) persist(j *job, r *checkpoint.Record, part *os.File, chunks ...checkpoint.Chunk) error {
 	if j.seq == r.SequenceEnd {
 		if err := reserve(r); err != nil {
 			return err
 		}
 	}
 	return j.disk(func() error {
-		if len(indices) != 0 {
-			*r = r.WithChunks(indices)
+		if len(chunks) != 0 {
+			*r = r.WithChunks(chunks)
 		}
 		return e.save(r, part)
 	})
 }
 
-func (e *Engine) observe(j *job) error {
+func (e *Engine) observe(j *job) string {
 	r := j.record
 	if err := e.persist(j, &r, nil); err != nil {
-		return err
+		return fetch.LocalError(err).Code
 	}
 	j.record.SequenceEnd = r.SequenceEnd
 	j.seq++
 	j.lazySeq, j.unreserved = false, false
-	return nil
+	return ""
 }
 
 func (e *Engine) emit(j *job, force bool) error {
@@ -516,11 +544,13 @@ func (s *Session) HandleContext(ctx context.Context, req ipc.Request) {
 		if req.Op == "set_priority" || j.unreserved || j.lazySeq || j.result == nil && (req.Op == "resume" || req.Op == "pause" || req.Op == "cancel") {
 			j.waitWriter()
 		}
-		switch {
-		case j.pruned:
+		if j.pruned {
 			code = "NOT_FOUND"
-		case j.unreserved && e.observe(j) != nil:
-			code = "IO"
+		} else if j.unreserved {
+			code = e.observe(j)
+		}
+		switch {
+		case code != "":
 		case req.Op == "set_priority":
 			code = e.setPriority(j, req.Priority)
 		case req.Op == "reveal_in_folder":
@@ -545,9 +575,10 @@ func (s *Session) HandleContext(ctx context.Context, req ipc.Request) {
 		if code == "" && reply.Snapshot == nil && req.Op != "chunks" && req.Op != "reveal_in_folder" {
 			// A mutation already reserved its sequence with the transition.
 			// Pure reads reserve once, immediately before exposing the snapshot.
-			if j.lazySeq && e.observe(j) != nil {
-				code = "IO"
-			} else {
+			if j.lazySeq {
+				code = e.observe(j)
+			}
+			if code == "" {
 				snapshot := j.snapshot()
 				reply.Snapshot = &snapshot
 			}
@@ -575,10 +606,10 @@ func (e *Engine) resumeContext(ctx context.Context, j *job, source ipc.Source) s
 	if j.result != nil || (phase != "paused" && phase != "needs_source" && phase != "failed") {
 		return "CONFLICT"
 	}
-	if !ipc.ValidMirrors(source.Mirrors) {
+	if !ipc.ValidMirrors(source.Mirrors) || !verify.Supports(j.record.Spec.ExpectedHash) {
 		return "INVALID"
 	}
-	if _, err := policy.Parse(source.URL); err != nil {
+	if err := e.access.CheckSource(source); err != nil {
 		return "DENIED"
 	}
 	r := j.record
@@ -596,11 +627,11 @@ func (e *Engine) resumeContext(ctx context.Context, j *job, source ipc.Source) s
 			return err
 		})
 		if err != nil {
-			return "IO"
+			return fetch.LocalError(err).Code
 		}
 		if published {
 			if err := e.complete(j); err != nil {
-				return "IO"
+				return fetch.LocalError(err).Code
 			}
 			e.remember(j)
 			return ""
@@ -612,20 +643,20 @@ func (e *Engine) resumeContext(ctx context.Context, j *job, source ipc.Source) s
 		r.PublishName, r.Digest, r.MovePending = "", "", false
 	}
 	r.Phase, r.Error = "queued", ""
-	if e.transition(j, r, reset) != nil {
-		return "IO"
+	if err := e.transition(j, r, reset); err != nil {
+		return fetch.LocalError(err).Code
 	}
 	e.start(j, source)
 	return ""
 }
 
 func (e *Engine) submit(spec ipc.Spec, source ipc.Source) (*job, string) {
-	if !ipc.ValidMirrors(source.Mirrors) || !spec.ValidOptions() || !ipc.ValidBasename(spec.FileName) ||
+	if !ipc.ValidMirrors(source.Mirrors) || !spec.ValidOptions() || !verify.Supports(spec.ExpectedHash) || !ipc.ValidBasename(spec.FileName) ||
 		(spec.SaveDir != "" && (!ipc.ValidSaveDir(spec.SaveDir) || !filepath.IsAbs(spec.SaveDir))) ||
 		(spec.RelativePath != "" && !ipc.ValidRelativePath(spec.RelativePath)) {
 		return nil, "INVALID"
 	}
-	if _, err := policy.Parse(source.URL); err != nil {
+	if err := e.access.CheckSource(source); err != nil {
 		return nil, "DENIED"
 	}
 	// Serialize only submissions for this ID while creating directories.
@@ -662,17 +693,30 @@ func (e *Engine) submit(spec ipc.Spec, source ipc.Source) (*job, string) {
 	}
 	saveDir := e.output
 	if spec.SaveDir != "" {
+		saveDir = spec.SaveDir
+	}
+	if err := e.checkSpec(saveDir, spec); err != nil {
+		if errors.Is(err, errReserved) {
+			return nil, "DENIED"
+		}
+		return nil, fetch.LocalError(err).Code
+	}
+	if spec.SaveDir != "" {
 		var err error
 		saveDir, err = resolveSaveDir(spec.SaveDir)
 		if err != nil {
-			return nil, "IO"
+			return nil, fetch.LocalError(err).Code
 		}
 	}
-	if _, err := destinationDir(saveDir, spec.RelativePath, true); err != nil {
-		return nil, "IO"
+	dir, err := destinationDir(saveDir, spec.RelativePath, true)
+	if err != nil {
+		return nil, fetch.LocalError(err).Code
+	}
+	if err := e.checkTarget(dir, spec.FileName); err != nil {
+		return nil, "DENIED"
 	}
 	if _, err := e.stagingDir(saveDir, true); err != nil {
-		return nil, "IO"
+		return nil, fetch.LocalError(err).Code
 	}
 	size := int64(-1)
 	if spec.ExpectedBytes != nil {
@@ -682,7 +726,7 @@ func (e *Engine) submit(spec ipc.Spec, source ipc.Source) (*job, string) {
 		Spec: spec, Priority: spec.Priority, SaveDir: saveDir, Phase: "queued", Mode: "unknown", Size: size, SequenceEnd: sequenceBlock,
 	}, 1)
 	if err := e.save(&j.record, nil); err != nil {
-		return nil, "IO"
+		return nil, fetch.LocalError(err).Code
 	}
 	j.mu.Lock()
 	e.mu.Lock()
@@ -707,7 +751,7 @@ func (e *Engine) control(j *job, operation string) (*ipc.Snapshot, string) {
 	run := j.result
 	if run == nil {
 		if err := e.stopJob(j, next); err != nil {
-			return nil, "IO"
+			return nil, fetch.LocalError(err).Code
 		}
 		e.remember(j)
 		return nil, ""
@@ -730,8 +774,8 @@ func (e *Engine) control(j *job, operation string) (*ipc.Snapshot, string) {
 		j.mu.Unlock()
 	}
 	j.mu.Lock()
-	if run.code != "" {
-		return nil, run.code
+	if run.err != nil {
+		return nil, fetch.LocalError(run.err).Code
 	}
 	return &run.snapshot, ""
 }
@@ -760,7 +804,7 @@ func (e *Engine) discard(j *job, phase, code string) error {
 	j.record = r
 	j.resetProgress()
 	if cleanupErr != nil {
-		return errors.Join(cleanupErr, e.phase(j, "failed", "IO"))
+		return errors.Join(cleanupErr, e.phase(j, "failed", fetch.LocalError(cleanupErr).Code))
 	}
 	return e.emit(j, true)
 }
@@ -769,7 +813,7 @@ func clearRecord(r *checkpoint.Record) {
 	r.ETag, r.Digest, r.PublishName = "", "", ""
 	r.MovePending = false
 	r.LastModified, r.ResourceKey = "", ""
-	r.Bitmap = nil
+	r.ClearChunks()
 }
 
 func (j *job) resetProgress() {

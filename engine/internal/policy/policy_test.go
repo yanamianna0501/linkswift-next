@@ -40,7 +40,7 @@ func TestRedirectCredentialsNeverReturnAfterCrossingOrigin(t *testing.T) {
 
 	primaryURL = primary
 	close(ready)
-	client := Client()
+	client := Access{AllowLoopback: true}.Client()
 	client.Transport.(*originTransport).base.DialContext = network.DialContext
 	defer client.CloseIdleConnections()
 	req, err := Request(context.Background(), ipc.Source{
@@ -80,7 +80,7 @@ func TestRedirectLimitAndDestination(t *testing.T) {
 				http.Redirect(w, r, target, http.StatusFound)
 			}))
 
-			c := Client()
+			c := Access{AllowLoopback: true}.Client()
 			c.Transport.(*originTransport).base.DialContext = network.DialContext
 			defer c.CloseIdleConnections()
 			res, err := c.Get(s)
@@ -115,7 +115,7 @@ func TestIdleTimeoutResetsOnBodyProgress(t *testing.T) {
 		}
 		<-r.Context().Done()
 	}))
-	client := ClientWithIdleTimeout(200 * time.Millisecond)
+	client := Access{AllowLoopback: true}.client(200 * time.Millisecond)
 	client.Timeout = 3 * time.Second
 	transport := client.Transport.(*originTransport)
 	transport.base.DialContext = network.DialContext

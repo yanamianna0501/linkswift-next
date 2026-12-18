@@ -46,7 +46,7 @@ func TestRangeBatchPublishesOnlyDurableChunksInOrder(t *testing.T) {
 	}
 	for _, idx := range []int64{2, 1} {
 		j.inFlight[idx] = true
-		b.add(rangeWork{index: idx, chunks: 1})
+		b.add(checkpoint.Chunk{Index: idx, SHA256: sha256.Sum256(data[idx*fetch.ChunkSize : min((idx+1)*fetch.ChunkSize, r.Size)])})
 	}
 	if j.snapshot().CommittedBytes != 0 || j.record.Has(2) || b.deadline.IsZero() {
 		t.Fatal("progress was visible before the checkpoint")
@@ -58,7 +58,7 @@ func TestRangeBatchPublishesOnlyDurableChunksInOrder(t *testing.T) {
 	if _, err := f.WriteAt(data[:fetch.ChunkSize], 0); err != nil {
 		t.Fatal(err)
 	}
-	b.add(rangeWork{index: 0, chunks: 1})
+	b.add(checkpoint.Chunk{Index: 0, SHA256: sha256.Sum256(data[:fetch.ChunkSize])})
 	if failure := e.flush(j, f, &b); failure != nil || b.prefix != 3 || j.bytes != r.Size {
 		t.Fatal("failed to bridge the gap", failure, b.prefix, j.bytes)
 	}
@@ -75,14 +75,15 @@ func TestRangeBatchRollsBackOnSaveFailure(t *testing.T) {
 	j := newJob(r, r.SequenceEnd)
 	j.recount()
 	b := rangeBatch{}
-	b.add(rangeWork{index: 0, chunks: 2})
-	b.add(rangeWork{index: 3, chunks: 1})
+	b.add(checkpoint.Chunk{Index: 0})
+	b.add(checkpoint.Chunk{Index: 1})
+	b.add(checkpoint.Chunk{Index: 3})
 	e.save = func(*checkpoint.Record, *os.File) error { return errors.New("disk full") }
 	if failure := e.flush(j, nil, &b); failure == nil || failure.Code != "IO" {
 		t.Fatal("ignored failed checkpoint")
 	}
 	if j.bytes != fetch.ChunkSize || j.committed != 1 || j.record.SequenceEnd != r.SequenceEnd ||
-		!bytes.Equal(j.record.Bitmap, []byte{4}) || b.prefix != 0 || len(b.indices) != 0 {
+		!bytes.Equal(j.record.Bitmap, []byte{4}) || b.prefix != 0 || len(b.chunks) != 0 {
 		t.Fatal("failed batch was partially visible", j.record, j.snapshot())
 	}
 }

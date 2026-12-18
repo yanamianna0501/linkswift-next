@@ -2,12 +2,15 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -59,7 +62,7 @@ func TestResumeIdentity(t *testing.T) {
 			r.ResourceKey = resourceKey(r.Spec, original)
 			r.LastModified = "then"
 			r.ETag = tc.tag
-			r.Mark(0)
+			r = r.WithChunks([]checkpoint.Chunk{{Index: 0, SHA256: sha256.Sum256([]byte{0})}})
 			if tc.checksum {
 				digest := testDigest
 				r.Spec.ExpectedSHA256 = &digest
@@ -237,7 +240,7 @@ func TestIndependentJobsAndFileLimit(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if failure := e.probeAndTransfer(ctx, other, ipc.Source{}, ""); failure != nil {
+	if failure := e.probeAndTransfer(ctx, other, ipc.Source{}, "", nil); failure != nil {
 		t.Fatal(failure)
 	}
 	part, err := e.partPath(&other.record, false)
@@ -365,7 +368,9 @@ func TestSignedResumeThroughPublication(t *testing.T) {
 	if _, err := f.WriteAt([]byte("first"), 0); err != nil {
 		t.Fatal(err)
 	}
-	r.Mark(0)
+	data := make([]byte, fetch.ChunkSize)
+	copy(data, "first")
+	r = r.WithChunks([]checkpoint.Chunk{{Index: 0, SHA256: sha256.Sum256(data)}})
 	if err := first.store.Save(&r, f); err != nil {
 		t.Fatal(err)
 	}
@@ -410,7 +415,7 @@ func TestSignedResumeThroughPublication(t *testing.T) {
 	if run.snapshot.Phase != "completed" || run.snapshot.CommittedBytes != ipc.UInt(r.Size) {
 		t.Fatal(run.snapshot)
 	}
-	data, err := os.ReadFile(filepath.Join(output, r.Spec.FileName))
+	data, err = os.ReadFile(filepath.Join(output, r.Spec.FileName))
 	if err != nil || int64(len(data)) != r.Size || string(data[:5]) != "first" || data[len(data)-1] != '!' {
 		t.Fatal("published data mismatch", err)
 	}
@@ -729,5 +734,214 @@ func TestPrepareKeepsResetPrivateUntilSave(t *testing.T) {
 	records, err := e.store.Load()
 	if err != nil || len(records) != 1 || records[0].Generation != j.record.Generation || records[0].Has(0) {
 		t.Fatal("invalid reset checkpoint", err, records)
+	}
+}
+
+func TestSparsePreflightOnlyCreditsVerifiedBytes(t *testing.T) {
+	e := testEngine(t)
+	file, err := os.CreateTemp(e.output, "part")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	r := paused(testID, e.output)
+	r.Size = 8 * fetch.ChunkSize
+	r.ResourceKey = resourceKey(r.Spec, "https://a.test/")
+	data := make([]byte, fetch.ChunkSize)
+	data[0] = 42
+	if err := file.Truncate(r.Size); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt(data, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(data)
+	r = r.WithChunks([]checkpoint.Chunk{{Index: 0, SHA256: digest}, {Index: 1, SHA256: digest}})
+	j := newJob(r, 1)
+	j.recount()
+	result := probe.Result{Mode: "range", Size: r.Size, ETag: r.ETag}
+	original := availableBytes
+	defer func() { availableBytes = original }()
+	const margin = 4 << 20
+	free := uint64(r.Size - fetch.ChunkSize + margin - 1)
+	availableBytes = func(dir string) (uint64, error) {
+		if dir != filepath.Dir(file.Name()) {
+			t.Errorf("wrong volume: %s", dir)
+		}
+		return free, nil
+	}
+	if f := e.prepare(t.Context(), j, file, result, r.ResourceKey); f == nil || f.Code != "DISK_FULL" {
+		t.Fatal("credited unverified bytes", f)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credit := allocatedBytes(info, fetch.ChunkSize)
+	if credit < 0 || credit > fetch.ChunkSize {
+		t.Fatal("invalid credit", credit)
+	}
+	free = uint64(r.Size - credit + margin)
+	if f := e.prepare(t.Context(), j, file, result, r.ResourceKey); f != nil || j.bytes != fetch.ChunkSize || j.record.Has(1) {
+		t.Fatal(f, j.snapshot())
+	}
+}
+
+func TestNoMirrorForLocalOrProtocolFailure(t *testing.T) {
+	for _, tc := range []struct{ mode, code string }{
+		{"checkpoint", "DISK_FULL"}, {"write", "IO"}, {"probe encoding", "RANGE_INVALID"},
+		{"transfer encoding", "RANGE_INVALID"}, {"overlong", "RANGE_INVALID"}, {"auth", "AUTH_EXPIRED"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			e := testEngine(t)
+			e.save = func(r *checkpoint.Record, f *os.File) error {
+				if f != nil {
+					switch tc.mode {
+					case "checkpoint":
+						return &os.PathError{Op: "sync", Err: syscall.ENOSPC}
+					case "write":
+						return syscall.EIO
+					}
+				}
+				return e.store.Save(r, f)
+			}
+			e.client.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host != "primary.test" {
+					t.Error("rotated on terminal failure")
+				}
+				probing := req.Header.Get("If-Range") == ""
+				if !probing && tc.mode == "auth" {
+					return &http.Response{StatusCode: 403, Body: http.NoBody}, nil
+				}
+				res := partialResponse(0, 0, 1, io.NopCloser(strings.NewReader("x")))
+				res.Header.Set("ETag", `"tag"`)
+				if probing && tc.mode == "probe encoding" || !probing && tc.mode == "transfer encoding" {
+					res.Header.Set("Content-Encoding", "gzip")
+				}
+				if !probing && tc.mode == "overlong" {
+					res.ContentLength = -1
+					res.Body = io.NopCloser(strings.NewReader("xx"))
+				}
+				return res, nil
+			})
+			j, code := e.submit(ipc.Spec{JobID: testID, FileName: "result"}, ipc.Source{URL: "https://primary.test/", Mirrors: []string{"https://backup.test/"}})
+			if code != "" {
+				t.Fatal(code)
+			}
+			s := finished(t, j)
+			if s.Error == nil || *s.Error != tc.code || s.CommittedBytes != 0 {
+				t.Fatal(s)
+			}
+		})
+	}
+}
+
+func TestPruneBatchRetainsOnlyFailuresAndNewest(t *testing.T) {
+	state := t.TempDir()
+	e, err := Open(state, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	s := e.NewSession(func(ipc.Envelope) {})
+	defer s.Close()
+	ids := []string{testID, otherID, "73bd5e0d-b095-4afd-a46f-2d284f69c6bc", "73bd5e0d-b095-4afd-a46f-2d284f69c6bd"}
+	for _, id := range ids {
+		r := paused(id, e.output)
+		r.Phase = "canceled"
+		j := newJob(r, 1)
+		e.jobs[id] = j
+		e.remember(j)
+		if id != otherID {
+			if err := e.save(&r, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.Handle(ipc.Request{Op: "subscribe", JobID: id})
+	}
+	path := filepath.Join(state, otherID+".json")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(path, "block")
+	if err := os.WriteFile(child, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	n, err := e.pruneCount(1)
+	if n != 2 || err == nil || len(e.history) != 2 || e.history[0] != otherID || e.history[1] != ids[3] {
+		t.Fatal(n, err, e.history)
+	}
+	for _, id := range ids {
+		_, subscribed := s.jobs[id]
+		want := id == otherID || id == ids[3]
+		if (e.jobs[id] != nil) != want || subscribed != want {
+			t.Fatal("incorrect registry or subscription", id)
+		}
+	}
+	if err := os.Remove(child); err != nil {
+		t.Fatal(err)
+	}
+	if n, err = e.pruneCount(0); n != 2 || err != nil || len(s.jobs) != 0 {
+		t.Fatal(n, err, s.jobs)
+	}
+}
+
+func TestPruneBatchSerializesLazyWritersAndPreservesAppends(t *testing.T) {
+	e := testEngine(t)
+	add := func(id string) *job {
+		r := paused(id, e.output)
+		r.Phase = "canceled"
+		j := newJob(r, r.SequenceEnd)
+		j.lazySeq = true
+		e.mu.Lock()
+		e.jobs[id] = j
+		e.mu.Unlock()
+		e.remember(j)
+		return j
+	}
+	first := add(testID)
+	second := add(otherID)
+	const thirdID = "73bd5e0d-b095-4afd-a46f-2d284f69c6bc"
+	add(thirdID)
+	// Hold the second writer while the first is reserved by the batch.
+	second.mu.Lock()
+	unlock := sync.OnceFunc(second.mu.Unlock)
+	defer unlock()
+	done := make(chan error, 1)
+	go func() { done <- e.PruneHistory(1) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		first.mu.Lock()
+		waiting := first.writing != nil
+		first.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first writer not reserved")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	reply := make(chan ipc.Reply, 1)
+	s := e.NewSession(func(v ipc.Envelope) { reply <- v.(ipc.Reply) })
+	defer s.Close()
+	go s.Handle(ipc.Request{Op: "get", JobID: testID})
+	const newestID = "73bd5e0d-b095-4afd-a46f-2d284f69c6bd"
+	add(newestID)
+	unlock()
+	if err := receive(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if r := receive(t, reply); r.Error != "NOT_FOUND" {
+		t.Fatal("lazy read resurrected checkpoint", r)
+	}
+	if len(e.history) != 1 || e.history[0] != newestID {
+		t.Fatal("lost concurrent completion", e.history)
+	}
+	if records, err := e.store.Load(); err != nil || len(records) != 0 {
+		t.Fatal(records, err)
 	}
 }

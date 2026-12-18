@@ -7,9 +7,12 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/linkswift/linkswift-next/engine/internal/checkpoint"
+	"github.com/linkswift/linkswift-next/engine/internal/fetch"
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
 	"github.com/linkswift/linkswift-next/engine/internal/policy"
 	"github.com/linkswift/linkswift-next/engine/internal/reveal"
+	"github.com/linkswift/linkswift-next/engine/internal/verify"
 )
 
 func (e *Engine) Config() ipc.EngineConfig {
@@ -25,15 +28,25 @@ func (e *Engine) SetConfig(p ipc.EngineConfigPatch) (ipc.EngineConfig, error) {
 	e.configMu.Lock()
 	defer e.configMu.Unlock()
 	c := p.Apply(e.config)
-	if err := e.store.SaveConfig(c); err != nil {
-		return e.config, err
+	saveErr := e.saveConfig(c)
+	if saveErr != nil {
+		if !errors.Is(saveErr, checkpoint.ErrReplaced) {
+			return e.config, saveErr
+		}
+		// The replace succeeded. If readback also fails, the just-written
+		// config is still the last known visible version.
+		if landed, err := e.store.LoadConfig(); err == nil {
+			c = landed
+		} else {
+			saveErr = errors.Join(saveErr, err)
+		}
 	}
 	if err := policy.Configure(e.client, c); err != nil {
-		return e.config, err
+		return e.config, errors.Join(saveErr, err)
 	}
 	e.slots.configure(policy.Preset(c.ConcurrencyPreset))
 	e.config = c
-	return c, nil
+	return c, saveErr
 }
 
 func (e *Engine) command(ctx context.Context, req ipc.Request, reply *ipc.Reply) bool {
@@ -41,7 +54,7 @@ func (e *Engine) command(ctx context.Context, req ipc.Request, reply *ipc.Reply)
 	case "get_info":
 		reply.Info = &ipc.EngineInfo{
 			EngineVersion: e.version, ProtocolVersion: ipc.Version, Platform: runtime.GOOS, Arch: runtime.GOARCH,
-			Capabilities: []string{"get_info", "get_config", "set_config", "reveal_in_folder", "set_priority", "pause_all", "clear_history", "pick_directory", "mirrors", "sha256", "md5", "sha1", "conflictPolicy", "socks5"},
+			Capabilities: append([]string{"get_info", "get_config", "set_config", "reveal_in_folder", "set_priority", "pause_all", "clear_history", "pick_directory", "mirrors", "conflictPolicy", "socks5"}, verify.Algorithms()...),
 			Config:       e.Config(),
 		}
 	case "get_config":
@@ -54,21 +67,21 @@ func (e *Engine) command(ctx context.Context, req ipc.Request, reply *ipc.Reply)
 		}
 		c, err := e.SetConfig(*req.Config)
 		if err != nil {
-			reply.Error = "IO"
+			reply.Error = fetch.LocalError(err).Code
 			break
 		}
 		reply.Config = &c
 	case "pause_all":
 		n, err := e.pauseAll(ctx)
 		if err != nil {
-			reply.Error = "IO"
+			reply.Error = fetch.LocalError(err).Code
 			break
 		}
 		reply.Affected = &n
 	case "clear_history":
 		n, err := e.pruneCount(0)
 		if err != nil {
-			reply.Error = "IO"
+			reply.Error = fetch.LocalError(err).Code
 			break
 		}
 		reply.Cleared = &n
@@ -105,8 +118,8 @@ func (e *Engine) pauseAll(ctx context.Context) (int64, error) {
 		case <-ctx.Done():
 			return n, ctx.Err()
 		case <-run.done:
-			if run.code != "" {
-				return n, errors.New("pause checkpoint failed")
+			if run.err != nil {
+				return n, run.err
 			}
 			if run.snapshot.Phase == "paused" {
 				n++
@@ -123,14 +136,14 @@ func (e *Engine) setPriority(j *job, priority ipc.JobPriority) string {
 	r := j.record
 	r.Priority = priority
 	if err := e.persist(j, &r, nil); err != nil {
-		return "IO"
+		return fetch.LocalError(err).Code
 	}
 	j.record.Priority, j.record.SequenceEnd = priority, r.SequenceEnd
 	if j.result != nil {
 		e.slots.priority(r.Spec.JobID, priority == ipc.High)
 	}
-	if e.emit(j, true) != nil {
-		return "IO"
+	if err := e.emit(j, true); err != nil {
+		return fetch.LocalError(err).Code
 	}
 	return ""
 }
@@ -153,7 +166,7 @@ func (e *Engine) reveal(ctx context.Context, j *job) (*string, string) {
 		return nil, "NOT_FOUND"
 	}
 	if err != nil {
-		return nil, "IO"
+		return nil, fetch.LocalError(err).Code
 	}
 	return &path, ""
 }

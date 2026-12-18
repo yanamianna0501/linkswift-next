@@ -218,3 +218,47 @@ func TestOriginFileAdmissionAndCancellation(t *testing.T) {
 		t.Fatal("stale file reservation")
 	}
 }
+
+func TestCDNCooldownRechecksReadyJobsAndPinnedRoutes(t *testing.T) {
+	s := newScheduler()
+	s.configure(policy.Limits{Global: 1, Job: 1, Origin: 2})
+	const cdn = "https://cdn.example.org:443"
+	const sibling = "https://sibling.example.org:443"
+	defer s.route("pinned", sibling, cdn+"/file?token=secret")()
+	s.route("warm", "known", cdn+"/file")()
+	s.route("different", sibling, "https://other.example.org/file")()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	release := s.acquire(ctx, "first", "entry", nil)
+	started := make(chan time.Time, 4)
+	for job, entry := range map[string]string{"direct": cdn, "pinned": sibling, "fresh": "known", "same": "entry"} {
+		go s.do(ctx, job, entry, func() { started <- time.Now() })
+	}
+	for {
+		s.mu.Lock()
+		n := s.ready.Len()
+		s.mu.Unlock()
+		if n == cap(started) {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("jobs never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	until := s.retryAt("entry", &fetch.Failure{RateLimited: true, EffectiveOrigin: cdn, After: 400 * time.Millisecond}, 1)
+	if shorter := s.retryAt("entry", &fetch.Failure{RateLimited: true, EffectiveOrigin: cdn}, 1); shorter.Before(until) {
+		t.Fatal("deadline shortened")
+	}
+	release()
+	s.do(ctx, "unrelated", sibling, func() {
+		if !time.Now().Before(until) {
+			t.Error("another CDN was blocked")
+		}
+	})
+	for range cap(started) {
+		if receive(t, started).Before(until) {
+			t.Fatal("ready job ignored shared cooldown")
+		}
+	}
+}

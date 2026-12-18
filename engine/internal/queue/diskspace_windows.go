@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"os"
 	"syscall"
 	"unsafe"
 )
@@ -19,3 +20,7 @@ func freeBytes(dir string) (uint64, error) {
 	}
 	return available, nil
 }
+
+// Only grant credit for data read back and verified on the open handle.
+// The logical EOF may include arbitrarily large sparse holes.
+func allocatedBytes(_ os.FileInfo, trusted int64) int64 { return trusted }

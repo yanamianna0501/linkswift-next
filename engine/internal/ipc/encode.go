@@ -46,6 +46,7 @@ func encodeInto(buffer *bytes.Buffer, envelope Envelope) ([]byte, error) {
 		return nil, ErrInvalidEnvelope
 	}
 	encoder := json.NewEncoder(buffer)
+	// Match encodeFrame in TypeScript. U+2028 and U+2029 still cost six bytes each.
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(wire); err != nil {
 		return nil, ErrInvalidEnvelope

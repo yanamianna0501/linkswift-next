@@ -63,9 +63,7 @@ func (e *Engine) start(j *job, source ipc.Source) {
 			stopping = j.stop
 			err = e.stopJob(j, stopping)
 		}
-		if err != nil {
-			run.code = "IO"
-		}
+		run.err = err
 		run.snapshot = j.snapshot()
 		j.result, j.cancel, j.stop = nil, nil, ""
 		e.slots.priority(j.record.Spec.JobID, false)
@@ -84,6 +82,7 @@ func (e *Engine) run(ctx context.Context, j *job, source ipc.Source) *fetch.Fail
 	firstOrigin := origin
 	endpoints := 1 + len(primary.Mirrors)
 	rotations := 0
+	var candidate *verifiedExisting
 	for generation := 0; generation < maxGenerations; {
 		j.lockWriter()
 		if ctx.Err() != nil {
@@ -96,13 +95,24 @@ func (e *Engine) run(ctx context.Context, j *job, source ipc.Source) *fetch.Fail
 		}
 		j.mu.Unlock()
 		if phaseErr != nil {
-			return fetch.Fault("IO")
+			return fetch.LocalError(phaseErr)
 		}
 
-		failure := e.probeAndTransfer(ctx, j, source, origin)
-		if failure != nil && failure.Retry && endpoints > 1 && ctx.Err() == nil {
+		// Verify at most once per run, before any HTTP or staging admission.
+		spec := j.record.Spec
+		if generation == 0 && rotations == 0 && spec.ConflictPolicy == ipc.Skip {
+			candidate = e.verifyExisting(ctx, j)
+			if candidate != nil && (spec.ExpectedBytes != nil || spec.ExpectedHash != nil || spec.ExpectedSHA256 != nil) {
+				if done, f := e.skipExisting(ctx, j, candidate); done {
+					return f
+				}
+				candidate = nil
+			}
+		}
+		failure := e.probeAndTransfer(ctx, j, source, origin, candidate)
+		if failure.CanFailover() && endpoints > 1 && ctx.Err() == nil {
 			rotations++
-			if rotations >= max(fetch.Attempts, endpoints) {
+			if rotations >= max(fetch.Attempts, endpoints) || !failure.Retry && rotations >= endpoints {
 				return failure
 			}
 			// Drain all workers, then probe the replacement before reusing any
@@ -127,31 +137,23 @@ func (e *Engine) run(ctx context.Context, j *job, source ipc.Source) *fetch.Fail
 		err := e.invalidatePart(j)
 		j.mu.Unlock()
 		if err != nil {
-			return fetch.Fault("IO")
+			return fetch.LocalError(err)
 		}
 	}
 	return fetch.Fault("SOURCE_CHANGED")
 }
 
-func (e *Engine) probeAndTransfer(ctx context.Context, j *job, source ipc.Source, origin string) *fetch.Failure {
+func (e *Engine) probeAndTransfer(ctx context.Context, j *job, source ipc.Source, origin string, candidate *verifiedExisting) *fetch.Failure {
 	for attempt := 1; ; attempt++ {
 		release := e.slots.acquire(ctx, j.record.Spec.JobID, origin, e.files)
 		if release == nil {
 			return nil
 		}
 		spec := j.record.Spec
-		if spec.ConflictPolicy == ipc.Skip && (spec.ExpectedBytes != nil || spec.ExpectedHash != nil || spec.ExpectedSHA256 != nil) {
-			size := int64(-1)
-			if spec.ExpectedBytes != nil {
-				size = int64(*spec.ExpectedBytes)
-			}
-			if done, f := e.skipExisting(ctx, j, size); done {
-				release()
-				e.slots.releaseFile(e.files, origin)
-				return f
-			}
-		}
 		result, f := probe.Get(ctx, e.client, source, spec.ExpectedBytes)
+		if f == nil {
+			defer e.slots.route(spec.JobID, origin, result.FinalURL)()
+		}
 		until := e.slots.retryAt(origin, f, attempt)
 		if result.Body == nil {
 			release()
@@ -167,6 +169,12 @@ func (e *Engine) probeAndTransfer(ctx context.Context, j *job, source ipc.Source
 			result.Body = leasedBody{result.Body, closeBody}
 		}
 		if f == nil {
+			if candidate != nil && candidate.info.Size() == result.Size {
+				if done, failure := e.skipExisting(ctx, j, candidate); done {
+					e.slots.releaseFile(e.files, origin)
+					return failure
+				}
+			}
 			return e.transferReserved(ctx, j, source, origin, result)
 		}
 		e.slots.releaseFile(e.files, origin)
@@ -214,7 +222,7 @@ func (e *Engine) retryStream(ctx context.Context, id, origin string, part *partL
 			return f
 		}
 		if err := e.backoff(ctx, part, until); err != nil {
-			return fetch.Fault("IO")
+			return fetch.LocalError(err)
 		}
 	}
 }
@@ -226,6 +234,7 @@ type partLease struct {
 	dir, path  string
 	id, origin string
 	pipeline   *verify.Pipeline
+	saved      verify.HashState
 	held       bool
 	changed    bool
 	rotate     bool
@@ -238,13 +247,15 @@ func (e *Engine) backoff(ctx context.Context, p *partLease, until time.Time) err
 		sleepUntil(ctx, until)
 		return ctx.Err()
 	}
-	if p.pipeline != nil {
-		p.pipeline.Close()
-		p.pipeline = nil
-	}
+	// Include any change during the final prefix read in the identity check.
 	info, err := p.file.Stat()
 	if err != nil {
 		return err
+	}
+	var saved verify.HashState
+	if p.pipeline != nil {
+		saved = p.pipeline.Suspend()
+		p.pipeline = nil
 	}
 	if err := p.file.Close(); err != nil {
 		return err
@@ -271,6 +282,9 @@ func (e *Engine) backoff(ctx context.Context, p *partLease, until time.Time) err
 	p.file = file
 	err = checkPrivateFile(info, file)
 	p.changed = err != nil
+	if err == nil {
+		p.saved = saved
+	}
 	return err
 }
 
@@ -355,7 +369,7 @@ func (e *Engine) invalidatePart(j *job) error {
 func (e *Engine) prepare(ctx context.Context, j *job, file *os.File, result probe.Result, key string) *fetch.Failure {
 	info, err := file.Stat()
 	if err != nil {
-		return fetch.Fault("IO")
+		return fetch.LocalError(err)
 	}
 	j.lockWriter()
 	defer j.mu.Unlock()
@@ -368,15 +382,35 @@ func (e *Engine) prepare(ctx context.Context, j *job, file *os.File, result prob
 		fetch.EntityTag(result.ETag) && result.ETag == j.record.ETag &&
 		result.Size == j.record.Size && info.Size() == result.Size
 	r := j.record
+	// Only verified data in the same open staging file earns disk credit.
+	// A fresh part was checked before openPart could replace an old inode.
+	if len(r.Bitmap) != 0 {
+		if err := j.disk(func() error {
+			var trusted int64
+			if resume {
+				var err error
+				r, trusted, err = r.Verified(ctx, file)
+				if err != nil {
+					return err
+				}
+				if err := checkPrivateFile(info, file); err != nil {
+					return err
+				}
+			}
+			return checkSpace(file.Name(), result.Size, allocatedBytes(info, trusted))
+		}); err != nil {
+			return fetch.LocalError(err)
+		}
+	}
 	var tombstone *checkpoint.Record
 	// Keep the previous snapshot visible throughout preparation. If a
 	// truncate or the final save fails, install only the durable reset.
-	preparationFailed := func() *fetch.Failure {
+	preparationFailed := func(err error) *fetch.Failure {
 		if tombstone != nil {
 			j.record = *tombstone
 			j.resetProgress()
 		}
-		return fetch.Fault("IO")
+		return fetch.LocalError(err)
 	}
 	if !resume {
 		// Commit a tombstone first if an older bitmap could otherwise be
@@ -386,7 +420,7 @@ func (e *Engine) prepare(ctx context.Context, j *job, file *os.File, result prob
 			clearRecord(&r)
 			r.Mode, r.Size, r.Phase, r.Error = "unknown", -1, "probing", ""
 			if err := e.persist(j, &r, nil); err != nil {
-				return fetch.Fault("IO")
+				return fetch.LocalError(err)
 			}
 			reset := r
 			tombstone = &reset
@@ -398,7 +432,7 @@ func (e *Engine) prepare(ctx context.Context, j *job, file *os.File, result prob
 			length = result.Size
 		}
 		if err := j.disk(func() error { return file.Truncate(length) }); err != nil {
-			return preparationFailed()
+			return preparationFailed(err)
 		}
 	}
 	r.Mode, r.Size, r.Phase, r.Error = result.Mode, result.Size, "downloading", ""
@@ -410,18 +444,15 @@ func (e *Engine) prepare(ctx context.Context, j *job, file *os.File, result prob
 		r.LastModified = result.LastModified
 	}
 	if err := e.persist(j, &r, nil); err != nil {
-		return preparationFailed()
+		return preparationFailed(err)
 	}
 	j.record = r
-	if !resume {
-		j.discardPart = false
-		j.resetProgress()
-	} else {
-		j.resetAttempts()
-	}
+	j.discardPart = false
+	j.resetProgress()
+	j.recount()
 	j.baseline, j.began = j.bytes, time.Now()
 	if err := e.emit(j, true); err != nil {
-		return fetch.Fault("IO")
+		return fetch.LocalError(err)
 	}
 	return nil
 }
@@ -447,35 +478,35 @@ func (e *Engine) transferReserved(ctx context.Context, j *job, source ipc.Source
 	if ctx.Err() != nil {
 		return nil
 	}
-	spec := j.record.Spec
-	if spec.ConflictPolicy == ipc.Skip && spec.ExpectedBytes == nil && spec.ExpectedSHA256 == nil && spec.ExpectedHash == nil && result.Size >= 0 {
-		if done, f := e.skipExisting(ctx, j, result.Size); done {
-			return f
-		}
-	}
 	part, err := e.partPath(&j.record, true)
 	if err != nil {
-		return fetch.Fault("IO")
+		return fetch.LocalError(err)
 	}
-	if failure := checkSpace(part, result.Size); failure != nil {
-		return failure
-	}
-	file, err := openPart(j.record.SaveDir, part, len(j.record.Bitmap) > 0)
-	if errors.Is(err, errSharedPart) || errors.Is(err, fs.ErrNotExist) {
-		j.lockWriter()
-		err = e.invalidatePart(j)
-		j.mu.Unlock()
-		if err == nil {
-			file, err = openPart(j.record.SaveDir, part, false)
+	var file *os.File
+	if len(j.record.Bitmap) != 0 {
+		file, err = openPart(j.record.SaveDir, part, true)
+		if errors.Is(err, errSharedPart) || errors.Is(err, fs.ErrNotExist) {
+			j.lockWriter()
+			err = e.invalidatePart(j)
+			j.mu.Unlock()
+		}
+		if err != nil {
+			return fetch.LocalError(err)
 		}
 	}
-	if err != nil {
-		return fetch.Fault("IO")
+	if file == nil {
+		if err := checkSpace(part, result.Size, 0); err != nil {
+			return fetch.LocalError(err)
+		}
+		file, err = openPart(j.record.SaveDir, part, false)
+		if err != nil {
+			return fetch.LocalError(err)
+		}
 	}
 	lease.file, lease.path = file, part
 	if len(j.record.Bitmap) == 0 {
 		if err := checkpoint.SyncDir(filepath.Dir(part)); err != nil {
-			return fetch.Fault("IO")
+			return fetch.LocalError(err)
 		}
 	}
 	finalURL := result.FinalURL
@@ -503,7 +534,7 @@ func (e *Engine) transferReserved(ctx context.Context, j *job, source ipc.Source
 	// Nonempty ranges have already synced every write before marking it.
 	if result.Mode != "range" || size == 0 {
 		if err := file.Sync(); err != nil {
-			return fetch.Fault("IO")
+			return fetch.LocalError(err)
 		}
 	}
 	before, err := file.Stat()
@@ -516,7 +547,7 @@ func (e *Engine) transferReserved(ctx context.Context, j *job, source ipc.Source
 	phaseErr := e.transition(j, r, false)
 	j.mu.Unlock()
 	if phaseErr != nil {
-		return fetch.Fault("IO")
+		return fetch.LocalError(phaseErr)
 	}
 	// The file slot bounds the lifetime of the reader independently of HTTP
 	// scheduling. Only the remaining contiguous tail needs hashing here.
@@ -528,7 +559,7 @@ func (e *Engine) transferReserved(ctx context.Context, j *job, source ipc.Source
 		return fetch.Fault("HASH_MISMATCH")
 	}
 	if err != nil {
-		return fetch.Fault("IO")
+		return fetch.LocalError(err)
 	}
 	if checkPrivateFile(before, file) != nil {
 		lease.changed = true
@@ -586,7 +617,7 @@ func (e *Engine) stream(ctx context.Context, j *job, source ipc.Source, origin s
 			pipeline = nil
 		}
 		if emitErr != nil {
-			return fetch.Fault("IO")
+			return fetch.LocalError(emitErr)
 		}
 		return failure
 	})
@@ -604,24 +635,26 @@ func (e *Engine) publishVerified(ctx context.Context, j *job, digest string, fil
 	}
 	part, err := e.partPath(&j.record, false)
 	if err != nil {
-		return fetch.Fault("IO")
+		return fetch.LocalError(err)
 	}
 	dir, err := destinationDir(j.record.SaveDir, j.record.Spec.RelativePath, true)
 	if err != nil {
-		return fetch.Fault("IO")
+		return fetch.LocalError(err)
 	}
 	pins, err := pinPublication(j.record.SaveDir, part, dir, verified)
 	if err != nil {
-		return fetch.Fault("IO")
+		return fetch.LocalError(err)
 	}
 	defer pins.close()
 	pins.file = file
 	if err := matchIdentity(verified, file.Stat); err != nil {
-		return fetch.Fault("IO")
+		return fetch.LocalError(err)
 	}
 	// Windows opens the same identity with DELETE access for the rename.
-	if runtime.GOOS == "windows" && file.Close() != nil {
-		return fetch.Fault("IO")
+	if runtime.GOOS == "windows" {
+		if err := file.Close(); err != nil {
+			return fetch.LocalError(err)
+		}
 	}
 	j.lockWriter()
 	defer j.mu.Unlock()
@@ -655,8 +688,11 @@ func (e *Engine) publishVerified(ctx context.Context, j *job, digest string, fil
 		if errors.Is(err, fs.ErrExist) {
 			return fetch.Fault("CONFLICT")
 		}
-		if err != nil || e.persist(j, &intent, nil) != nil {
-			return fetch.Fault("IO")
+		if err == nil {
+			err = e.persist(j, &intent, nil)
+		}
+		if err != nil {
+			return fetch.LocalError(err)
 		}
 		if ctx.Err() != nil || j.stop != "" {
 			// The intent is durable but no link has been attempted. Retain
@@ -679,14 +715,17 @@ func (e *Engine) publishVerified(ctx context.Context, j *job, digest string, fil
 		if errors.Is(err, fs.ErrExist) && intent.Spec.ConflictPolicy != ipc.Overwrite {
 			cleared := intent
 			cleared.Digest, cleared.PublishName, cleared.MovePending = "", "", false
-			if e.persist(j, &cleared, nil) != nil {
-				return fetch.Fault("IO")
+			if err := e.persist(j, &cleared, nil); err != nil {
+				return fetch.LocalError(err)
 			}
 			j.record = cleared
 			continue
 		}
-		if err != nil || e.complete(j) != nil {
-			return fetch.Fault("IO")
+		if err == nil {
+			err = e.complete(j)
+		}
+		if err != nil {
+			return fetch.LocalError(err)
 		}
 		return nil
 	}
@@ -699,7 +738,7 @@ func (e *Engine) complete(j *job) error {
 	r := j.record
 	r.Phase, r.Error, r.Published, r.MovePending = "completed", "", true, false
 	r.FinishedAt = finishTime()
-	r.Bitmap = nil
+	r.ClearChunks()
 	if err := e.persist(j, &r, nil); err != nil {
 		return err
 	}

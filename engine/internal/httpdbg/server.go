@@ -38,9 +38,10 @@ type Server struct {
 	token      string
 	newSession func(func(ipc.Envelope)) Session
 
-	mu      sync.Mutex
-	sockets map[net.Conn]struct{}
-	closed  bool
+	mu                 sync.Mutex
+	sockets            map[net.Conn]struct{}
+	wsTotal, wsPending int
+	closed             bool
 }
 
 // Listen binds the debug server and generates an independent launch token.

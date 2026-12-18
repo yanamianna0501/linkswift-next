@@ -159,7 +159,7 @@ const hashPatterns: Record<HashAlgorithm, RegExp> = {
   sha1: /^[0-9a-f]{40}$/,
 }
 // eslint-disable-next-line no-control-regex -- A source URL cannot contain literal ASCII controls.
-const hostUrlPattern = /^https?:\/\/(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?(?:[/?#][^\\\u0000-\u0020\u007f]*)?$/i
+const hostUrlPattern = /^https?:\/\/([a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?(?:[/?#][^\\\u0000-\u0020\u007f]*)?$/i
 // eslint-disable-next-line no-control-regex -- RFC 9110 permits HTAB but no other ASCII controls.
 const invalidHeaderValue = /[\u0000-\u0008\u000a-\u001f\u007f]/
 const cookieNamePattern = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
@@ -280,9 +280,13 @@ function isNonNegativeNumber(value: unknown): value is number {
 }
 
 function isSourceUrl(value: unknown): value is string {
-  if (typeof value !== 'string' || !hostUrlPattern.test(value) || /%(?![\da-f]{2})/i.test(value)) return false
+  if (typeof value !== 'string' || /%(?![\da-f]{2})/i.test(value)) return false
   try {
-    return value.isWellFormed() && new URL(value).port !== '0'
+    const host = hostUrlPattern.exec(value)?.[1]
+    if (!host || !value.isWellFormed()) return false
+    const parsed = new URL(value)
+    // WHATWG expands legacy IPv4 forms. Compare the original authority first.
+    return parsed.port !== '0' && (!/^\d+\.\d+\.\d+\.\d+$/.test(parsed.hostname) || host === parsed.hostname)
   } catch {
     return false
   }
@@ -519,8 +523,10 @@ function utf8Length(value: string): number {
 
 export function encodeFrame(value: unknown): Uint8Array {
   if (!isEnvelope(value)) throw new TypeError('Invalid protocol envelope')
-  const json = JSON.stringify(value)
-  if (typeof json !== 'string') throw new TypeError('Invalid protocol envelope')
+  const raw = JSON.stringify(value)
+  if (typeof raw !== 'string') throw new TypeError('Invalid protocol envelope')
+  // Go's encoding/json always escapes these separators, even with HTML escaping off.
+  const json = raw.replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029')
   if (json.length > MAX_FRAME_BYTES) throw new RangeError('Invalid frame length')
   const length = utf8Length(json)
   if (length < 1 || length > MAX_FRAME_BYTES) throw new RangeError('Invalid frame length')

@@ -110,7 +110,15 @@ func (p *publication) checkTarget(name string) error {
 
 func (p *publication) commit(ctx context.Context, e *Engine, record *checkpoint.Record, dst string) error {
 	name := filepath.Base(dst)
-	if err := p.checkSource(); err != nil {
+	// Check the actual pinned destination, including collision names. Repeat
+	// after the fallback intent write, which can block on disk.
+	check := func() error {
+		if err := e.checkTarget(filepath.Join(p.dir, p.to), name); err != nil {
+			return err
+		}
+		return p.checkSource()
+	}
+	if err := check(); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -147,7 +155,7 @@ func (p *publication) commit(ctx context.Context, e *Engine, record *checkpoint.
 		return err
 	}
 	*record = intent
-	if err := p.checkSource(); err != nil {
+	if err := check(); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {

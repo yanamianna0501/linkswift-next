@@ -23,6 +23,8 @@ import (
 const websocketGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 const (
+	maxPendingWS   = 8
+	maxTotalWS     = 32
 	wsIdle         = 60 * time.Second
 	wsContinuation = 0
 	wsText         = 1
@@ -72,6 +74,27 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid websocket key", http.StatusBadRequest)
 		return
 	}
+	// Include reservations in both counts before hijacking, even while
+	// another handshake has yet to register its socket for shutdown.
+	s.mu.Lock()
+	if s.closed || s.wsPending >= maxPendingWS || s.wsTotal >= maxTotalWS {
+		s.mu.Unlock()
+		http.Error(w, "websocket capacity reached", http.StatusTooManyRequests)
+		return
+	}
+	s.wsTotal++
+	s.wsPending++
+	s.mu.Unlock()
+	pending := true
+	defer func() {
+		s.mu.Lock()
+		s.wsTotal--
+		if pending {
+			s.wsPending--
+		}
+		s.mu.Unlock()
+	}()
+
 	conn, stream, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		http.Error(w, "websocket upgrade unavailable", http.StatusInternalServerError)
@@ -111,6 +134,10 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		ws.closeForError(closeCode(1008), 1008)
 		return
 	}
+	s.mu.Lock()
+	s.wsPending--
+	pending = false
+	s.mu.Unlock()
 	ws.idle = wsIdle
 	s.subscribe(r.Context(), ws)
 }

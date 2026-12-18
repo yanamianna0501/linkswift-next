@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	globalLimit    = 16
-	jobLimit       = 4
-	maxJobLimit    = 6
-	maxGlobalLimit = 24
+	localVerifyLimit = 2
+	globalLimit      = 16
+	jobLimit         = 4
+	maxJobLimit      = 6
+	maxGlobalLimit   = 24
 )
 
 type attempt struct {
@@ -34,11 +35,14 @@ type readyJob struct {
 // Only runnable jobs rotate through ready. Each blocked group is linked
 // once and promoted when the corresponding resource becomes available.
 type scheduler struct {
+	localVerify                      chan struct{}
 	mu                               sync.Mutex
 	ready, waitingFiles, waitingJobs list.List
 	blocked, waitingOriginFiles      map[string]*list.List
 	fileUsers                        map[string]int
 	cooldown                         map[string]time.Time
+	waitingCooldown                  map[string]*list.List
+	effective, redirects             map[string]string
 	pending                          map[string]*list.Element
 	jobs, origins                    map[string]int
 	active                           int
@@ -50,7 +54,8 @@ type scheduler struct {
 
 func newScheduler() *scheduler {
 	return &scheduler{
-		limits: policy.Preset(""), high: make(map[string]bool), changed: make(chan struct{}),
+		localVerify: make(chan struct{}, localVerifyLimit),
+		limits:      policy.Preset(""), high: make(map[string]bool), changed: make(chan struct{}),
 		pending:            make(map[string]*list.Element),
 		jobs:               make(map[string]int),
 		origins:            make(map[string]int),
@@ -58,6 +63,9 @@ func newScheduler() *scheduler {
 		waitingOriginFiles: make(map[string]*list.List),
 		fileUsers:          make(map[string]int),
 		cooldown:           make(map[string]time.Time),
+		waitingCooldown:    make(map[string]*list.List),
+		effective:          make(map[string]string),
+		redirects:          make(map[string]string),
 	}
 }
 
@@ -146,8 +154,60 @@ func (s *scheduler) unlink(g *readyJob) {
 	}
 }
 
+// A successful probe pins the route for this transfer, even if another
+// job at the same entry is subsequently redirected to a different CDN.
+func (s *scheduler) route(job, entry, finalURL string) func() {
+	u, err := policy.Parse(finalURL)
+	if err != nil {
+		return func() {}
+	}
+	origin, _ := policy.Origin(u)
+	s.mu.Lock()
+	s.effective[job] = origin
+	s.rememberRedirect(entry, origin)
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		delete(s.effective, job)
+		s.mu.Unlock()
+	}
+}
+
+// Keep bounded hints for new probes. Active jobs have their own route.
+func (s *scheduler) rememberRedirect(entry, origin string) {
+	if entry == origin {
+		delete(s.redirects, entry)
+		return
+	}
+	if len(s.redirects) >= 1024 && s.redirects[entry] == "" {
+		for key := range s.redirects {
+			delete(s.redirects, key)
+			break
+		}
+	}
+	s.redirects[entry] = origin
+}
+
+func (s *scheduler) cooling(job, entry string) string {
+	if len(s.cooldown) == 0 {
+		return ""
+	}
+	now := time.Now()
+	if now.Before(s.cooldown[entry]) {
+		return entry
+	}
+	origin := s.effective[job]
+	if origin == "" {
+		origin = s.redirects[entry]
+	}
+	if now.Before(s.cooldown[origin]) {
+		return origin
+	}
+	return ""
+}
+
 func (s *scheduler) saturated(origin string) bool {
-	return origin != "" && (s.origins[origin] >= s.limits.Origin || time.Now().Before(s.cooldown[origin]))
+	return origin != "" && s.origins[origin] >= s.limits.Origin
 }
 
 func (s *scheduler) queue(g *readyJob) {
@@ -155,9 +215,15 @@ func (s *scheduler) queue(g *readyJob) {
 		return
 	}
 	t := g.attempts[0]
+	cooling := s.cooling(g.id, t.origin)
 	switch {
 	case s.jobs[g.id] >= s.limits.Job:
 		g.queue = &s.waitingJobs
+	case cooling != "":
+		if s.waitingCooldown[cooling] == nil {
+			s.waitingCooldown[cooling] = new(list.List)
+		}
+		g.queue = s.waitingCooldown[cooling]
 	case t.files != nil && s.fileUsers[t.origin] >= s.limits.Origin:
 		// One saturated origin must leave room for other origins even
 		// when all its range workers are waiting for the same cooldown.
@@ -248,7 +314,7 @@ func (s *scheduler) dispatch() {
 		g := s.ready.Front().Value.(*readyJob)
 		t := g.attempts[0]
 		s.unlink(g)
-		if s.saturated(t.origin) || s.jobs[g.id] >= s.limits.Job || t.files != nil && s.fileUsers[t.origin] >= s.limits.Origin {
+		if s.cooling(g.id, t.origin) != "" || s.saturated(t.origin) || s.jobs[g.id] >= s.limits.Job || t.files != nil && s.fileUsers[t.origin] >= s.limits.Origin {
 			s.queue(g)
 			continue
 		}
@@ -288,6 +354,17 @@ func (s *scheduler) retryAt(origin string, f *fetch.Failure, attempt int) time.T
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	deadline := s.limitUntil(origin, until)
+	if cdn := f.EffectiveOrigin; cdn != "" && cdn != origin {
+		s.rememberRedirect(origin, cdn)
+		if joined := s.limitUntil(cdn, until); joined.After(deadline) {
+			deadline = joined
+		}
+	}
+	return deadline
+}
+
+func (s *scheduler) limitUntil(origin string, until time.Time) time.Time {
 	if !until.After(s.cooldown[origin]) {
 		return s.cooldown[origin]
 	}
@@ -297,7 +374,15 @@ func (s *scheduler) retryAt(origin string, f *fetch.Failure, attempt int) time.T
 		defer s.mu.Unlock()
 		if s.cooldown[origin] == until {
 			delete(s.cooldown, origin)
-			s.wakeOrigin(origin)
+			// One CDN can block multiple entry origins. Recheck both
+			// deadlines as well as capacity when promoting its waiters.
+			q := s.waitingCooldown[origin]
+			delete(s.waitingCooldown, origin)
+			for q != nil && q.Len() > 0 {
+				g := q.Front().Value.(*readyJob)
+				s.unlink(g)
+				s.queue(g)
+			}
 			s.dispatch()
 		}
 	})

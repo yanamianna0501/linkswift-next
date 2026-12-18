@@ -61,11 +61,19 @@ func TestRangeConcurrencyLimits(t *testing.T) {
 			}
 
 			global.enter()
-			defer global.leave()
 			origins[origin].enter()
-			defer origins[origin].leave()
 			jobs[origin][job].enter()
-			defer jobs[origin][job].leave()
+			complete := false
+			defer func() {
+				jobs[origin][job].leave()
+				origins[origin].leave()
+				global.leave()
+				// Only the final byte lets the client finish this range and
+				// schedule another one. Retire the counters before sending it.
+				if complete {
+					_, _ = w.Write(zeros[:1])
+				}
+			}()
 			w.WriteHeader(http.StatusPartialContent)
 			w.(http.Flusher).Flush()
 			select {
@@ -73,11 +81,12 @@ func TestRangeConcurrencyLimits(t *testing.T) {
 			case <-r.Context().Done():
 				return
 			}
-			for remaining := last - first + 1; remaining > 0; remaining -= int64(len(zeros)) {
+			for remaining := last - first; remaining > 0; remaining -= int64(len(zeros)) {
 				if _, err := w.Write(zeros[:min(remaining, int64(len(zeros)))]); err != nil {
 					return
 				}
 			}
+			complete = true
 		}))
 		t.Cleanup(func() {
 			server.CloseClientConnections()
@@ -91,7 +100,6 @@ func TestRangeConcurrencyLimits(t *testing.T) {
 			jobIDs = append(jobIDs, h.submit(t, f, at(server.URL+"/"+strconv.Itoa(job))))
 			if origin == 0 && job == 0 {
 				eventually(t, "four simultaneous ranges for one job", func() bool { return jobs[0][0].highWater() >= 4 })
-				time.Sleep(50 * time.Millisecond)
 				if observed := jobs[0][0].highWater(); observed != 4 {
 					t.Errorf("peak concurrency for one job = %d, want 4", observed)
 				}
@@ -99,7 +107,6 @@ func TestRangeConcurrencyLimits(t *testing.T) {
 		}
 		if origin == 0 {
 			eventually(t, "eight simultaneous ranges for one origin", func() bool { return origins[0].highWater() >= 8 })
-			time.Sleep(50 * time.Millisecond)
 			if observed := origins[0].highWater(); observed != 8 {
 				t.Errorf("peak concurrency for one origin = %d, want 8", observed)
 			}
@@ -107,26 +114,29 @@ func TestRangeConcurrencyLimits(t *testing.T) {
 	}
 
 	eventually(t, "16 simultaneous range streams across three origins", func() bool { return global.highWater() >= 16 })
-	// All responses are blocked, so unexpected scheduler grants remain active until observed.
-	time.Sleep(100 * time.Millisecond)
-	if observed := global.highWater(); observed != 16 {
-		t.Errorf("peak global concurrency = %d, want 16", observed)
-	}
-	for i := range origins {
-		if observed := origins[i].highWater(); observed > 8 {
-			t.Errorf("peak concurrency for origin %d = %d, limit 8", i, observed)
+	assertPeaks := func() {
+		t.Helper()
+		if observed := global.highWater(); observed != 16 {
+			t.Errorf("peak global concurrency = %d, want 16", observed)
 		}
-		for j := range jobs[i] {
-			if observed := jobs[i][j].highWater(); observed > 4 {
-				t.Errorf("peak concurrency for job %d/%d = %d, limit 4", i, j, observed)
+		for i := range origins {
+			if observed := origins[i].highWater(); observed > 8 {
+				t.Errorf("peak concurrency for origin %d = %d, limit 8", i, observed)
+			}
+			for j := range jobs[i] {
+				if observed := jobs[i][j].highWater(); observed > 4 {
+					t.Errorf("peak concurrency for job %d/%d = %d, limit 4", i, j, observed)
+				}
 			}
 		}
 	}
+	assertPeaks()
 
 	release.Do(func() { close(gate) })
 	for _, id := range jobIDs {
 		h.wait(t, id, "completed")
 	}
+	assertPeaks()
 }
 
 type peakCounter struct {

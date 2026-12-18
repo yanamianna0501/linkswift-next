@@ -112,7 +112,7 @@ func TestInterruptedRangeRetainsOnlyWholeUnits(t *testing.T) {
 			if !unit.partial || unit.index != 0 || unit.chunks != 1 {
 				t.Fatal(unit)
 			}
-			b.add(unit.rangeWork)
+			b.add(checkpoint.Chunk{Index: unit.index, SHA256: unit.digest})
 			if failure := e.flush(j, f, &b); failure != nil {
 				t.Fatal(failure)
 			}
@@ -236,7 +236,7 @@ func TestStragglerDrainsBeforeSuffixIsReassigned(t *testing.T) {
 		t.Fatal(suffix)
 	}
 	batch := rangeBatch{pipeline: pipeline}
-	batch.add(prefix.rangeWork)
+	batch.add(checkpoint.Chunk{Index: prefix.index, SHA256: prefix.digest})
 	if failure := e.flush(j, f, &batch); failure != nil {
 		t.Fatal(failure)
 	}
@@ -355,5 +355,131 @@ func TestPreemptionRequiresCancellationFailure(t *testing.T) {
 				t.Fatal("transient failure escaped retry budget")
 			}
 		}
+	}
+}
+
+type finalReadOnCancel struct {
+	ctx   context.Context
+	ready chan struct{}
+}
+
+func (r finalReadOnCancel) Read(buf []byte) (int, error) {
+	close(r.ready)
+	<-r.ctx.Done()
+	buf[0] = 'x'
+	return 1, r.ctx.Err()
+}
+
+func TestDrainedWriteErrorStopsRotation(t *testing.T) {
+	e := testEngine(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	r := paused(testID, e.output)
+	r.Size = fetch.ChunkSize + 1
+	j := newJob(r, 1)
+	path := e.output + "/readonly"
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	ready := make(chan struct{})
+	e.client.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("Range") == "bytes=0-4194303" {
+			select {
+			case <-ready:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &http.Response{StatusCode: 404, Body: http.NoBody}, nil
+		}
+		return partialResponse(fetch.ChunkSize, fetch.ChunkSize, r.Size, io.NopCloser(finalReadOnCancel{req.Context(), ready})), nil
+	})
+	f := e.ranges(ctx, j, ipc.Source{URL: "https://example.org/"}, "origin", &partLease{file: file, rotate: true},
+		probe.Result{Mode: "range", Size: r.Size, ETag: r.ETag}, rangeWindow{limit: 2})
+	if ctx.Err() != nil || f == nil || f.Code != "IO" || f.CanFailover() {
+		t.Fatal(ctx.Err(), f)
+	}
+}
+
+type sequentialPart struct {
+	io.ReaderAt
+	next int64
+}
+
+func (r *sequentialPart) ReadAt(buf []byte, offset int64) (int, error) {
+	if offset != r.next {
+		return 0, fmt.Errorf("verification read at %d, want %d", offset, r.next)
+	}
+	n, err := r.ReaderAt.ReadAt(buf, offset)
+	r.next += int64(n)
+	return n, err
+}
+
+func TestBackoffNeverRereadsHashedPrefix(t *testing.T) {
+	e := testEngine(t)
+	data := bytes.Repeat([]byte{0xa7}, int(fetch.ChunkSize)+23)
+	r := paused(testID, e.output)
+	r.Size = int64(len(data))
+	r.Mark(0)
+	j := newJob(r, 1)
+	path, err := e.partPath(&r, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := openPart(e.output, path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &partLease{file: f, dir: e.output, path: path, id: testID, held: true}
+	defer func() {
+		if p.file != nil {
+			p.file.Close()
+		}
+		if p.held {
+			e.slots.releaseFile(e.files, "")
+		}
+	}()
+	e.files <- struct{}{}
+	if _, err := f.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	reader := &sequentialPart{ReaderAt: f}
+	p.pipeline = verify.Start(t.Context(), reader)
+	p.pipeline.Advance(fetch.ChunkSize)
+	if err := e.backoff(t.Context(), p, time.Now().Add(longBackoff+100*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if p.file == f || p.pipeline != nil || reader.next != fetch.ChunkSize {
+		t.Fatal("did not drain and reopen", reader.next)
+	}
+	// Keep the cursor across the actual close/reopen. A read at byte zero
+	// (or anywhere before the first uncommitted chunk) fails immediately.
+	reader.ReaderAt = p.file
+	batch := resumeBatch(t.Context(), reader, j, p.saved)
+	defer batch.pipeline.Close()
+	got, err := batch.pipeline.Finish(r.Size)
+	if err != nil || got != fmt.Sprintf("%x", sha256.Sum256(data)) || reader.next != r.Size {
+		t.Fatal(got, err, reader.next)
+	}
+
+	// A cleared bit must discard the saved digest, even with the same
+	// descriptor and size. Simulate the replacement chunk before Finish.
+	j.record.Forget(0)
+	reader.next = 0
+	batch = resumeBatch(t.Context(), reader, j, p.saved)
+	defer batch.pipeline.Close()
+	data[0]++
+	if _, err := p.file.WriteAt(data[:1], 0); err != nil {
+		t.Fatal(err)
+	}
+	j.record.Mark(0)
+	batch.advance(j)
+	got, err = batch.pipeline.Finish(r.Size)
+	if err != nil || got != fmt.Sprintf("%x", sha256.Sum256(data)) || reader.next != r.Size {
+		t.Fatal("reused invalid prefix", got, err, reader.next)
 	}
 }

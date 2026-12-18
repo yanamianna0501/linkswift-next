@@ -4,11 +4,11 @@ package checkpoint
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/linkswift/linkswift-next/engine/internal/fetch"
@@ -31,6 +31,7 @@ type Record struct {
 	Generation   uint64
 	SequenceEnd  ipc.UInt
 	Bitmap       []byte
+	ChunkDigests []byte `json:",omitempty"` // packed SHA-256 slots indexed like Bitmap
 	Digest       string
 	Error        string
 	PublishName  string
@@ -50,16 +51,6 @@ func (r *Record) Mark(index int64) {
 		r.Bitmap = append(r.Bitmap, make([]byte, extra)...)
 	}
 	r.Bitmap[index/8] |= 1 << uint(index%8)
-}
-
-// WithChunks builds a private bitmap for a pending disk transaction.
-// Readers can continue to inspect the previous, immutable bitmap.
-func (r Record) WithChunks(indices []int64) Record {
-	r.Bitmap = slices.Clone(r.Bitmap)
-	for _, index := range indices {
-		r.Mark(index)
-	}
-	return r
 }
 
 type Store struct {
@@ -108,7 +99,7 @@ var jobFile = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.js
 
 func (r *Record) valid(name string) bool {
 	count := fetch.Count(r.Size)
-	if !r.Spec.ValidOptions() || r.Priority != "" && !r.Priority.Valid() ||
+	if !r.validDigests(count) || !r.Spec.ValidOptions() || r.Priority != "" && !r.Priority.Valid() ||
 		r.SkippedExisting && (!r.Published || r.Spec.ConflictPolicy != ipc.Skip || r.PublishName != r.Spec.FileName) ||
 		r.Spec.JobID+".json" != name || r.Size < -1 || r.SequenceEnd < 0 ||
 		!ipc.ValidState(r.Phase, r.Mode, r.Error) || !ipc.ValidBasename(r.Spec.FileName) ||
@@ -138,7 +129,7 @@ func (r *Record) valid(name string) bool {
 	if r.PublishName == "" {
 		return !r.Published && !r.MovePending && r.Digest == ""
 	}
-	return (r.Published || r.Phase == "verifying" || r.Phase == "failed" && r.Error == "IO") &&
+	return (r.Published || r.Phase == "verifying" || r.Phase == "failed" && (r.Error == "IO" || r.Error == "DISK_FULL")) &&
 		r.Size >= 0 && ipc.ValidBasename(r.PublishName) && ipc.ValidDigest(r.Digest) &&
 		(r.Spec.ExpectedSHA256 == nil || *r.Spec.ExpectedSHA256 == r.Digest) &&
 		(r.Spec.ExpectedHash == nil || r.Spec.ExpectedHash.Algorithm != "sha256" || r.Spec.ExpectedHash.Value == r.Digest)
@@ -212,6 +203,9 @@ func (s *Store) SaveConfig(c ipc.EngineConfig) error {
 	return s.saveJSON("config.json", c)
 }
 
+// ErrReplaced indicates the new file is visible but its directory sync failed.
+var ErrReplaced = errors.New("replacement visible, directory sync failed")
+
 func (s *Store) saveJSON(name string, value any) (err error) {
 	file, err := os.CreateTemp(s.dir, ".checkpoint-*")
 	if err != nil {
@@ -237,17 +231,40 @@ func (s *Store) saveJSON(name string, value any) (err error) {
 		return err
 	}
 	replaced = true
-	return s.syncDir(s.dir)
+	if err := s.syncDir(s.dir); err != nil {
+		return errors.Join(ErrReplaced, err)
+	}
+	return nil
 }
 
 func (s *Store) Delete(id string) error {
-	if !jobFile.MatchString(id + ".json") {
-		return errors.New("invalid checkpoint name")
+	_, err := s.DeleteBatch([]string{id})
+	return err
+}
+
+// DeleteBatch reports only durable removals. Missing files still need a
+// sync, since a previous attempt may have failed after unlinking them.
+func (s *Store) DeleteBatch(ids []string) (map[string]bool, error) {
+	removed := make(map[string]bool, len(ids))
+	var failures []error
+	for _, id := range ids {
+		if !jobFile.MatchString(id + ".json") {
+			failures = append(failures, fmt.Errorf("invalid checkpoint name %q", id))
+			continue
+		}
+		if err := s.remove(filepath.Join(s.dir, id+".json")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			failures = append(failures, fmt.Errorf("delete checkpoint %s: %w", id, err))
+			continue
+		}
+		removed[id] = true
 	}
-	if err := s.remove(filepath.Join(s.dir, id+".json")); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	if len(removed) > 0 {
+		if err := s.syncDir(s.dir); err != nil {
+			failures = append(failures, err)
+			removed = nil
+		}
 	}
-	return s.syncDir(s.dir)
+	return removed, errors.Join(failures...)
 }
 
 // RemovePart is idempotent, including recovery after an interrupted cleanup.

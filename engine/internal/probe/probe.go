@@ -23,16 +23,6 @@ type Result struct {
 }
 
 func Get(ctx context.Context, client *http.Client, source ipc.Source, expected *ipc.UInt) (Result, *fetch.Failure) {
-	result, failure := get(ctx, client, source, expected)
-	// A missing resource or unusable probe describes this endpoint only.
-	// Never bypass authorization, TLS, or redirect policy failures.
-	if failure != nil && len(source.Mirrors) > 0 && (failure.Code == "RANGE_INVALID" || failure.Code == "IO") {
-		failure.Retry = true
-	}
-	return result, failure
-}
-
-func get(ctx context.Context, client *http.Client, source ipc.Source, expected *ipc.UInt) (Result, *fetch.Failure) {
 	req, err := policy.Request(ctx, source)
 	if err != nil {
 		return Result{}, fetch.RequestError(err)
@@ -50,23 +40,20 @@ func get(ctx context.Context, client *http.Client, source ipc.Source, expected *
 	}()
 
 	result := Result{Mode: "stream", Size: -1, FinalURL: fetch.ResponseURL(res, req)}
-	if dates := res.Header.Values("Last-Modified"); len(dates) > 1 {
-		return Result{}, fetch.Fault("RANGE_INVALID")
-	} else if len(dates) == 1 {
-		result.LastModified = dates[0]
-	}
 	switch res.StatusCode {
 	case http.StatusPartialContent:
 		ranges := res.Header.Values("Content-Range")
-		if !fetch.Identity(res) || len(ranges) != 1 || !strings.HasPrefix(ranges[0], "bytes 0-0/") ||
-			(res.ContentLength >= 0 && res.ContentLength != 1) {
+		if !fetch.Identity(res) || len(ranges) > 1 || res.ContentLength >= 0 && res.ContentLength != 1 {
 			return Result{}, fetch.Fault("RANGE_INVALID")
+		}
+		if len(ranges) == 0 || !strings.HasPrefix(ranges[0], "bytes 0-0/") {
+			return Result{}, fetch.InvalidRange()
 		}
 		total := strings.TrimPrefix(ranges[0], "bytes 0-0/")
 		if total != "*" {
 			size, err := ipc.ParseUInt(total)
 			if err != nil || size == 0 {
-				return Result{}, fetch.Fault("RANGE_INVALID")
+				return Result{}, fetch.InvalidRange()
 			}
 			result.Size = int64(size)
 		} else if expected != nil && *expected == 0 {
@@ -85,8 +72,8 @@ func get(ctx context.Context, client *http.Client, source ipc.Source, expected *
 		}
 	case http.StatusRequestedRangeNotSatisfiable:
 		ranges := res.Header.Values("Content-Range")
-		if len(ranges) != 1 || ranges[0] != "bytes */0" {
-			return Result{}, fetch.Fault("RANGE_INVALID")
+		if len(ranges) != 1 || ranges[0] != "bytes */0" || expected != nil && *expected != 0 {
+			return Result{}, fetch.Status(res)
 		}
 		result.Mode, result.Size = "range", 0
 	case http.StatusOK:
@@ -98,6 +85,11 @@ func get(ctx context.Context, client *http.Client, source ipc.Source, expected *
 		return Result{}, fetch.Status(res)
 	}
 
+	if dates := res.Header.Values("Last-Modified"); len(dates) > 1 {
+		return Result{}, fetch.Fault("RANGE_INVALID")
+	} else if len(dates) == 1 {
+		result.LastModified = dates[0]
+	}
 	if expected != nil {
 		if result.Size >= 0 && result.Size != int64(*expected) {
 			return Result{}, fetch.Fault("RANGE_INVALID")

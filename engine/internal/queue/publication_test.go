@@ -102,8 +102,12 @@ func TestPublishPropagatesLinkErrors(t *testing.T) {
 			if err := e.publishCandidate(&j.record, part, dst); err != linkErr || j.record.MovePending {
 				t.Fatalf("publishCandidate = %v, movePending = %v", err, j.record.MovePending)
 			}
-			if failure := e.publish(e.ctx, j, j.record.Digest); failure == nil || failure.Code != "IO" {
-				t.Fatalf("publish = %v, want IO", failure)
+			want := "IO"
+			if cause == syscall.ENOSPC {
+				want = "DISK_FULL"
+			}
+			if failure := e.publish(e.ctx, j, j.record.Digest); failure == nil || failure.Code != want {
+				t.Fatalf("publish = %v, want %s", failure, want)
 			}
 			if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("unexpected destination: %v", err)
@@ -249,7 +253,9 @@ func TestPublicationDurabilityAndRetry(t *testing.T) {
 			if step == "move" {
 				e.linkFile = func(string, string) error { return errors.ErrUnsupported }
 			}
+			want := "IO"
 			if step == "checkpoint" {
+				want = "DISK_FULL"
 				e.save = func(r *checkpoint.Record, f *os.File) error {
 					if r.Published {
 						return syscall.ENOSPC
@@ -259,7 +265,7 @@ func TestPublicationDurabilityAndRetry(t *testing.T) {
 			} else {
 				e.syncPublication = func(string, string, bool) error { return syscall.EIO }
 			}
-			if failure := e.publish(e.ctx, j, j.record.Digest); failure == nil || failure.Code != "IO" {
+			if failure := e.publish(e.ctx, j, j.record.Digest); failure == nil || failure.Code != want {
 				t.Fatal(failure)
 			}
 			if j.record.Published || j.record.Phase == "completed" || j.record.PublishName == "" || len(events) != 0 {
@@ -267,7 +273,7 @@ func TestPublicationDurabilityAndRetry(t *testing.T) {
 			}
 			j.mu.Lock()
 			defer j.mu.Unlock()
-			if err := e.phase(j, "failed", "IO"); err != nil {
+			if err := e.phase(j, "failed", want); err != nil {
 				t.Fatal(err)
 			}
 			records, err := e.store.Load()

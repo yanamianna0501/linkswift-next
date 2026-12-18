@@ -2,6 +2,7 @@ package queue
 
 import (
 	"errors"
+	"slices"
 	"sort"
 	"time"
 )
@@ -13,7 +14,8 @@ func (e *Engine) remember(j *job) {
 	if !j.record.Published && j.record.Phase != "canceled" {
 		return
 	}
-	j.attempts, j.inFlight, j.record.Bitmap = nil, nil, nil
+	j.attempts, j.inFlight = nil, nil
+	j.record.ClearChunks()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.history = append(e.history, j.record.Spec.JobID)
@@ -73,26 +75,52 @@ func (e *Engine) pruneCount(keep int) (int64, error) {
 			e.mu.Unlock()
 			return count, nil
 		}
-		id := e.history[0]
-		j := e.jobs[id]
+		n := min(historyLimit, len(e.history)-keep)
+		ids := e.history[:n] // Only appenders can run while we hold pruneMu.
+		jobs := make([]*job, n)
+		for i, id := range ids {
+			jobs[i] = e.jobs[id]
+		}
 		e.mu.Unlock()
-		j.mu.Lock()
-		// Keep the entry visible while deletion is pending. Lazy reads
-		// wait on the same writer token and cannot resurrect a deleted record.
-		if err := j.disk(func() error { return e.store.Delete(id) }); err != nil {
+
+		// Reserve each writer without holding the registry or another job
+		// lock. Lazy sequence reservations must not recreate a deleted file.
+		done := make(chan struct{})
+		for _, j := range jobs {
+			j.lockWriter()
+			j.writing = done
 			j.mu.Unlock()
+		}
+		removed, err := e.store.DeleteBatch(ids)
+		for i, j := range jobs {
+			j.mu.Lock()
+			j.pruned = removed[ids[i]]
+			j.writing = nil
+			j.mu.Unlock()
+		}
+
+		e.mu.Lock()
+		for id := range removed {
+			delete(e.jobs, id)
+			for s := range e.sessions {
+				delete(s.jobs, id)
+			}
+		}
+		// pruneMu protects the prefix. New completions may have appended
+		// to the tail during I/O, so compact only the attempted entries.
+		if len(removed) == n {
+			clear(e.history[:n])
+			e.history = e.history[n:]
+		} else {
+			kept := slices.DeleteFunc(e.history[:n], func(id string) bool { return removed[id] })
+			e.history = append(kept, e.history[n:]...)
+		}
+		e.mu.Unlock()
+		close(done)
+		count += int64(len(removed))
+		if err != nil {
 			return count, err
 		}
-		j.pruned = true
-		count++
-		e.mu.Lock()
-		e.history = e.history[1:]
-		delete(e.jobs, id)
-		for s := range e.sessions {
-			delete(s.jobs, id)
-		}
-		e.mu.Unlock()
-		j.mu.Unlock()
 	}
 }
 

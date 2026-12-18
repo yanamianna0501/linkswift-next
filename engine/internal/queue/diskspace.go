@@ -1,35 +1,23 @@
 package queue
 
 import (
-	"errors"
-	"io/fs"
-	"os"
 	"path/filepath"
-
-	"github.com/linkswift/linkswift-next/engine/internal/fetch"
+	"syscall"
 )
 
 var availableBytes = freeBytes
 
-func checkSpace(part string, size int64) *fetch.Failure {
+func checkSpace(part string, size, allocated int64) error {
 	if size < 0 {
 		return nil
 	}
 	free, err := availableBytes(filepath.Dir(part))
 	if err != nil {
-		return fetch.Fault("IO")
-	}
-	var existing int64
-	if info, err := os.Lstat(part); err == nil {
-		if info.Mode().IsRegular() {
-			existing = info.Size()
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return fetch.Fault("IO")
+		return err
 	}
 	const margin = 4 << 20
-	if free < uint64(max(0, size-existing))+margin {
-		return fetch.Fault("DISK_FULL")
+	if free < uint64(max(0, size-allocated))+margin {
+		return syscall.ENOSPC
 	}
 	return nil
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/linkswift/linkswift-next/engine/internal/httpdbg"
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
 	"github.com/linkswift/linkswift-next/engine/internal/picker"
+	"github.com/linkswift/linkswift-next/engine/internal/policy"
 	"github.com/linkswift/linkswift-next/engine/internal/queue"
 )
 
@@ -48,6 +49,9 @@ func run() int {
 		proxy = &value
 		return nil
 	})
+	var access policy.Access
+	flags.BoolVar(&access.AllowLoopback, "allow-loopback", false, "allow loopback download targets (local MockDrive)")
+	flags.BoolVar(&access.AllowPrivateNetwork, "allow-private-network", false, "allow private and CGNAT download targets")
 	debug := flags.String("debug-http", "", "enable debug HTTP/WS on 127.0.0.1:port")
 	flags.Var(&allow, "debug-origin", "allow a debug client Origin (repeatable)")
 	state := flags.String("state-dir", "", "checkpoint directory")
@@ -85,7 +89,7 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	engine, err := queue.OpenVersion(ctx, *state, *download, Version)
+	engine, err := queue.OpenWithAccess(ctx, *state, *download, Version, access)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "linkswift: could not open engine state")
 		return 1

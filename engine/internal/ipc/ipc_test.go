@@ -2,7 +2,9 @@ package ipc
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -102,6 +104,34 @@ func TestSharedFrames(t *testing.T) {
 				t.Fatalf("encoding differs from the shared binary frame, error = %v", err)
 			}
 		})
+	}
+}
+
+func TestSharedSeparatorBoundary(t *testing.T) {
+	var fixture struct {
+		ID, Token, Padding, PayloadSHA256 string
+		Repeat                            int
+	}
+	if err := json.Unmarshal(fixtureBytes(t, "frame-boundary.json"), &fixture); err != nil {
+		t.Fatal(err)
+	}
+	title := strings.Repeat(fixture.Token, fixture.Repeat) + fixture.Padding
+	request := Request{V: Version, ID: fixture.ID, Op: "pick_directory", Title: &title}
+	frame, err := EncodeFrame(request)
+	if err != nil || len(frame) != MaxFrameBytes+prefixBytes {
+		t.Fatalf("encoded frame length=%d, error=%v", len(frame), err)
+	}
+	digest := sha256.Sum256(frame[prefixBytes:])
+	if hex.EncodeToString(digest[:]) != fixture.PayloadSHA256 {
+		t.Fatal("escaped payload differs from shared fixture")
+	}
+	parsed, err := DecodeFrame(frame)
+	if err != nil || !reflect.DeepEqual(parsed, request) {
+		t.Fatalf("boundary frame did not round-trip, error=%v", err)
+	}
+	title += "a"
+	if _, err := EncodeFrame(request); !errors.Is(err, ErrInvalidFrame) {
+		t.Fatalf("oversized envelope error = %v", err)
 	}
 }
 
@@ -256,12 +286,12 @@ func TestNestedDuplicateKeysAndEscapes(t *testing.T) {
 			t.Errorf("accepted %s", suffix)
 		}
 	}
-	for _, host := range []string{"256.0.0.1", "example.42", "1.2.3.4.5", "1.09", "0x100000000"} {
+	for _, host := range []string{"256.0.0.1", "example.42", "1.2.3.4.5", "1.09", "0x100000000", "127.1", "0x7f.0.0.1"} {
 		if validSourceURL("https://" + host + "/") {
 			t.Error(host)
 		}
 	}
-	for _, host := range []string{"127.1", "0x7f.0.0.1", "[::1]", "1.example"} {
+	for _, host := range []string{"127.0.0.1", "[::1]", "1.example"} {
 		if !validSourceURL("https://" + host + "/") {
 			t.Error(host)
 		}

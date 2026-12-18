@@ -2,18 +2,23 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/linkswift/linkswift-next/engine/internal/checkpoint"
 	"github.com/linkswift/linkswift-next/engine/internal/ipc"
 	"github.com/linkswift/linkswift-next/engine/internal/policy"
+	"github.com/linkswift/linkswift-next/engine/internal/verify"
 )
 
 func rpc(t *testing.T, e *Engine, req ipc.Request) ipc.Reply {
@@ -61,10 +66,10 @@ func TestDiskPreflightPrecedesPartReplacement(t *testing.T) {
 		}
 		return margin + 2, nil
 	}
-	if f := checkSpace(part, 5); f != nil {
+	if f := checkSpace(part, 5, 3); f != nil {
 		t.Fatal("did not account for existing part", f)
 	}
-	if f := checkSpace(part, -1); f != nil {
+	if f := checkSpace(part, -1, 0); f != nil {
 		t.Fatal(f)
 	}
 	e.client.Transport = testTransport(func(*http.Request) (*http.Response, error) {
@@ -320,5 +325,161 @@ func TestLivePriorityDuringProbeAndBulkControls(t *testing.T) {
 	records, err := e.store.Load()
 	if err != nil || len(records) != 1 || records[0].Priority != ipc.High || records[0].Phase != "paused" {
 		t.Fatal(records, err)
+	}
+}
+
+func TestConfigReconcilesVisibleReplacement(t *testing.T) {
+	e := testEngine(t)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host != "download.invalid" {
+			t.Errorf("unexpected proxy target %s", r.URL.Host)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer proxy.Close()
+	want := ipc.EngineConfig{ProxyURL: proxy.URL, ConcurrencyPreset: ipc.Aggressive, MaxBytesPerSec: 1000}
+	fault := errors.New("directory sync")
+	e.saveConfig = func(c ipc.EngineConfig) error {
+		// Make readback distinguishable from applying the original patch.
+		c.MaxBytesPerSec = want.MaxBytesPerSec
+		if err := e.store.SaveConfig(c); err != nil {
+			return err
+		}
+		return errors.Join(checkpoint.ErrReplaced, fault)
+	}
+	got, err := e.SetConfig(ipc.EngineConfigPatch{ProxyURL: &want.ProxyURL, ConcurrencyPreset: &want.ConcurrencyPreset})
+	if !errors.Is(err, fault) || got != want || e.Config() != want || e.slots.limits != policy.Preset(want.ConcurrencyPreset) {
+		t.Fatal(got, err, e.Config(), e.slots.limits)
+	}
+	res, err := e.client.Get("http://download.invalid/file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatal("proxy not updated", res.StatusCode)
+	}
+}
+
+func TestHashCapabilities(t *testing.T) {
+	e := testEngine(t)
+	info := rpc(t, e, ipc.Request{Op: "get_info"}).Info
+	for _, name := range []string{"sha256", "md5", "sha1"} {
+		h := &ipc.ExpectedHash{Algorithm: ipc.HashAlgorithm(name)}
+		if slices.Contains(info.Capabilities, name) != verify.Supports(h) {
+			t.Fatal(name, info.Capabilities)
+		}
+		if !verify.Supports(h) {
+			h.Value = strings.Repeat("0", map[string]int{"md5": 32, "sha1": 40}[name])
+			if _, code := e.submit(ipc.Spec{JobID: testID, FileName: "a", ExpectedHash: h}, ipc.Source{URL: "https://example.org"}); code != "INVALID" {
+				t.Fatal(name, code)
+			}
+		}
+	}
+}
+
+func TestSkipVerificationIndependentOfHTTPAndFileCapacity(t *testing.T) {
+	e := testEngine(t)
+	e.slots.configure(policy.Limits{Global: 1, Job: 1, Origin: 1})
+	release := e.slots.acquire(t.Context(), otherID, "https://example.org:443", e.files)
+	defer release()
+	defer e.slots.releaseFile(e.files, "https://example.org:443")
+	r := paused(testID, e.output)
+	r.Spec.ConflictPolicy = ipc.Skip
+	size := ipc.UInt(3)
+	r.Size = int64(size)
+	r.Spec.ExpectedBytes = &size
+	if err := os.WriteFile(filepath.Join(e.output, r.Spec.FileName), []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	j := newJob(r, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if f := e.run(ctx, j, ipc.Source{URL: "https://example.org/file"}); f != nil || !j.record.SkippedExisting || len(e.slots.localVerify) != 0 {
+		t.Fatal("local verification waited for a network slot", f, j.record.Phase)
+	}
+}
+
+func TestSkipProbeRetryDoesNotRehash(t *testing.T) {
+	e := testEngine(t)
+	r := paused(testID, e.output)
+	r.Spec.ConflictPolicy = ipc.Skip
+	digest := testDigest
+	r.Spec.ExpectedSHA256 = &digest
+	path := filepath.Join(e.output, r.Spec.FileName)
+	if err := os.WriteFile(path, []byte("different"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	e.client.Transport = testTransport(func(*http.Request) (*http.Response, error) {
+		attempts++
+		if attempts == 1 {
+			// No further local verification can run. A probe retry still has
+			// to finish even while the entire disk pool is busy.
+			for range cap(e.slots.localVerify) {
+				select {
+				case e.slots.localVerify <- struct{}{}:
+				default:
+					t.Fatal("disk lease held during probe")
+				}
+			}
+			return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+		}
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	})
+	j := newJob(r, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if f := e.run(ctx, j, ipc.Source{URL: "https://example.org/file"}); f != nil || attempts != 2 || !j.record.Published || j.record.SkippedExisting {
+		t.Fatal(f, attempts, j.record.Phase)
+	}
+	if len(e.files) != 0 || e.slots.active != 0 {
+		t.Fatal("HTTP lease leaked")
+	}
+}
+
+func TestSkipAfterProbeRechecksIdentity(t *testing.T) {
+	e := testEngine(t)
+	r := paused(testID, e.output)
+	r.Spec.ConflictPolicy = ipc.Skip
+	path := filepath.Join(e.output, r.Spec.FileName)
+	if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.client.Transport = testTransport(func(*http.Request) (*http.Response, error) {
+		if err := os.Rename(path, path+".old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("now"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{StatusCode: 200, ContentLength: 3, Body: io.NopCloser(strings.NewReader("new"))}, nil
+	})
+	j := newJob(r, 1)
+	if f := e.run(t.Context(), j, ipc.Source{URL: "https://example.org/file"}); f != nil || j.record.SkippedExisting || !j.record.Published {
+		t.Fatal(f, j.record.Phase)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "now" {
+		t.Fatal(string(data), err)
+	}
+}
+
+func TestBusyLocalVerificationDoesNotBlockMissingDestination(t *testing.T) {
+	e := testEngine(t)
+	for range cap(e.slots.localVerify) {
+		e.slots.localVerify <- struct{}{}
+	}
+	r := paused(testID, e.output)
+	r.Spec.ConflictPolicy = ipc.Skip
+	size := ipc.UInt(1)
+	r.Spec.ExpectedBytes = &size
+	e.client.Transport = testTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, ContentLength: 1, Body: io.NopCloser(strings.NewReader("x"))}, nil
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	j := newJob(r, 1)
+	if f := e.run(ctx, j, ipc.Source{URL: "https://example.org/file"}); f != nil || !j.record.Published || j.record.SkippedExisting {
+		t.Fatal("download waited for a local reader", f, j.record.Phase)
 	}
 }

@@ -20,8 +20,8 @@ import (
 // readPrefix extends the same SHA-256 state in file order, never crossing a
 // hole in a partially downloaded file.
 func readPrefix(ctx context.Context, file io.ReaderAt, h io.Writer, buf []byte, start, end int64) error {
-	if end < start {
-		return errors.New("verification prefix regressed")
+	if end < start || len(buf) == 0 {
+		return errors.New("invalid verification range or buffer")
 	}
 	for start < end {
 		if err := ctx.Err(); err != nil {
@@ -35,18 +35,36 @@ func readPrefix(ctx context.Context, file io.ReaderAt, h io.Writer, buf []byte, 
 		if n != len(block) {
 			return io.ErrUnexpectedEOF
 		}
-		h.Write(block)
+		if written, err := h.Write(block); err != nil {
+			return err
+		} else if written != len(block) {
+			return io.ErrShortWrite
+		}
 		start += int64(n)
 	}
 	return ctx.Err()
 }
 
 func SHA256(ctx context.Context, file *os.File, size int64) (string, error) {
-	h := sha256.New()
-	if err := readPrefix(ctx, file, h, make([]byte, fetch.BufferSize), 0, size); err != nil {
+	sum, err := SHA256Range(ctx, file, make([]byte, fetch.BufferSize), 0, size)
+	if err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// SHA256Range hashes [start, end) with reusable scratch space.
+func SHA256Range(ctx context.Context, file io.ReaderAt, buf []byte, start, end int64) ([sha256.Size]byte, error) {
+	var sum [sha256.Size]byte
+	if !Supports(nil) {
+		return sum, ErrUnavailable
+	}
+	h := sha256.New()
+	if err := readPrefix(ctx, file, h, buf, start, end); err != nil {
+		return sum, err
+	}
+	h.Sum(sum[:0])
+	return sum, nil
 }
 
 func Candidate(name string, collision int) string {

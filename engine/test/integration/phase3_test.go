@@ -130,7 +130,7 @@ func TestHostConfigAndBulkPause(t *testing.T) {
 	}
 	d := startDrive(t, 0)
 	dir, state := t.TempDir(), t.TempDir()
-	h := &host{process: startProcess(t, readFrame, hostBinary, "--state-dir", state, "--download-dir", dir, "--proxy", "socks5://localhost:1080")}
+	h := startHost(t, state, dir, "--proxy", "socks5://localhost:1080")
 	if c := h.request(t, "get_config", map[string]any{}).Config; c["proxyUrl"] != "socks5://localhost:1080" {
 		t.Fatal(c)
 	}

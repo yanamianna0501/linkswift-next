@@ -411,3 +411,76 @@ func TestConcurrentShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func waitForSlots(t *testing.T, s *Server, pending, total int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.mu.Lock()
+		p, n := s.wsPending, s.wsTotal
+		s.mu.Unlock()
+		if p == pending && n == total {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pending/total = %d/%d, want %d/%d", p, n, pending, total)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestPendingQuotaBeforeUpgrade(t *testing.T) {
+	t.Parallel()
+	s := start(t)
+	var clients []wsClient
+	for range maxPendingWS {
+		clients = append(clients, upgrade(t, s, testOrigin, 101))
+	}
+	upgrade(t, s, testOrigin, 429)
+	clients[0].send(t, 0x80|wsText, `{}`)
+	clients[0].read(t, wsClose)
+	waitForSlots(t, s.Server, maxPendingWS-1, maxPendingWS-1)
+	replacement := upgrade(t, s, testOrigin, 101)
+	replacement.conn.Close()
+	for _, c := range clients[1:] {
+		c.read(t, wsClose) // auth timeout
+	}
+	waitForSlots(t, s.Server, 0, 0)
+	upgrade(t, s, testOrigin, 101)
+}
+
+func TestAuthenticatedQuotaBeforeUpgrade(t *testing.T) {
+	t.Parallel()
+	s := start(t)
+	var clients []wsClient
+	for range maxTotalWS {
+		c := upgrade(t, s, testOrigin, 101)
+		c.send(t, 0x80|wsText, `{"type":"auth","token":"`+s.Token()+`"}`)
+		c.send(t, 0x80|wsPing, "ready")
+		c.read(t, wsPong)
+		clients = append(clients, c)
+	}
+	waitForSlots(t, s.Server, 0, maxTotalWS)
+	upgrade(t, s, testOrigin, 429)
+	clients[0].conn.Close()
+	waitForSlots(t, s.Server, 0, maxTotalWS-1)
+	upgrade(t, s, testOrigin, 101)
+	upgrade(t, s, testOrigin, 429)
+	s.Close()
+	waitForSlots(t, s.Server, 0, 0)
+}
+
+func TestHijackFailureReleasesQuota(t *testing.T) {
+	s := &Server{}
+	r := httptest.NewRequest(http.MethodGet, "/v1/events", nil)
+	r.Header.Set("Connection", "upgrade")
+	r.Header.Set("Upgrade", "websocket")
+	r.Header.Set("Sec-WebSocket-Version", "13")
+	r.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	w := httptest.NewRecorder()
+	s.events(w, r)
+	if w.Code != 500 {
+		t.Fatal(w.Code)
+	}
+	waitForSlots(t, s, 0, 0)
+}
